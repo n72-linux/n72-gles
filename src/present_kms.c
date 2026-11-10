@@ -2,7 +2,7 @@
 /*
  * n72-gles: presentation through KMS (/dev/dri/card0, the n72-clcd
  * driver). The three contiguous MBX buffers are exported as dma-bufs
- * (MBX_IOC_EXPORT), imported as DRM framebuffers, and flipped with
+ * (mbx_export: PRIME from the render node, or MBX_IOC_EXPORT), imported as DRM framebuffers, and flipped with
  * DRM_IOCTL_MODE_PAGE_FLIP; the flip thread waits for the flip's event,
  * which comes at the vertical blank that shows the buffer. When the
  * surface goes away and the DRM fd is closed, DRM gives the screen back to
@@ -107,7 +107,7 @@ static int kmsp_init(struct present *p)
 		return -1;
 	p->priv = f;
 	f->kms = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
-	if (f->kms < 0 || ioctl(p->fd, MBX_IOC_FB_INFO, &f->fb))
+	if (f->kms < 0 || mbx_fb_info(p->fd, &f->fb))
 		goto fail;
 	ioctl(f->kms, DRM_IOCTL_SET_MASTER, 0);
 	res.crtc_id_ptr = (uintptr_t)crtcs;
@@ -139,18 +139,19 @@ static int kmsp_init(struct present *p)
 		p->buf[i].height = p->height;
 		p->buf[i].stride = p->stride;
 		{
-			struct mbx_export ex = { .handle = f->buf[i].handle, .flags = MBX_EXPORT_CLOEXEC };
 			struct drm_prime_handle ph = { 0 };
+			int dfd;
 			struct drm_mode_fb_cmd2 fc = { 0 };
 
-			if (ioctl(p->fd, MBX_IOC_EXPORT, &ex))
+			dfd = mbx_export(p->fd, f->buf[i].handle, 1);
+			if (dfd < 0)
 				goto fail;
-			ph.fd = ex.fd;
+			ph.fd = dfd;
 			if (ioctl(f->kms, DRM_IOCTL_PRIME_FD_TO_HANDLE, &ph)) {
-				close(ex.fd);
+				close(dfd);
 				goto fail;
 			}
-			close(ex.fd);
+			close(dfd);
 			fc.width = p->width;
 			fc.height = p->height;
 			fc.pixel_format = 0x34325258;	/* XR24 */

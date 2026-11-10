@@ -17,7 +17,7 @@ int egl_plat_open(struct egl_display_plat *p)
 	p->fd = p->fd_external ? egl_plat_user_fd : mbx_open();
 	if (p->fd < 0)
 		return -1;
-	if (ioctl(p->fd, MBX_IOC_FB_INFO, &fb)) {
+	if (mbx_fb_info(p->fd, &fb)) {
 		fb.width = 320; fb.height = 480; fb.stride = 1280;
 	}
 	p->screen_w = fb.width;

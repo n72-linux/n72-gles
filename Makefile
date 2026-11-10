@@ -6,11 +6,14 @@
 #   make test       host unit tests (software backend + recorded TA streams)
 #   make docker     run the cross build inside docker from the host
 #
-# Cross flags follow n72-ui/build.sh; the kernel uapi header comes from
-# ../linux-s5l87xx/include/uapi (-idirafter).
+# Cross flags follow n72-ui/build.sh. The kernel's uapi headers (apple-mbx.h,
+# drm/apple_mbx_drm.h) come from the kernel build's `make headers` output,
+# ../linux-build-n72/usr/include (KHDR), with ../linux-s5l87xx/include/uapi
+# as a fallback (-idirafter).
 
 WORK      ?= $(abspath ..)
 UAPI      ?= $(WORK)/linux-s5l87xx/include/uapi
+KHDR      ?= $(WORK)/linux-build-n72/usr/include
 CROSS     ?= arm-linux-gnueabi-
 CC_ARM     = $(CROSS)gcc
 AR_ARM     = $(CROSS)ar
@@ -18,7 +21,7 @@ STRIP_ARM  = $(CROSS)strip
 HOSTCC    ?= cc
 
 ARMFLAGS   = -O2 -mcpu=arm1176jzf-s -mfpu=vfp -mfloat-abi=softfp -ffunction-sections -fdata-sections \
-             -Wall -Wextra -Wno-unused-parameter -std=gnu11 -Iinclude -Isrc -idirafter $(UAPI)
+             -Wall -Wextra -Wno-unused-parameter -std=gnu11 -Iinclude -Isrc -idirafter $(KHDR) -idirafter $(UAPI)
 HOSTFLAGS  = -O2 -g -Wall -Wextra -Wno-unused-parameter -std=gnu11 -Iinclude -Isrc -Ihost \
              -idirafter $(UAPI) -DN72_HOST
 

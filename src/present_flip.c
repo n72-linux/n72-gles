@@ -53,9 +53,9 @@ static void *flip_main(void *arg)
 		f->latching = r;
 		pthread_mutex_unlock(&f->mx);
 		fl.handle = f->buf[r].handle;
-		ioctl(p->fd, MBX_IOC_FLIP, &fl);	/* address taken at the next frame start ... */
+		mbx_flip(p->fd, &fl);	/* address taken at the next frame start ... */
 		if (interval > 0)
-			ioctl(p->fd, MBX_IOC_FLIP, &w);	/* ... which has now passed */
+			mbx_flip(p->fd, &w);	/* ... which has now passed */
 		pthread_mutex_lock(&f->mx);
 		f->front = r;
 		f->latching = -1;
@@ -75,7 +75,7 @@ static int flip_init(struct present *p)
 	if (!f)
 		return -1;
 	p->priv = f;
-	if (ioctl(p->fd, MBX_IOC_FB_INFO, &f->fb) || ioctl(p->fd, MBX_IOC_FLIP, &probe))
+	if (mbx_fb_info(p->fd, &f->fb) || mbx_flip(p->fd, &probe))
 		goto fail;
 	p->stride = f->fb.stride;
 	p->width = f->fb.width;
@@ -160,9 +160,8 @@ static void copy_to_fb(struct present *p, const struct mbx_fb_info *fb, uint32_t
 		0, fb->width << 16 | fb->height,
 		0x70000000, 0x70000000, 0x70000000, 0x70000000, 0x70000000, 0x70000000,
 	};
-	struct mbx_submit s = { .words = (uintptr_t)w, .count = 16 };
 
-	ioctl(p->fd, MBX_IOC_SUBMIT, &s);
+	mbx_submit_2d(p->fd, w, 16, 0);
 }
 
 static void flip_destroy(struct present *p)
@@ -182,7 +181,7 @@ static void flip_destroy(struct present *p)
 	/* keep the last frame visible: copy it into the boot framebuffer, then show that */
 	if (f->front >= 0)
 		copy_to_fb(p, &f->fb, f->buf[f->front].gpu);
-	ioctl(p->fd, MBX_IOC_FLIP, &back);
+	mbx_flip(p->fd, &back);
 	for (i = 0; i < PRESENT_MAX_BUFS; i++)
 		mbx_free(p->fd, &f->buf[i]);
 	free(f);
@@ -212,7 +211,7 @@ static int copy_init(struct present *p)
 	if (!c)
 		return -1;
 	p->priv = c;
-	if (ioctl(p->fd, MBX_IOC_FB_INFO, &c->fb)) {
+	if (mbx_fb_info(p->fd, &c->fb)) {
 		free(c);
 		p->priv = NULL;
 		return -1;
@@ -248,10 +247,9 @@ static int copy_present(struct present *p, int idx, int interval)
 		0, p->width << 16 | p->height,
 		0x70000000, 0x70000000, 0x70000000, 0x70000000, 0x70000000, 0x70000000,
 	};
-	struct mbx_submit s = { .words = (uintptr_t)w, .count = 16 };
 
 	(void)interval;
-	return ioctl(p->fd, MBX_IOC_SUBMIT, &s);
+	return mbx_submit_2d(p->fd, w, 16, 0) < 0 ? -1 : 0;
 }
 
 static void copy_finish(struct present *p) { (void)p; }

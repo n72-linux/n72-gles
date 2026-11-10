@@ -203,9 +203,8 @@ int main(int argc, char **argv)
 	if (show) {
 		struct mbx_fb_info fb;
 		uint32_t w[16];
-		struct mbx_submit sb = { .words = (uintptr_t)w, .count = 16 };
 
-		if (!ioctl(fd, MBX_IOC_FB_INFO, &fb)) {
+		if (!mbx_fb_info(fd, &fb)) {
 			uint32_t cw = W < fb.width ? W : fb.width, ch = H < fb.height ? H : fb.height;
 
 			w[0] = 0xa0000000 | MBX_FMT_ARGB8888 | fb.stride; w[1] = fb.gpu_addr;
@@ -214,7 +213,7 @@ int main(int argc, char **argv)
 			w[8] = 0; w[9] = cw << 16 | ch;
 			for (i = 10; i < 16; i++)
 				w[i] = 0x70000000;
-			ioctl(fd, MBX_IOC_SUBMIT, &sb);
+			mbx_submit_2d(fd, w, 16, 0);
 		}
 	}
 #else
