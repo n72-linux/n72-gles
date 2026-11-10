@@ -43,6 +43,8 @@
 #define FMT_XYZ		0x3u
 #define FMT_XYZC	0x503u
 #define FMT_XYZCUV	0x2503u
+#define FMT_XYZCUV2	0x22503u	/* two texture coordinate sets */
+#define DEST_TEX_SIZE	1024.f		/* the blit path declares the target as a 1024x1024 texture */
 #define TSP_PLAIN	0xe0000000u
 #define ISP_CLEAR_COLOR	0x22200e80u	/* flat, always, no depth write */
 #define ISP_CLEAR_DEPTH	0x22200f00u	/* always, depth write, no colour write */
@@ -75,13 +77,18 @@ struct mbx_backend {
 	int full_clear_first;	/* the first thing in the scene is a full colour clear */
 	uint32_t block_tris;	/* triangles in the open list block */
 	/* last emitted state */
-	uint32_t last_isp, last_tsp, last_fmt, last_tex[3], last_hdr;
+	uint32_t last_isp, last_tsp, last_fmt, last_tex[6], last_hdr;
 	int have_state;
 	struct be_state cur_state;	/* as set by the front end (re-applied after a mid-draw flush) */
 	int sc_x, sc_y, sc_w, sc_h, sc_sent;
 	/* options */
 	int opt_preamble, opt_discard, opt_dither, opt_twiddle, opt_mipmap, opt_block_tris, opt_verbose;
 	int opt_blend_type, opt_xyzw, opt_clkgate;
+	int opt_blend_mode;	/* 0 translucent object (GL), 1 punch-through object, 2 destination as a texture (MBX2D style) */
+	int opt_vp_words;	/* first state block of a scene carries the viewport words + epsilon, like GL's 0x100001ff */
+	long opt_combine0, opt_combine1;	/* combine word overrides for the blend-by-texture path (-1: defaults) */
+	int dest_unit;		/* blend-by-texture: texture unit sampling the target (-1 none) */
+	int vp_sent;
 	uint32_t timeout_ms, max_words;
 	int opt_stats;
 };
@@ -155,26 +162,62 @@ static void preamble(struct mbx_backend *m)
 	m->block_tris = 0;
 	m->sc_sent = 0;
 	m->full_clear_first = 0;
+	m->vp_sent = 0;
 }
 
 static void emit_state(struct mbx_backend *m, uint32_t isp, uint32_t tsp, const uint32_t *tex, uint32_t fmt)
 {
-	int textured = tex != NULL;
+	int textured = tex != NULL, ntex = fmt == FMT_XYZCUV2 ? 6 : 3;
+	uint32_t bits;
 
 	if (m->have_state && isp == m->last_isp && tsp == m->last_tsp && fmt == m->last_fmt &&
-	    (!textured || !memcmp(tex, m->last_tex, 12)))
+	    (!textured || !memcmp(tex, m->last_tex, ntex * 4)))
 		return;
 	end_block(m);
-	reserve(m, 10);
-	put(m, textured ? 0x10000067 : 0x10000063);
-	put(m, isp);
-	put(m, tsp);
-	if (textured) {
-		put(m, tex[0]); put(m, tex[1]); put(m, tex[2]);
-		memcpy(m->last_tex, tex, 12);
+	reserve(m, 24);
+	bits = 0x63 | (textured ? (ntex == 6 ? 0xc : 0x4) : 0);
+	if (m->opt_vp_words && !m->vp_sent) {
+		/*
+		 * GL's first state block of a scene (0x100001ff): region clip control
+		 * (bit 4), the six viewport words (bit 7: x offset, x scale, y
+		 * offset, y scale, z offset, z scale; GL's window transform) and
+		 * the depth epsilon 1e-5f (bit 8).
+		 */
+		struct be_target *t = m->b.target;
+
+		bits |= 0x10 | 0x80 | 0x100;
+		m->vp_sent = 1;
+		put(m, 0x10000000 | bits);
+		put(m, isp);
+		put(m, tsp);
+		if (textured) {
+			int i;
+
+			for (i = 0; i < ntex; i++)
+				put(m, tex[i]);
+		}
+		put(m, 0);			/* region clip */
+		put(m, fmt);
+		put(m, 0);
+		put(m, fbits(t->width * 0.5f)); put(m, fbits(t->width * 0.5f));
+		put(m, fbits(t->height * 0.5f)); put(m, fbits(-(float)t->height * 0.5f));
+		put(m, fbits(0.5f)); put(m, fbits(0.5f));
+		put(m, 0x3727c5ac);
+	} else {
+		put(m, 0x10000000 | bits);
+		put(m, isp);
+		put(m, tsp);
+		if (textured) {
+			int i;
+
+			for (i = 0; i < ntex; i++)
+				put(m, tex[i]);
+		}
+		put(m, fmt);
+		put(m, 0);
 	}
-	put(m, fmt);
-	put(m, 0);
+	if (textured)
+		memcpy(m->last_tex, tex, ntex * 4);
 	m->last_isp = isp;
 	m->last_tsp = tsp;
 	m->last_fmt = fmt;
@@ -333,7 +376,7 @@ static const uint8_t src_code[11] = { 0, 1, 0, 0, 4, 5, 6, 7, 2, 3, 0 };	/* be_s
 static const uint8_t dst_code[11] = { 0, 1, 2, 3, 4, 5, 6, 7, 0, 0, 0 };
 
 static void build_words(struct mbx_backend *m, const struct be_state *s, uint32_t *isp, uint32_t *tsp,
-			uint32_t *tex, uint32_t *fmt, uint32_t *hdr)
+			uint32_t *tex /* [6] */, uint32_t *fmt, uint32_t *hdr)
 {
 	uint32_t w = 0x200000;
 	int passes = 1, blend = (s->flags & BE_BLEND) != 0;
@@ -354,10 +397,53 @@ static void build_words(struct mbx_backend *m, const struct be_state *s, uint32_
 	if (s->flags & BE_ALPHA_TEST) {
 		w = (w & ~0x2000u) | 0x4000;
 		*tsp = (uint32_t)s->alpha_func << 29 | (uint32_t)s->alpha_ref << 21;
+	} else if (blend && m->opt_blend_mode == 1) {
+		/*
+		 * MBXGLEngine's own encoding for blended objects on surfaces without
+		 * a depth buffer (_SetupControlWords): punch-through object type with
+		 * an alpha test "GREATER 0" in the TSP word, blend factors in the ISP.
+		 */
+		w = (w & ~0x2000u) | 0x4000;
+		*tsp = 0x80000000;
 	} else {
 		*tsp = TSP_PLAIN;
 	}
-	if (s->flags & BE_TEXTURE) {
+	m->dest_unit = -1;
+	if (blend && m->opt_blend_mode == 2) {
+		/*
+		 * MBX2D's way (the kernel's type 7/9 blits, proven on the device):
+		 * an opaque object that samples the target as a texture and blends
+		 * in the TSP combine stage. The target is declared 1024x1024, linear,
+		 * clamp; texture coordinates are pixel / 1024. The scene so far is
+		 * rendered first (mbx_state), so the sampled target is up to date.
+		 */
+		struct be_target *t = m->b.target;
+		uint32_t stride_px = t->stride / 4, dw1, dw2;
+
+		dw1 = 0x18000 | 0xa7700000 | (stride_px & 8 ? 1 : 0);
+		dw2 = (t->gpu >> 7 & 0x3ffff) | (stride_px >> 4) << 18 | 0x0e000000;
+		w &= 0x03ffffff;		/* no ISP blend factors: ONE/ZERO + unit on */
+		w |= 0x22000000;
+		w &= ~0x2000u;
+		if (s->flags & BE_TEXTURE) {
+			tex_words(m, s, tex, &passes);
+			tex[2] = m->opt_combine0 >= 0 ? (uint32_t)m->opt_combine0 :
+				 s->tex->texclass == BE_TEXCLASS_A ? 0xe6887610 : 0xa6887610;
+			tex[3] = dw1;
+			tex[4] = dw2;
+			tex[5] = m->opt_combine1 >= 0 ? (uint32_t)m->opt_combine1 : 0xab504ea0;
+			w |= 2u << 17 | 0x10000;
+			*fmt = FMT_XYZCUV2;
+			m->dest_unit = 1;
+		} else {
+			tex[0] = dw1;
+			tex[1] = dw2;
+			tex[2] = m->opt_combine0 >= 0 ? (uint32_t)m->opt_combine0 : 0xa1104620;
+			w |= 1u << 17;
+			*fmt = FMT_XYZCUV;
+			m->dest_unit = 0;
+		}
+	} else if (s->flags & BE_TEXTURE) {
 		tex_words(m, s, tex, &passes);
 		w |= (uint32_t)passes << 17;
 		if (s->tex_env == 2) {	/* BLEND: env colour A6 R5 G5 B5 in the TSP word's low 21 bits */
@@ -375,6 +461,20 @@ static void build_words(struct mbx_backend *m, const struct be_state *s, uint32_
 		w |= 0x80;
 	if (!(s->flags & BE_COLOR_WRITE))
 		w |= 0x100;
+	if (blend) {			/* debugging the blend encoding */
+		static long set = -2, x = -2;
+
+		if (set == -2) {
+			const char *e = getenv("N72_GLES_ISP_SET");
+			const char *f = getenv("N72_GLES_ISP_XOR");
+
+			set = e ? (long)strtoul(e, NULL, 0) : -1;
+			x = f ? (long)strtoul(f, NULL, 0) : 0;
+		}
+		if (set >= 0)
+			w = (uint32_t)set;
+		w ^= (uint32_t)x;
+	}
 	*isp = w;
 
 	*hdr = HDR_LIST;
@@ -392,12 +492,17 @@ static void build_words(struct mbx_backend *m, const struct be_state *s, uint32_
 static void mbx_state(struct backend *b, const struct be_state *s)
 {
 	struct mbx_backend *m = (struct mbx_backend *)b;
-	uint32_t isp, tsp, tex[3], fmt, hdr;
+	uint32_t isp, tsp, tex[6], fmt, hdr;
 
 	m->cur_state = *s;
+	if ((s->flags & BE_BLEND) && m->opt_blend_mode == 2 && m->drew) {
+		/* the blended object samples the target: what was drawn before must be in it */
+		end_block(m);
+		b->ops->flush(b);
+	}
 	build_words(m, s, &isp, &tsp, tex, &fmt, &hdr);
 	apply_scissor(m, s);
-	emit_state(m, isp, tsp, (s->flags & BE_TEXTURE) ? tex : NULL, fmt);
+	emit_state(m, isp, tsp, ((s->flags & BE_TEXTURE) || m->dest_unit >= 0) ? tex : NULL, fmt);
 	if (hdr != m->last_hdr) {
 		end_block(m);
 		m->last_hdr = hdr;
@@ -408,23 +513,34 @@ static void mbx_state(struct backend *b, const struct be_state *s)
 
 /* ----------------------------------------------------------------- draw */
 
-static inline void put_vertex(struct mbx_backend *m, const struct be_vertex *v, int textured)
+static inline void put_vertex(struct mbx_backend *m, const struct be_vertex *v, uint32_t fmt)
 {
 	put(m, 0);
 	put(m, fbits(v->x));
 	put(m, fbits(v->y));
 	put(m, fbits(v->z));
 	put(m, v->abgr);
-	if (textured) {
+	if (fmt == FMT_XYZCUV) {
+		if (m->dest_unit == 0) {	/* the target as the only texture: pixel / 1024 */
+			put(m, fbits(v->x * (1.f / DEST_TEX_SIZE)));
+			put(m, fbits(v->y * (1.f / DEST_TEX_SIZE)));
+		} else {
+			put(m, fbits(v->u));
+			put(m, fbits(v->v));
+		}
+	} else if (fmt == FMT_XYZCUV2) {
 		put(m, fbits(v->u));
 		put(m, fbits(v->v));
+		put(m, fbits(v->x * (1.f / DEST_TEX_SIZE)));
+		put(m, fbits(v->y * (1.f / DEST_TEX_SIZE)));
 	}
 }
 
 static void mbx_draw(struct backend *b, enum be_prim prim, const struct be_vertex *v, int n, float size)
 {
 	struct mbx_backend *m = (struct mbx_backend *)b;
-	int textured = m->last_fmt == FMT_XYZCUV, vw = textured ? 7 : 5, i;
+	uint32_t fmt = m->last_fmt;
+	int vw = fmt == FMT_XYZCUV2 ? 9 : fmt == FMT_XYZCUV ? 7 : 5, i;
 
 	if (!b->frame_open)
 		return;
@@ -438,9 +554,9 @@ static void mbx_draw(struct backend *b, enum be_prim prim, const struct be_verte
 				put(m, m->last_hdr);
 				put(m, VGP_ENABLES);
 			}
-			put_vertex(m, &v[i], textured);
-			put_vertex(m, &v[i + 1], textured);
-			put_vertex(m, &v[i + 2], textured);
+			put_vertex(m, &v[i], fmt);
+			put_vertex(m, &v[i + 1], fmt);
+			put_vertex(m, &v[i + 2], fmt);
 			if (++m->block_tris >= (uint32_t)m->opt_block_tris)
 				end_block(m);
 		}
@@ -456,8 +572,8 @@ static void mbx_draw(struct backend *b, enum be_prim prim, const struct be_verte
 		for (i = 0; i + 1 < n; i += 2) {
 			if (i)
 				put(m, 2);
-			put_vertex(m, &v[i], textured);
-			put_vertex(m, &v[i + 1], textured);
+			put_vertex(m, &v[i], fmt);
+			put_vertex(m, &v[i + 1], fmt);
 		}
 		put(m, 3);
 		break;
@@ -469,7 +585,7 @@ static void mbx_draw(struct backend *b, enum be_prim prim, const struct be_verte
 			put(m, HDR_POINTS | (m->last_hdr & 0x1ffff));
 			put(m, fbits(size * 0.5f));
 			put(m, VGP_ENABLES);
-			put_vertex(m, &v[i], textured);
+			put_vertex(m, &v[i], fmt);
 			put(m, 3);
 		}
 		break;
@@ -534,6 +650,7 @@ static void mbx_begin(struct backend *b, struct be_target *t)
 	b->frame_open = 1;
 	m->submitted = 0;
 	m->last_hdr = HDR_LIST;
+	m->dest_unit = -1;
 	preamble(m);
 	b->stat_frames++;
 }
@@ -648,6 +765,15 @@ struct backend *be_mbx_create(int fd)
 	m->opt_mipmap = env_int("N72_GLES_MIPMAP", 0);
 	m->opt_block_tris = env_int("N72_GLES_BLOCK_TRIS", 32);
 	m->opt_blend_type = env_int("N72_GLES_BLEND_TYPE", 1);
+	{
+		const char *e = getenv("N72_GLES_BLEND_MODE");
+
+		m->opt_blend_mode = e && !strcmp(e, "pt") ? 1 : e && !strcmp(e, "tex") ? 2 : 0;
+	}
+	m->opt_vp_words = env_int("N72_GLES_VIEWPORT_WORDS", 0);
+	m->opt_combine0 = getenv("N72_GLES_COMBINE0") ? strtol(getenv("N72_GLES_COMBINE0"), NULL, 0) : -1;
+	m->opt_combine1 = getenv("N72_GLES_COMBINE1") ? strtol(getenv("N72_GLES_COMBINE1"), NULL, 0) : -1;
+	m->dest_unit = -1;
 	m->opt_clkgate = env_int("N72_GLES_CLKGATE", 0);
 	m->opt_verbose = env_int("N72_GLES_VERBOSE", 0);
 	m->opt_stats = env_int("N72_GLES_STATS", 0);

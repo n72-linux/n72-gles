@@ -116,8 +116,12 @@ brackets):
 
 | Switch | What it tests | Expected |
 | --- | --- | --- |
-| `./es1cube -b` | blending: ISP bits 31:29 src / 28:26 dst factor codes, bit 25 blend on, bit 13 translucent object | half-transparent cube, back faces visible through the front |
-| `N72_GLES_BLEND_TYPE=0 ./es1cube -b` | the same without the translucent-object bit 13 [1] | if bit 13 is needed, blending only works with it |
+| `./es1cube -b` | blending: ISP bits 31:29 src / 28:26 dst factor codes, bit 25 blend on, bit 13 translucent object | **device result: nothing drawn** (translucent objects are dropped by our frame setup) |
+| `N72_GLES_BLEND_MODE=pt ./es1cube -b` | MBXGLEngine's encoding for blended objects on surfaces without a depth buffer: punch-through type (ISP bit 14) + TSP alpha test GREATER 0 (`0x80000000`), factors in the ISP | half-transparent cube (punch-through objects are known to render) |
+| `N72_GLES_BLEND_MODE=tex ./es1cube -b` | MBX2D's way (the kernel's proven type 7/9 blits): opaque object sampling the target as a 1024x1024 texture, blend in the combine word (`0xa1104620`; textured: unit 0 `0xa6887610` / A8 `0xe6887610`, unit 1 target `0xab504ea0`, format 0x22503); the pending scene is rendered before each blended draw | half-transparent cube; `-F a8 -b` white squares over the clear colour. `N72_GLES_COMBINE0/1=<hex>` override the words |
+| `N72_GLES_VIEWPORT_WORDS=1 ./es1cube -b` | GL's first state block (0x100001ff: + region clip, six viewport words, depth epsilon) in case the translucent sorter needs the z range | blending works = the words were the missing piece |
+| `./es1cube -b -D` | translucent objects without a depth buffer (0x85c bits 18/19 clear, 0x610 = 0x30000) | |
+| `N72_GLES_ISP_SET=<hex>` / `N72_GLES_ISP_XOR=<hex>` | replace / flip bits of the ISP word of blended state | |
 | `./es1cube -a` | alpha test: TSP bits 31:29 func, 28:21 ref; ISP bit 14 punch-through | the dark checker squares are holes (you see the inside faces) |
 | `./es1cube -F 565` / `4444` / `5551` / `a8` / `l8` / `la88` / `rgb` | texture formats (word 1 bits 17:14 = 0x4000 / 0x8000 / 0 / 0x14000 / 0x14000 / 0x10000 / 0x18000) and the combine-table class rows | the same checkerboard (a8: only the holes' alpha, with `-b`; l8: grey) |
 | `./es1cube -e replace` / `decal` / `blend` / `add` | texture environment combine words | replace: unlit texture; decal: like replace on RGBA; blend: dark squares turn green (env colour); add: brighter |
