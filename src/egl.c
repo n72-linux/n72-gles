@@ -203,7 +203,7 @@ static EGLint config_attr(const struct egl_config *c, EGLint attr, EGLint *v)
 	case EGL_CONFIG_ID: *v = c->id; break;
 	case EGL_CONFIG_CAVEAT: *v = EGL_NONE; break;
 	case EGL_COLOR_BUFFER_TYPE: *v = EGL_RGB_BUFFER; break;
-	case EGL_SURFACE_TYPE: *v = EGL_WINDOW_BIT | EGL_PBUFFER_BIT; break;
+	case EGL_SURFACE_TYPE: *v = EGL_WINDOW_BIT | EGL_PBUFFER_BIT | EGL_PIXMAP_BIT; break;
 	case EGL_RENDERABLE_TYPE: case EGL_CONFORMANT: *v = EGL_OPENGL_ES_BIT; break;
 	case EGL_NATIVE_RENDERABLE: *v = EGL_TRUE; break;
 	case EGL_NATIVE_VISUAL_ID: *v = 0; break;
@@ -287,7 +287,7 @@ EGLAPI EGLBoolean EGLAPIENTRY eglChooseConfig(EGLDisplay d, const EGLint *attrib
 		}
 	}
 	if (want_stencil > 0 || want_alpha > 0 || samples > 0 || (rtype & ~EGL_OPENGL_ES_BIT) ||
-	    (surf & ~(EGL_WINDOW_BIT | EGL_PBUFFER_BIT))) {
+	    (surf & ~(EGL_WINDOW_BIT | EGL_PBUFFER_BIT | EGL_PIXMAP_BIT))) {
 		*num = 0;
 		return EGL_TRUE;
 	}
