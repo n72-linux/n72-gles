@@ -42,6 +42,10 @@ test suite (122 checks: transforms, clipping, lighting maths, textures,
 blending, scissor/viewport, VBOs, queries, and the exact TA words the MBX
 backend emits for known scenes). Host demos write frames when
 `N72_EGL_DUMP=/path/frame.ppm` is set (`N72_EGL_DUMP_EVERY=N` for a series).
+`N72_HOST_MBX=1` runs the host demos through the real MBX word emitter over a
+stub `/dev/mbx` (nothing is drawn; `N72_GLES_STATS=1` prints the words per
+scene, `N72_GLES_VERBOSE=2` dumps them; `N72_GLES_MAX_WORDS=4096` forces the
+scene-splitting path).
 
 Linking an application: `-Iinclude`, `build/libGLESv1_CM.a -lm -lpthread`,
 `-static`. Window surfaces take a `struct n72_native_window *` (see
