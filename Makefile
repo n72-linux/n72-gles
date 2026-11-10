@@ -26,7 +26,7 @@ GL_SRCS    = src/gl_state.c src/gl_matrix.c src/gl_light.c src/gl_array.c src/gl
 BE_MBX     = src/be_mbx.c src/mbxmem.c
 BE_SW      = src/be_sw.c
 EGL_SRCS   = src/egl.c
-ARM_SRCS   = $(GL_SRCS) $(BE_MBX) $(BE_SW) $(EGL_SRCS) src/egl_plat_mbx.c src/present_flip.c src/present_mem.c
+ARM_SRCS   = $(GL_SRCS) $(BE_MBX) $(BE_SW) $(EGL_SRCS) src/egl_plat_mbx.c src/present_flip.c src/present_kms.c src/present_mem.c
 HOST_SRCS  = $(GL_SRCS) $(BE_SW) src/be_mbx.c host/mbxmem_host.c $(EGL_SRCS) src/egl_plat_host.c src/present_mem.c
 
 DEMOS      = es1tri es1cube es1gears

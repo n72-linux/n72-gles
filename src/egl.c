@@ -370,7 +370,9 @@ EGLAPI EGLSurface EGLAPIENTRY eglCreateWindowSurface(EGLDisplay d, EGLConfig con
 	s->present.fd = dp->plat.fd;
 	s->present.width = dp->plat.screen_w;
 	s->present.height = dp->plat.screen_h;
-	if (s->present.ops->init(&s->present)) {
+	if (s->present.ops->init(&s->present) &&
+	    (s->present.ops = egl_plat_present(&dp->plat, flags | N72_WINDOW_NO_KMS),
+	     s->present.ops->init(&s->present))) {
 		const struct present_ops *fallback = egl_plat_present(&dp->plat, N72_WINDOW_NO_FLIP);
 
 		if (s->present.ops != fallback) {

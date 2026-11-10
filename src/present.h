@@ -9,8 +9,8 @@
  *   present_copy  one buffer, 2D-engine copy into the boot framebuffer
  *                 (kernels without MBX_IOC_FLIP, or N72_WINDOW_NO_FLIP)
  *   present_mem   host: malloc'd buffers, optional PPM dumps
- *   present_kms   (to be written) DRM dumb buffers imported into the MBX
- *                 MMU, drmModePageFlip + page-flip events; see README
+ *   present_kms   the three contiguous buffers exported to KMS (n72-clcd)
+ *                 as dma-bufs, DRM page flips with events (preferred)
  */
 #ifndef PRESENT_H
 #define PRESENT_H
@@ -38,6 +38,7 @@ struct present_ops {
 	void (*destroy)(struct present *p);
 };
 
+extern const struct present_ops present_kms_ops;
 extern const struct present_ops present_flip_ops;
 extern const struct present_ops present_copy_ops;
 extern const struct present_ops present_mem_ops;

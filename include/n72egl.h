@@ -19,6 +19,7 @@ struct n72_native_window {
 };
 
 #define N72_WINDOW_NO_FLIP	(1u << 0)	/* copy to the framebuffer with the 2D engine instead of flipping */
+#define N72_WINDOW_NO_KMS	(1u << 1)	/* flip with MBX_IOC_FLIP, not through KMS */
 
 /*
  * The current draw surface's colour buffer (XRGB8888, y down): for tests
