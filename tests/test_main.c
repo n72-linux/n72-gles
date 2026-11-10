@@ -674,6 +674,7 @@ static void test_ta_stream(void)
 
 	printf("MBX TA stream\n");
 	(void)c;
+	setenv("N72_GLES_BLEND_SCENE", "none", 1);	/* one scene per frame for the word checks */
 	be = be_mbx_create(1000);
 	memset(&t, 0, sizeof(t));
 	t.width = 320; t.height = 480; t.stride = 1280; t.gpu = 0x400000;
@@ -785,10 +786,122 @@ static void test_ta_stream(void)
 		CHECK(i > 0, "list header with the CW cull bit");
 	}
 	be->ops->destroy(be);
+
+	/* default policy: blended objects with a depth buffer go to a scene of their own, without the depth buffer */
+	setenv("N72_GLES_BLEND_SCENE", "nodepth", 1);
+	be = be_mbx_create(1000);
+	memset(&t, 0, sizeof(t));
+	t.width = 320; t.height = 480; t.stride = 1280; t.gpu = 0x400000; t.depth_gpu = 0x900000; t.depth_cpu = (void *)1;
+	be->ops->begin(be, &t);
+	be->ops->clear(be, GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, 0xff000000, 1.f, 0, 0, 320, 480);
+	memset(&s, 0, sizeof(s));
+	s.flags = BE_COLOR_WRITE | BE_SMOOTH | BE_DEPTH_TEST | BE_DEPTH_WRITE;
+	s.depth_func = 1; s.blend_src = 1;
+	be->ops->state(be, &s);
+	be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
+	i = host_ta_submits;
+	s.flags |= BE_BLEND;
+	s.blend_src = 4; s.blend_dst = 5;
+	be->ops->state(be, &s);			/* -> the opaque scene is submitted with the depth buffer */
+	CHECK(host_ta_submits == i + 1 && host_ta_last.flags == 0x40, "opaque scene submitted with MBX_TA_DEPTH (%#x)", host_ta_last.flags);
+	be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
+	be->ops->end(be);
+	CHECK(host_ta_submits == i + 2 && host_ta_last.flags == 0 && host_ta_last.depth_gpu == 0, "blend scene without the depth buffer (%#x)", host_ta_last.flags);
+	k = find_word(0x10000063, 20);
+	CHECK(k > 0 && host_ta_words[k + 1] == (4u << 29 | 5u << 26 | 0x2000000 | 0x600000 | 0x2000 | 7u << 9 | 0x80),
+	      "translucent ISP with depth forced off: %08x", k > 0 ? host_ta_words[k + 1] : 0);
+	be->ops->destroy(be);
+	unsetenv("N72_GLES_BLEND_SCENE");
+}
+
+/* ------------------------------------------------------ pixmap surfaces */
+
+static void test_pixmap(void)
+{
+	EGLint n, attribs[] = { EGL_RED_SIZE, 8, EGL_DEPTH_SIZE, 0, EGL_NONE };
+	EGLConfig cfg;
+	uint32_t *buf = malloc(64 * 64 * 4 + 64 * 32 * 4), *buf2 = malloc(32 * 32 * 4);
+	struct n72_native_pixmap pm = { .gpu_addr = 0x1000000, .cpu = buf, .width = 64, .height = 64, .stride = 256,
+					.format = N72_PIXMAP_XRGB8888 };
+	struct n72_native_pixmap bad = pm, pm2 = { .gpu_addr = 0x2000000, .cpu = buf2, .width = 32, .height = 32,
+						  .stride = 128, .format = N72_PIXMAP_ARGB8888 };
+	EGLSurface ps;
+	GLubyte a[8 * 8];
+	GLuint t;
+	int i;
+
+	printf("pixmap surfaces\n");
+	for (i = 0; i < 64 * 64; i++)	/* CPU pattern: rows alternate red / blue */
+		buf[i] = (i / 64) & 1 ? 0xff0000ff : 0xffff0000;
+	for (i = 0; i < 32 * 32; i++)
+		buf2[i] = 0xff00ff00;
+	dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+	eglInitialize(dpy, NULL, NULL);
+	eglChooseConfig(dpy, attribs, &cfg, 1, &n);
+	ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, NULL);
+	bad.stride = 96;
+	CHECK(eglCreatePixmapSurface(dpy, cfg, &bad, NULL) == EGL_NO_SURFACE && eglGetError() == EGL_BAD_NATIVE_PIXMAP,
+	      "stride not a multiple of 64 rejected");
+	ps = eglCreatePixmapSurface(dpy, cfg, &pm, NULL);
+	CHECK(ps != EGL_NO_SURFACE, "pixmap surface created");
+	CHECK(eglMakeCurrent(dpy, ps, ps, ctx), "current");
+	eglQuerySurface(dpy, ps, EGL_WIDTH, &n);
+	CHECK(n == 64, "width %d", n);
+	/* the background is the CPU pattern: untouched where nothing is drawn */
+	ortho_pixels();
+	CHECK(near_rgb(pixel(5, 63), 255, 0, 0, 0) && near_rgb(pixel(5, 62), 0, 0, 255, 0), "existing pixels are the background: %08x %08x", pixel(5, 63), pixel(5, 62));
+	/* a blended A8 quad: alpha 0 left half, 255 right half, white */
+	for (i = 0; i < 64; i++)
+		a[i] = (i % 8) < 4 ? 0 : 255;
+	glGenTextures(1, &t);
+	glBindTexture(GL_TEXTURE_2D, t);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_ALPHA, 8, 8, 0, GL_ALPHA, GL_UNSIGNED_BYTE, a);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glEnable(GL_TEXTURE_2D);
+	glEnable(GL_BLEND);
+	glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+	{
+		static const GLfloat uv[] = { 0, 0, 1, 0, 1, 1, 0, 1 };
+
+		glTexCoordPointer(2, GL_FLOAT, 0, uv);
+	}
+	glColor4f(1, 1, 1, 1);
+	glEnable(GL_SCISSOR_TEST);
+	glScissor(0, 0, 64, 32);		/* bottom half only */
+	draw_quad(0, 0, 64, 64, 0);
+	glFinish();
+	CHECK(near_rgb(pixel(48, 10), 255, 255, 255, 0), "A8 alpha 255 half: white: %08x", pixel(48, 10));
+	CHECK(near_rgb(pixel(16, 11), 255, 0, 0, 0) || near_rgb(pixel(16, 11), 0, 0, 255, 0), "alpha 0 half keeps the background: %08x", pixel(16, 11));
+	CHECK(near_rgb(pixel(48, 50), 255, 0, 0, 0) || near_rgb(pixel(48, 50), 0, 0, 255, 0), "scissored out: %08x", pixel(48, 50));
+	CHECK(buf[(63 - 10) * 64 + 48] == 0xffffffff, "written into the caller's memory: %08x", buf[(63 - 10) * 64 + 48]);
+	/* retarget to another buffer */
+	CHECK(n72_egl_pixmap_retarget(ps, &pm2) == 0, "retarget");
+	glDisable(GL_SCISSOR_TEST);
+	glViewport(0, 0, 32, 32);
+	glMatrixMode(GL_PROJECTION);
+	glLoadIdentity();
+	glOrthof(0, 32, 0, 32, -1, 1);
+	glMatrixMode(GL_MODELVIEW);
+	glColor4f(1, 0, 0, 0.5f);
+	glDisable(GL_TEXTURE_2D);
+	draw_quad(0, 0, 32, 32, 0);
+	glFinish();
+	CHECK(near_rgb(pixel(10, 10), 128, 127, 0, 2), "half red over green in the second target: %08x", pixel(10, 10));
+	CHECK(buf[(63 - 10) * 64 + 48] == 0xffffffff, "first target untouched");
+	CHECK(glGetError() == GL_NO_ERROR, "no GL error");
+	eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+	eglDestroySurface(dpy, ps);
+	eglDestroyContext(dpy, ctx);
+	eglTerminate(dpy);
+	free(buf);
+	free(buf2);
 }
 
 int main(void)
 {
+	test_pixmap();
 	test_matrix();
 	test_clear_and_triangle();
 	test_depth();

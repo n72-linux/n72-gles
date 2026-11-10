@@ -16,6 +16,7 @@
  *     -w      draw the cube's edges as lines (GL_LINES, width 3) instead of faces
  *     -p      draw the corners as points (size 8)
  *     -D      config without a depth buffer (depth test off)
+ *     -A      glDepthFunc(GL_ALWAYS)      -Z  keep depth writes on with -b
  */
 #include <math.h>
 #include <signal.h>
@@ -150,7 +151,7 @@ static const GLushort edge_idx[24] = {
 int main(int argc, char **argv)
 {
 	int frames = -1, interval = 1, texture = 1, lighting = 1, blend = 0, fog = 0, alpha = 0, mipmap = 0, nearest = 0;
-	int lines = 0, points = 0, nodepth = 0, i, W, H;
+	int lines = 0, points = 0, nodepth = 0, zalways = 0, zwrite = 0, i, W, H;
 	const char *fmt = "rgba", *env = "modulate";
 	EGLDisplay dpy;
 	EGLConfig cfg;
@@ -175,6 +176,8 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "-w")) lines = 1;
 		else if (!strcmp(argv[i], "-p")) points = 1;
 		else if (!strcmp(argv[i], "-D")) nodepth = 1;
+		else if (!strcmp(argv[i], "-A")) zalways = 1;
+		else if (!strcmp(argv[i], "-Z")) zwrite = 1;
 		else if (!strcmp(argv[i], "-F") && i + 1 < argc) fmt = argv[++i];
 		else if (!strcmp(argv[i], "-e") && i + 1 < argc) env = argv[++i];
 		else if (!strcmp(argv[i], "-g") && i + 1 < argc) sscanf(argv[++i], "%ux%u", &win.width, &win.height);
@@ -215,6 +218,8 @@ int main(int argc, char **argv)
 	glClearColor(0.1f, 0.1f, 0.15f, 1.f);
 	if (!nodepth)
 		glEnable(GL_DEPTH_TEST);
+	if (zalways)
+		glDepthFunc(GL_ALWAYS);
 	glEnable(GL_CULL_FACE);
 	glEnableClientState(GL_VERTEX_ARRAY);
 	glEnableClientState(GL_NORMAL_ARRAY);
@@ -259,7 +264,8 @@ int main(int argc, char **argv)
 		glEnable(GL_BLEND);
 		glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 		glDisable(GL_CULL_FACE);
-		glDepthMask(GL_FALSE);
+		if (!zwrite)
+			glDepthMask(GL_FALSE);
 	}
 	if (fog) {
 		static const GLfloat fogc[] = { 0.1f, 0.1f, 0.15f, 1.f };

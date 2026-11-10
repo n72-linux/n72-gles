@@ -13,7 +13,8 @@ int egl_plat_open(struct egl_display_plat *p)
 {
 	struct mbx_fb_info fb;
 
-	p->fd = mbx_open();
+	p->fd_external = egl_plat_user_fd >= 0;
+	p->fd = p->fd_external ? egl_plat_user_fd : mbx_open();
 	if (p->fd < 0)
 		return -1;
 	if (ioctl(p->fd, MBX_IOC_FB_INFO, &fb)) {
@@ -27,7 +28,7 @@ int egl_plat_open(struct egl_display_plat *p)
 
 void egl_plat_close(struct egl_display_plat *p)
 {
-	if (p->fd >= 0)
+	if (p->fd >= 0 && !p->fd_external)
 		close(p->fd);
 	p->fd = -1;
 }

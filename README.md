@@ -116,7 +116,16 @@ brackets):
 
 | Switch | What it tests | Expected |
 | --- | --- | --- |
-| `./es1cube -b` | blending: ISP bits 31:29 src / 28:26 dst factor codes, bit 25 blend on, bit 13 translucent object | **device result: nothing drawn** (translucent objects are dropped by our frame setup) |
+| `./es1cube -b -D` | blending without a depth buffer: ISP bits 31:29 src / 28:26 dst factor codes, bit 25 blend on, bit 13 translucent object | **works on the device** (also `N72_GLES_BLEND_MODE=pt`, and A8 textures `-F a8 -b -D`) |
+| `./es1cube -b` | blended objects in a scene that carries the depth buffer | **device result: nothing drawn** in every encoding (translucent, punch-through, destination-as-texture); the default policy `N72_GLES_BLEND_SCENE=nodepth` therefore renders blended objects in a scene of their own without the depth buffer (depth test skipped for them). Experiments below. |
+| `N72_GLES_BLEND_SCENE=none ./es1cube -b -A` | one scene, blended objects with `glDepthFunc(GL_ALWAYS)` (ISP depth bits = the no-depth encoding, frame still has `MBX_TA_DEPTH`) | cube visible = the depth *compare* of blended objects is the problem, not the frame flag |
+| `N72_GLES_BLEND_SCENE=none ./es1cube -b -Z` | depth writes kept on for the blended cube (ISP bit 7 clear) | |
+| `N72_GLES_BLEND_SCENE=load ./es1cube -b` | blended objects in a second scene with `MBX_TA_DEPTH_LOAD` | cube visible (correctly occluded) = the proper fix; nothing = DEPTH_LOAD scenes render nothing (check with `N72_GLES_MAX_WORDS=4096 ./es1gears`: split scenes, half the gears missing?) |
+| `N72_GLES_BLEND_SCENE=none N72_GLES_DEPTH_LOAD=1 ./es1cube -b` | every scene loads the depth buffer (zeroed at allocation, then our clear primitive writes 1.0) | |
+| `N72_GLES_BLEND_SCENE=none N72_GLES_NO_DEPTH_CLEAR=1 ./es1cube -b` | no depth clear primitive: the background depth register (0x6dc = 1.0) alone | |
+| `N72_GLES_BLEND_SCENE=none N72_GLES_TAFLAGS=0x4 ./es1cube -b` | `MBX_TA_NO_BG_DEPTH` (0x6dc not written) | |
+| kernel patch `kernel-patches/0001-*.patch`, then e.g. `echo 0xfff3ffff > /sys/module/apple_mbx/parameters/ta_cfg_and; N72_GLES_BLEND_SCENE=none ./es1cube -b` | 0x85c depth bits 18/19 cleared although the frame has a depth buffer | |
+| same patch: `echo 0x6e4 > .../ta_reg0; echo 0xffffff04 > .../ta_val0; echo 0x6e8 > .../ta_reg1; echo 1 > .../ta_val1` | the two registers the blit path writes and the TA path never does (iOS GL inherits them from MBX2D blits) | |
 | `N72_GLES_BLEND_MODE=pt ./es1cube -b` | MBXGLEngine's encoding for blended objects on surfaces without a depth buffer: punch-through type (ISP bit 14) + TSP alpha test GREATER 0 (`0x80000000`), factors in the ISP | half-transparent cube (punch-through objects are known to render) |
 | `N72_GLES_BLEND_MODE=tex ./es1cube -b` | MBX2D's way (the kernel's proven type 7/9 blits): opaque object sampling the target as a 1024x1024 texture, blend in the combine word (`0xa1104620`; textured: unit 0 `0xa6887610` / A8 `0xe6887610`, unit 1 target `0xab504ea0`, format 0x22503); the pending scene is rendered before each blended draw | half-transparent cube; `-F a8 -b` white squares over the clear colour. `N72_GLES_COMBINE0/1=<hex>` override the words |
 | `N72_GLES_VIEWPORT_WORDS=1 ./es1cube -b` | GL's first state block (0x100001ff: + region clip, six viewport words, depth epsilon) in case the translucent sorter needs the z range | blending works = the words were the missing piece |
@@ -144,6 +153,18 @@ brackets):
 
 Polygon offset (header bits 16:0, `glPolygonOffset` units) is wired but has no
 demo.
+
+### Pixmap surfaces (GL into the caller's buffers, for n72-ui's GPU text)
+
+`eglCreatePixmapSurface(dpy, config, &n72_native_pixmap, NULL)` renders into
+an MBX buffer the application owns (see `include/n72egl.h` for the struct,
+the alignment rules and the cache contract). No clear, no depth buffer,
+`glFinish()` renders and waits, `n72_egl_pixmap_retarget()` moves a surface
+to another buffer, `n72_egl_set_mbx_fd()` shares the caller's `/dev/mbx`.
+`./es1pixmap` (device: allocates a 320x480 buffer, CPU grid pattern, four
+blended A8 "glyphs" drawn over it under a scissor, pixel checks, `-s` copies
+it to the screen; expected: "samples ok" and on screen a white box, a yellow
+ring, a cyan diagonal and magenta dots over the grid, the top band untouched).
 
 ## What is implemented
 

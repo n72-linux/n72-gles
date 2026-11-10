@@ -85,6 +85,10 @@ struct mbx_backend {
 	int opt_preamble, opt_discard, opt_dither, opt_twiddle, opt_mipmap, opt_block_tris, opt_verbose;
 	int opt_blend_type, opt_xyzw, opt_clkgate;
 	int opt_blend_mode;	/* 0 translucent object (GL), 1 punch-through object, 2 destination as a texture (MBX2D style) */
+	int opt_blend_scene;	/* with a depth buffer: 0 same scene, 1 own scene (DEPTH_LOAD), 2 own scene without the depth buffer */
+	int opt_depth_load, opt_no_depth_clear;
+	uint32_t opt_taflags;
+	int blend_scene;	/* the open scene holds blended objects only (opt_blend_scene 2: rendered without depth) */
 	int opt_vp_words;	/* first state block of a scene carries the viewport words + epsilon, like GL's 0x100001ff */
 	long opt_combine0, opt_combine1;	/* combine word overrides for the blend-by-texture path (-1: defaults) */
 	int dest_unit;		/* blend-by-texture: texture unit sampling the target (-1 none) */
@@ -456,9 +460,13 @@ static void build_words(struct mbx_backend *m, const struct be_state *s, uint32_
 	} else {
 		*fmt = FMT_XYZC;
 	}
-	w |= (uint32_t)s->depth_func << 9;
-	if (!(s->flags & BE_DEPTH_WRITE))
-		w |= 0x80;
+	if (m->blend_scene && m->opt_blend_scene == 2)
+		w |= 7u << 9 | 0x80;	/* this scene is rendered without the depth buffer */
+	else {
+		w |= (uint32_t)s->depth_func << 9;
+		if (!(s->flags & BE_DEPTH_WRITE))
+			w |= 0x80;
+	}
 	if (!(s->flags & BE_COLOR_WRITE))
 		w |= 0x100;
 	if (blend) {			/* debugging the blend encoding */
@@ -499,6 +507,21 @@ static void mbx_state(struct backend *b, const struct be_state *s)
 		/* the blended object samples the target: what was drawn before must be in it */
 		end_block(m);
 		b->ops->flush(b);
+	}
+	if (b->target->depth_gpu && m->opt_blend_scene) {
+		/*
+		 * Blended objects vanish from scenes that carry the depth buffer
+		 * (device result); render them in scenes of their own: with the depth
+		 * buffer loaded (policy 1, experiment) or without any depth buffer
+		 * (policy 2: works, but the depth test is skipped for them).
+		 */
+		int want = (s->flags & BE_BLEND) != 0;
+
+		if (want != m->blend_scene && m->drew) {
+			end_block(m);
+			b->ops->flush(b);
+		}
+		m->blend_scene = want;
 	}
 	build_words(m, s, &isp, &tsp, tex, &fmt, &hdr);
 	apply_scissor(m, s);
@@ -612,6 +635,17 @@ static void mbx_clear(struct backend *b, uint32_t mask, uint32_t abgr, float dep
 
 	if (!b->frame_open)
 		return;
+	if (m->blend_scene && m->drew) {	/* back to a normal scene first */
+		end_block(m);
+		b->ops->flush(b);
+	}
+	m->blend_scene = 0;
+	if (m->opt_no_depth_clear && (mask & GL_DEPTH_BUFFER_BIT)) {
+		mask &= ~GL_DEPTH_BUFFER_BIT;	/* rely on the background depth register (0x6dc) */
+		if (!(mask & GL_COLOR_BUFFER_BIT))
+			return;
+		isp = ISP_CLEAR_COLOR;
+	}
 	if (!m->drew && (mask & GL_COLOR_BUFFER_BIT) && full && !m->submitted)
 		m->full_clear_first = 1;
 	m->drew = 1;
@@ -651,6 +685,7 @@ static void mbx_begin(struct backend *b, struct be_target *t)
 	m->submitted = 0;
 	m->last_hdr = HDR_LIST;
 	m->dest_unit = -1;
+	m->blend_scene = 0;
 	preamble(m);
 	b->stat_frames++;
 }
@@ -676,12 +711,13 @@ static int mbx_be_flush(struct backend *b)
 	fr.height = t->height;
 	fr.stride = t->stride;
 	fr.timeout_ms = m->timeout_ms;
-	if (t->depth_gpu) {
+	if (t->depth_gpu && !(m->blend_scene && m->opt_blend_scene == 2)) {
 		fr.flags |= MBX_TA_DEPTH;
 		fr.depth_gpu = t->depth_gpu;
-		if (m->submitted)
+		if (m->submitted || m->opt_depth_load)
 			fr.flags |= MBX_TA_DEPTH_LOAD;
 	}
+	fr.flags |= m->opt_taflags;
 	if (m->opt_discard && !m->submitted && m->full_clear_first)
 		fr.flags |= MBX_TA_DISCARD;
 	if (m->opt_dither)
@@ -771,6 +807,14 @@ struct backend *be_mbx_create(int fd)
 		m->opt_blend_mode = e && !strcmp(e, "pt") ? 1 : e && !strcmp(e, "tex") ? 2 : 0;
 	}
 	m->opt_vp_words = env_int("N72_GLES_VIEWPORT_WORDS", 0);
+	{
+		const char *e = getenv("N72_GLES_BLEND_SCENE");
+
+		m->opt_blend_scene = !e || !strcmp(e, "nodepth") ? 2 : !strcmp(e, "load") ? 1 : 0;
+	}
+	m->opt_depth_load = env_int("N72_GLES_DEPTH_LOAD", 0);
+	m->opt_no_depth_clear = env_int("N72_GLES_NO_DEPTH_CLEAR", 0);
+	m->opt_taflags = (uint32_t)env_int("N72_GLES_TAFLAGS", 0);
 	m->opt_combine0 = getenv("N72_GLES_COMBINE0") ? strtol(getenv("N72_GLES_COMBINE0"), NULL, 0) : -1;
 	m->opt_combine1 = getenv("N72_GLES_COMBINE1") ? strtol(getenv("N72_GLES_COMBINE1"), NULL, 0) : -1;
 	m->dest_unit = -1;

@@ -9,8 +9,11 @@
 
 struct egl_display_plat {
 	int fd;
+	int fd_external;	/* given by n72_egl_set_mbx_fd(): not closed by eglTerminate */
 	uint32_t screen_w, screen_h, screen_stride;
 };
+
+extern int egl_plat_user_fd;	/* n72_egl_set_mbx_fd(), -1 by default */
 
 int egl_plat_open(struct egl_display_plat *p);
 void egl_plat_close(struct egl_display_plat *p);

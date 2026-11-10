@@ -36,6 +36,7 @@ struct egl_surface {
 	struct egl_display *dpy;
 	const struct egl_config *cfg;
 	int is_window;
+	int is_pixmap;			/* external target: nothing of the target is ours */
 	uint32_t width, height;
 	struct be_target target;	/* what the context renders into (window: the acquired buffer) */
 	struct present present;
@@ -55,6 +56,7 @@ struct egl_context {
 };
 
 static struct egl_display the_display = { .magic = N72_EGL_MAGIC_DPY };
+int egl_plat_user_fd = -1;
 static EGLint egl_error = EGL_SUCCESS;
 static struct egl_context *cur_ctx;
 
@@ -445,13 +447,74 @@ EGLAPI EGLSurface EGLAPIENTRY eglCreatePbufferSurface(EGLDisplay d, EGLConfig co
 	return s;
 }
 
-EGLAPI EGLSurface EGLAPIENTRY eglCreatePixmapSurface(EGLDisplay d, EGLConfig c, EGLNativePixmapType p,
-						     const EGLint *a)
+static int pixmap_ok(const struct n72_native_pixmap *p)
 {
-	(void)c; (void)p; (void)a;
-	if (dpy_of(d, 1))
-		egl_error = EGL_BAD_MATCH;
-	return EGL_NO_SURFACE;
+	return p && p->width && p->height && p->width <= 1024 && p->height <= 1024 &&
+	       !(p->stride & 63) && !(p->gpu_addr & 127) && p->stride >= p->width * 4 &&
+	       (p->format == N72_PIXMAP_XRGB8888 || p->format == N72_PIXMAP_ARGB8888);
+}
+
+static void pixmap_target(struct egl_surface *s, const struct n72_native_pixmap *p)
+{
+	memset(&s->target, 0, sizeof(s->target));
+	s->target.cpu = p->cpu;
+	s->target.gpu = p->gpu_addr;
+	s->target.handle = p->handle;
+	s->target.width = p->width;
+	s->target.height = p->height;
+	s->target.stride = p->stride;
+	s->width = p->width;
+	s->height = p->height;
+}
+
+EGLAPI EGLSurface EGLAPIENTRY eglCreatePixmapSurface(EGLDisplay d, EGLConfig config, EGLNativePixmapType pixmap,
+						     const EGLint *attribs)
+{
+	struct egl_display *dp = dpy_of(d, 1);
+	const struct egl_config *cfg;
+	struct egl_surface *s;
+
+	(void)attribs;
+	if (!dp || !(cfg = cfg_of(config)))
+		return EGL_NO_SURFACE;
+	if (!pixmap_ok(pixmap)) {
+		egl_error = EGL_BAD_NATIVE_PIXMAP;
+		return EGL_NO_SURFACE;
+	}
+	s = surface_new(dp, cfg);
+	if (!s) {
+		egl_error = EGL_BAD_ALLOC;
+		return EGL_NO_SURFACE;
+	}
+	s->is_pixmap = 1;
+	pixmap_target(s, pixmap);	/* no depth buffer, whatever the config says */
+	return s;
+}
+
+int n72_egl_pixmap_retarget(void *surface, const struct n72_native_pixmap *p)
+{
+	struct egl_surface *s = surf_of(surface);
+
+	if (!s)
+		return -1;
+	if (!s->is_pixmap || !pixmap_ok(p)) {
+		egl_error = EGL_BAD_NATIVE_PIXMAP;
+		return -1;
+	}
+	if (s->ctx)
+		gl_end_frame(&s->ctx->gl, 1);
+	pixmap_target(s, p);
+	if (s->ctx) {
+		s->ctx->gl.target = &s->target;
+		gl_viewport_update(&s->ctx->gl);
+		s->ctx->gl.state_dirty = 1;
+	}
+	return 0;
+}
+
+void n72_egl_set_mbx_fd(int fd)
+{
+	egl_plat_user_fd = fd;
 }
 
 EGLAPI EGLBoolean EGLAPIENTRY eglDestroySurface(EGLDisplay d, EGLSurface surface)
@@ -469,7 +532,7 @@ EGLAPI EGLBoolean EGLAPIENTRY eglDestroySurface(EGLDisplay d, EGLSurface surface
 	if (s->is_window) {
 		s->present.ops->finish(&s->present);
 		s->present.ops->destroy(&s->present);
-	} else if (s->target.cpu) {
+	} else if (s->target.cpu && !s->is_pixmap) {
 		egl_plat_target_free(&dp->plat, &s->target);
 	}
 	if (s->target.depth_cpu)

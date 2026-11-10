@@ -18,8 +18,9 @@
 #define EGLAPIENTRYP EGLAPIENTRY *
 
 struct n72_native_window;
+struct n72_native_pixmap;
 typedef struct n72_native_window *EGLNativeWindowType;
-typedef void *EGLNativePixmapType;
+typedef struct n72_native_pixmap *EGLNativePixmapType;	/* see <n72egl.h> */
 typedef void *EGLNativeDisplayType;
 
 /* EGL 1.2 names */
