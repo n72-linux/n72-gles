@@ -37,8 +37,6 @@ typedef khronos_int32_t EGLint;
 #define EGL_CAST(type, value) ((type)(value))
 #endif
 
-/* EGL_KHR_image / EGL_KHR_fence_sync types (unused here) */
-typedef intptr_t EGLNativeFileDescriptorKHR;
-typedef khronos_utime_nanoseconds_t EGLnsecsANDROID;
+/* (EGLNativeFileDescriptorKHR, EGLnsecsANDROID etc. come with <EGL/eglext.h>, the Khronos header) */
 
 #endif /* __eglplatform_h_ */

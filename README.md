@@ -1,6 +1,7 @@
 # n72-gles: OpenGL ES 1.1 + EGL for the iPod touch 2G's PowerVR MBX Lite
 
-A static `libGLESv1_CM` (with EGL in the same archive) for Linux on the
+A static `libGLESv1_CM` (with EGL in the same archive), and the shared
+`libEGL.so.1` / `libGLESv1_CM.so.1` / `libgbm.so.1` for other programs, for Linux on the
 iPod touch 2G (N72, S5L8720, ARM1176 + VFP, armel). The GLES 1.1 Common
 profile is implemented as a software front end (state, matrices, per-vertex
 transform and lighting, clipping) that hands screen-space primitives to a
@@ -14,12 +15,14 @@ Apache-2.0 notices).
 ## Layout
 
 ```
-include/        GLES/gl.h glext.h glplatform.h, EGL/egl.h, KHR/khrplatform.h (Khronos),
-                EGL/eglplatform.h and n72egl.h (ours: the native window struct)
+include/        GLES/gl.h glext.h glplatform.h, EGL/egl.h eglext.h, KHR/khrplatform.h (Khronos),
+                EGL/eglplatform.h and n72egl.h (ours: the native window struct), gbm.h (Mesa's API)
 src/gl_*.c      the GLES front end (state, matrix, light, array, draw, texture)
 src/be_mbx.c    MBX TA backend          src/be_sw.c   software backend
 src/egl.c       EGL 1.4 subset          src/present_*.c  window presentation (flip, copy, host)
 src/egl_plat_*  platform layer (/dev/mbx or host memory)
+src/gbm.c       libgbm on MBX contiguous buffers + the gbm_surface presentation
+src/exports.map the shared library's ABI         pkgconfig/  egl, glesv1_cm, gbm
 demos/          es1tri, es1cube, es1gears      tests/test_main.c   host test suite
 host/           shims so the MBX backend compiles and is unit-tested on the host
 ```
@@ -165,6 +168,65 @@ to another buffer, `n72_egl_set_mbx_fd()` shares the caller's `/dev/mbx`.
 blended A8 "glyphs" drawn over it under a scissor, pixel checks, `-s` copies
 it to the screen; expected: "samples ok" and on screen a white box, a yellow
 ring, a cyan diagonal and magenta dots over the grid, the top band untouched).
+
+## Third-party programs: shared libraries, GBM, SDL2
+
+`make` also builds `build/libn72gles.so.1`, one shared library (GL, EGL and
+GBM share state) that `make install DESTDIR=… PREFIX=/usr` installs under the
+standard names `libEGL.so.1`, `libGLESv1_CM.so.1` and `libgbm.so.1`
+(symlinks), with the headers (`EGL/`, `GLES/`, `KHR/`, `gbm.h`, `n72egl.h`)
+and `egl.pc`, `glesv1_cm.pc`, `gbm.pc`. The exported ABI is `gl*`, `egl*`,
+`gbm_*` and `n72_egl_*` (`src/exports.map`); it needs only libc and libm.
+The initramfs (`build-initramfs-n72.sh`) installs it into `/usr/lib`.
+`/dev/dri/card*` and `/dev/dri/renderD*` are `0660` with the `video` and
+`render` groups, so a program needs no root if its user is in both groups.
+
+Programs written for Mesa's KMS path work unchanged:
+
+- **libgbm** (`include/gbm.h`, `src/gbm.c`): Mesa's API and constants.
+  `gbm_create_device(card fd)` opens the GPU render node for memory; each bo
+  is one physically contiguous MBX buffer, exported as a dma-buf and imported
+  into the caller's DRM fd, so `gbm_bo_get_handle()` goes straight to
+  `drmModeAddFB(2)`. Formats XRGB8888 and ARGB8888, linear only (modifier
+  0), one plane, up to 2048x2048 (surfaces 1024x1024). `gbm_bo_write`,
+  user data, `gbm_bo_get_fd`, cursor bos (64x64 ARGB `CURSOR|WRITE`) work.
+- **EGL GBM platform**: client extensions `EGL_EXT_client_extensions
+  EGL_EXT_platform_base EGL_KHR_platform_gbm EGL_MESA_platform_gbm`;
+  `eglGetPlatformDisplay(EXT)(EGL_PLATFORM_GBM_KHR, gbm, …)` or
+  `eglGetDisplay(gbm)`. Four configs: XRGB8888 and ARGB8888 visuals
+  (`EGL_NATIVE_VISUAL_ID` = the fourcc), each with and without depth.
+  `eglCreate(Platform)WindowSurface` on a `gbm_surface` renders into its three
+  bos; after `eglSwapBuffers` the program takes the frame with
+  `gbm_surface_lock_front_buffer`, flips it itself and gives it back with
+  `gbm_surface_release_buffer` (Mesa's buffer states). EGL never touches the
+  display on this path, and the swap interval is the program's page flips.
+- **SDL2** (`linux-s5l87xx/freemyipod/build-sdl2-n72.sh`): SDL 2.26.5 built
+  with only the kmsdrm video driver, GLES1 and evdev input, linked against
+  Debian's libdrm and these libraries; it runs SDL's own `test/testgles.c`
+  (as `sdl-testgles`). The cross-build pkg-config modules are `libdrm`, `gbm`,
+  `egl`, `glesv1_cm`.
+- `demos/es1gbm.c` is the same flow written with raw DRM ioctls (no libdrm):
+  `es1gbm [-n frames] [-f xrgb|argb] [-d 0|1]`; `bin/es1gbm.so` is it linked
+  against the shared library.
+
+Limits (the hardware and this driver, not the API):
+
+- **OpenGL ES 1.1 only**: no GLES2 (the MBX Lite has no fragment shaders and
+  only Apple's VGP microcode); SDL must be built without GLES2, and programs
+  must ask for ES 1 (`EGL_CONTEXT_CLIENT_VERSION 1`). No desktop GL.
+- **One fullscreen program at a time**, no compositor: a GBM/KMS program needs
+  DRM master, so `n72-ui` must be stopped first (`killall n72-ui`).
+- **No client isolation**: the render node does not keep one program's GPU
+  memory from another's, nor recover a hung GPU per client; the kernel's
+  watchdog resets the whole core.
+- **No destination alpha** (`EGL_ALPHA_SIZE` 0 even for the ARGB visuals),
+  no stencil, no MSAA, no context sharing, one thread.
+- **glibc** (Debian 12, armel): built and linked against the toolchain's
+  glibc; a musl build is not done yet.
+- Programs that link `-lgbm` or `-lEGL` against these libraries record the
+  SONAME `libn72gles.so.1` (one file under three names). Programs built
+  against Mesa record `libgbm.so.1` / `libEGL.so.1`, which the symlinks
+  satisfy.
 
 ## What is implemented
 

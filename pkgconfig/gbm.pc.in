@@ -1,0 +1,9 @@
+prefix=@PREFIX@
+libdir=${prefix}/lib
+includedir=${prefix}/include
+
+Name: gbm
+Description: n72-gles generic buffer management (MBX contiguous scan-out buffers)
+Version: 21.0.0
+Libs: -L${libdir} -lgbm
+Cflags: -I${includedir}

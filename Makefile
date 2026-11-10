@@ -1,7 +1,11 @@
 # n72-gles: OpenGL ES 1.1 + EGL for the iPod touch 2G's MBX Lite.
 #
 #   make            cross-build (armel) in the n72-build container: build/libGLESv1_CM.a,
-#                   build/libEGL.a and the demos in bin/
+#                   build/libEGL.a, the shared build/libn72gles.so.1 (installed as
+#                   libEGL.so.1 and libGLESv1_CM.so.1) and the demos in bin/
+#   make install DESTDIR=dir PREFIX=/usr
+#                   headers, libraries (+ .so links: libEGL, libGLESv1_CM, libgbm)
+#                   and egl.pc / glesv1_cm.pc / gbm.pc
 #   make host       host build with the software backend: build/host/*, demos in build/host/bin
 #   make test       host unit tests (software backend + recorded TA streams)
 #   make docker     run the cross build inside docker from the host
@@ -29,14 +33,17 @@ GL_SRCS    = src/gl_state.c src/gl_matrix.c src/gl_light.c src/gl_array.c src/gl
 BE_MBX     = src/be_mbx.c src/mbxmem.c
 BE_SW      = src/be_sw.c
 EGL_SRCS   = src/egl.c
-ARM_SRCS   = $(GL_SRCS) $(BE_MBX) $(BE_SW) $(EGL_SRCS) src/egl_plat_mbx.c src/present_flip.c src/present_kms.c src/present_mem.c
+ARM_SRCS   = $(GL_SRCS) $(BE_MBX) $(BE_SW) $(EGL_SRCS) src/egl_plat_mbx.c src/present_flip.c src/present_kms.c src/present_mem.c src/gbm.c
 HOST_SRCS  = $(GL_SRCS) $(BE_SW) src/be_mbx.c host/mbxmem_host.c $(EGL_SRCS) src/egl_plat_host.c src/present_mem.c
 
-DEMOS      = es1tri es1cube es1gears es1pixmap es1blendz
+DEMOS      = es1tri es1cube es1gears es1pixmap es1blendz es1gbm
 ARM_OBJS   = $(patsubst src/%.c,build/arm/%.o,$(ARM_SRCS))
+PIC_OBJS   = $(patsubst src/%.c,build/pic/%.o,$(ARM_SRCS))
+SOVER      = 1
+PREFIX    ?= /usr
 HOST_OBJS  = $(patsubst %.c,build/host/%.o,$(HOST_SRCS))
 
-all: build/libGLESv1_CM.a $(addprefix bin/,$(DEMOS))
+all: build/libGLESv1_CM.a build/libEGL.a build/libn72gles.so.$(SOVER) $(addprefix bin/,$(DEMOS)) bin/es1gbm.so
 
 build/arm/%.o: src/%.c | build/arm
 	$(CC_ARM) $(ARMFLAGS) -MMD -MP -c $< -o $@
@@ -51,9 +58,40 @@ build/libGLESv1_CM.a: $(ARM_OBJS)
 build/libEGL.a: build/libGLESv1_CM.a
 	cp $< $@
 
+# shared: one library, two standard names (EGL and GL share the context state)
+build/pic/%.o: src/%.c | build/pic
+	$(CC_ARM) $(ARMFLAGS) -fPIC -MMD -MP -c $< -o $@
+
+build/pic:
+	mkdir -p $@
+
+build/libn72gles.so.$(SOVER): $(PIC_OBJS) src/exports.map
+	$(CC_ARM) -shared -Wl,-soname,libn72gles.so.$(SOVER) -Wl,--version-script=src/exports.map \
+		-Wl,--gc-sections -o $@ $(PIC_OBJS) -lm -lpthread
+	$(STRIP_ARM) --strip-unneeded $@
+
+install: build/libGLESv1_CM.a build/libEGL.a build/libn72gles.so.$(SOVER)
+	install -d $(DESTDIR)$(PREFIX)/lib/pkgconfig $(DESTDIR)$(PREFIX)/include
+	cp -R include/EGL include/GLES include/KHR include/n72egl.h include/gbm.h $(DESTDIR)$(PREFIX)/include/
+	install -m 0755 build/libn72gles.so.$(SOVER) $(DESTDIR)$(PREFIX)/lib/
+	for n in libEGL libGLESv1_CM libgbm; do \
+		ln -sf libn72gles.so.$(SOVER) $(DESTDIR)$(PREFIX)/lib/$$n.so.$(SOVER); \
+		ln -sf $$n.so.$(SOVER) $(DESTDIR)$(PREFIX)/lib/$$n.so; \
+	done
+	install -m 0644 build/libGLESv1_CM.a build/libEGL.a $(DESTDIR)$(PREFIX)/lib/
+	for p in egl glesv1_cm gbm; do \
+		sed 's|@PREFIX@|$(PREFIX)|' pkgconfig/$$p.pc.in > $(DESTDIR)$(PREFIX)/lib/pkgconfig/$$p.pc; \
+	done
+
 bin/%: demos/%.c build/libGLESv1_CM.a
 	mkdir -p bin
 	$(CC_ARM) $(ARMFLAGS) -static -Wl,--gc-sections -o $@ $< build/libGLESv1_CM.a -lm -lpthread
+	$(STRIP_ARM) $@
+
+# the same demo linked against the shared library (checks the installed ABI)
+bin/es1gbm.so: demos/es1gbm.c build/libn72gles.so.$(SOVER)
+	mkdir -p bin
+	$(CC_ARM) $(ARMFLAGS) -o $@ $< build/libn72gles.so.$(SOVER) -lm
 	$(STRIP_ARM) $@
 
 # ------------------------------------------------------------- host build
@@ -67,6 +105,9 @@ build/host/%.o: %.c
 build/host/libGLESv1_CM_host.a: $(HOST_OBJS)
 	rm -f $@
 	ar rcs $@ $^
+
+build/host/bin/es1gbm:
+	@true			# device only (GBM/KMS)
 
 build/host/bin/%: demos/%.c build/host/libGLESv1_CM_host.a
 	@mkdir -p build/host/bin
@@ -85,7 +126,7 @@ docker:
 clean:
 	rm -rf build bin
 
-.PHONY: all host test docker clean
+.PHONY: all host test docker clean install
 
 # header dependencies (a changed struct must rebuild every user)
--include $(wildcard build/arm/*.d) $(shell find build/host -name '*.d' 2>/dev/null)
+-include $(wildcard build/arm/*.d build/pic/*.d) $(shell find build/host -name '*.d' 2>/dev/null)

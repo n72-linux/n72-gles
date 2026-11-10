@@ -1,26 +1,48 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * n72-gles: a minimal EGL 1.4 for one display (/dev/mbx or host memory),
- * two configs (XRGB8888 with and without a depth buffer), GLES 1 contexts,
- * window surfaces presented by page flips, and pbuffers.
+ * n72-gles: a minimal EGL 1.4 for one display (the MBX render node or
+ * /dev/mbx, or host memory), four configs (XRGB8888 / ARGB8888 visuals, with
+ * and without a depth buffer), GLES 1 contexts, window surfaces presented by
+ * page flips, pixmaps and pbuffers.
+ *
+ * The GBM platform (EGL_KHR/MESA_platform_gbm, through EGL_EXT_platform_base
+ * or eglGetDisplay(struct gbm_device *)): window surfaces on a gbm_surface
+ * render into its buffers, and the client shows them with KMS
+ * (gbm_surface_lock_front_buffer + drmModePageFlip), like on Mesa.
  */
 #include <stdlib.h>
 #include <string.h>
 #include <EGL/egl.h>
+#include <EGL/eglext.h>
 #include "egl_plat.h"
 #include "n72egl.h"
+#ifndef N72_HOST
+#include "gbm_int.h"
+#endif
 
 #define N72_EGL_MAGIC_DPY	0x4e377064
 #define N72_EGL_MAGIC_CTX	0x4e377063
 #define N72_EGL_MAGIC_SURF	0x4e377073
 
 struct egl_config {
-	EGLint id, depth_size;
+	EGLint id, depth_size, visual;
 };
 
-static const struct egl_config configs[2] = {
-	{ 1, 24 },	/* XRGB8888 + depth */
-	{ 2, 0 },	/* XRGB8888 */
+#define FOURCC_XR24	0x34325258
+#define FOURCC_AR24	0x34325241
+#define NCONFIGS	4
+
+/*
+ * The colour buffer is 32 bits per pixel either way. The ARGB8888-visual
+ * configs exist for GBM clients that ask for that scan-out format (SDL2):
+ * EGL_ALPHA_SIZE stays 0 (destination alpha is not part of the GL contract
+ * here), the display ignores the alpha byte.
+ */
+static const struct egl_config configs[NCONFIGS] = {
+	{ 1, 24, FOURCC_XR24 },	/* XRGB8888 + depth */
+	{ 2, 0, FOURCC_XR24 },	/* XRGB8888 */
+	{ 3, 24, FOURCC_AR24 },	/* ARGB8888 visual + depth */
+	{ 4, 0, FOURCC_AR24 },	/* ARGB8888 visual */
 };
 
 struct egl_display {
@@ -29,6 +51,7 @@ struct egl_display {
 	struct egl_display_plat plat;
 	struct backend *be;
 	int be_users;
+	void *gbm;		/* struct gbm_device * of a GBM-platform display */
 };
 
 struct egl_surface {
@@ -83,8 +106,10 @@ static struct egl_display *dpy_of(EGLDisplay d, int need_init)
 
 static const struct egl_config *cfg_of(EGLConfig c)
 {
-	if (c == (EGLConfig)&configs[0] || c == (EGLConfig)&configs[1])
-		return c;
+	const struct egl_config *k = c;
+
+	if (k >= &configs[0] && k < &configs[NCONFIGS])
+		return k;
 	egl_error = EGL_BAD_CONFIG;
 	return NULL;
 }
@@ -121,11 +146,59 @@ EGLAPI EGLint EGLAPIENTRY eglGetError(void)
 	return e;
 }
 
+static EGLDisplay gbm_display(void *gbm)
+{
+#ifndef N72_HOST
+	if (!n72_gbm_is_device(gbm)) {
+		egl_error = EGL_BAD_PARAMETER;
+		return EGL_NO_DISPLAY;
+	}
+	/* one display: a second, different gbm device while initialized is refused */
+	if (the_display.initialized && the_display.gbm != gbm) {
+		egl_error = EGL_BAD_ACCESS;
+		return EGL_NO_DISPLAY;
+	}
+	the_display.gbm = gbm;
+	return &the_display;
+#else
+	(void)gbm;
+	egl_error = EGL_BAD_PARAMETER;
+	return EGL_NO_DISPLAY;
+#endif
+}
+
 EGLAPI EGLDisplay EGLAPIENTRY eglGetDisplay(EGLNativeDisplayType id)
 {
-	if (id != EGL_DEFAULT_DISPLAY)
+	if (id == EGL_DEFAULT_DISPLAY) {
+		if (!the_display.initialized)
+			the_display.gbm = NULL;
+		return &the_display;
+	}
+	return gbm_display(id);	/* Mesa accepts a struct gbm_device * here too */
+}
+
+EGLAPI EGLDisplay EGLAPIENTRY eglGetPlatformDisplayEXT(EGLenum platform, void *native_display,
+						       const EGLint *attribs)
+{
+	if (attribs && attribs[0] != EGL_NONE) {
+		egl_error = EGL_BAD_ATTRIBUTE;
 		return EGL_NO_DISPLAY;
-	return &the_display;
+	}
+	if (platform != EGL_PLATFORM_GBM_KHR) {
+		egl_error = EGL_BAD_PARAMETER;
+		return EGL_NO_DISPLAY;
+	}
+	return eglGetDisplay(native_display);
+}
+
+EGLAPI EGLDisplay EGLAPIENTRY eglGetPlatformDisplay(EGLenum platform, void *native_display,
+						    const EGLAttrib *attribs)
+{
+	if (attribs && attribs[0] != EGL_NONE) {
+		egl_error = EGL_BAD_ATTRIBUTE;
+		return EGL_NO_DISPLAY;
+	}
+	return eglGetPlatformDisplayEXT(platform, native_display, NULL);
 }
 
 EGLAPI EGLBoolean EGLAPIENTRY eglInitialize(EGLDisplay d, EGLint *major, EGLint *minor)
@@ -135,7 +208,15 @@ EGLAPI EGLBoolean EGLAPIENTRY eglInitialize(EGLDisplay d, EGLint *major, EGLint 
 	if (!dp)
 		return EGL_FALSE;
 	if (!dp->initialized) {
-		if (egl_plat_open(&dp->plat))
+		int user_fd = egl_plat_user_fd, r;
+
+#ifndef N72_HOST
+		if (dp->gbm)
+			egl_plat_user_fd = n72_gbm_gpu_fd(dp->gbm);	/* the bos' GPU fd */
+#endif
+		r = egl_plat_open(&dp->plat);
+		egl_plat_user_fd = user_fd;
+		if (r)
 			return fail(EGL_NOT_INITIALIZED);
 		dp->be = egl_plat_backend(&dp->plat);
 		if (!dp->be) {
@@ -163,11 +244,20 @@ EGLAPI EGLBoolean EGLAPIENTRY eglTerminate(EGLDisplay d)
 		egl_plat_close(&dp->plat);
 		dp->initialized = 0;
 	}
+	dp->gbm = NULL;
 	return EGL_TRUE;
 }
 
 EGLAPI const char *EGLAPIENTRY eglQueryString(EGLDisplay d, EGLint name)
 {
+	if (d == EGL_NO_DISPLAY && name == EGL_EXTENSIONS) {
+#ifndef N72_HOST
+		return "EGL_EXT_client_extensions EGL_EXT_platform_base EGL_KHR_platform_gbm "
+		       "EGL_MESA_platform_gbm";
+#else
+		return "EGL_EXT_client_extensions";
+#endif
+	}
 	if (!dpy_of(d, 1))
 		return NULL;
 	switch (name) {
@@ -206,7 +296,7 @@ static EGLint config_attr(const struct egl_config *c, EGLint attr, EGLint *v)
 	case EGL_SURFACE_TYPE: *v = EGL_WINDOW_BIT | EGL_PBUFFER_BIT | EGL_PIXMAP_BIT; break;
 	case EGL_RENDERABLE_TYPE: case EGL_CONFORMANT: *v = EGL_OPENGL_ES_BIT; break;
 	case EGL_NATIVE_RENDERABLE: *v = EGL_TRUE; break;
-	case EGL_NATIVE_VISUAL_ID: *v = 0; break;
+	case EGL_NATIVE_VISUAL_ID: *v = c->visual; break;
 	case EGL_NATIVE_VISUAL_TYPE: *v = EGL_NONE; break;
 	case EGL_SAMPLES: case EGL_SAMPLE_BUFFERS: *v = 0; break;
 	case EGL_LEVEL: *v = 0; break;
@@ -242,10 +332,10 @@ EGLAPI EGLBoolean EGLAPIENTRY eglGetConfigs(EGLDisplay d, EGLConfig *cfgs, EGLin
 	if (!num)
 		return fail(EGL_BAD_PARAMETER);
 	if (!cfgs) {
-		*num = 2;
+		*num = NCONFIGS;
 		return EGL_TRUE;
 	}
-	for (i = 0; i < 2 && i < size; i++)
+	for (i = 0; i < NCONFIGS && i < size; i++)
 		cfgs[i] = (EGLConfig)&configs[i];
 	*num = i;
 	return EGL_TRUE;
@@ -255,8 +345,8 @@ EGLAPI EGLBoolean EGLAPIENTRY eglChooseConfig(EGLDisplay d, const EGLint *attrib
 					      EGLint size, EGLint *num)
 {
 	EGLint want_depth = 0, want_stencil = 0, want_alpha = 0, want_id = 0, surf = EGL_WINDOW_BIT;
-	EGLint rtype = EGL_OPENGL_ES_BIT, samples = 0, i, n = 0;
-	int order[2] = { 1, 0 };	/* smaller depth first (EGL sort rule) */
+	EGLint rtype = EGL_OPENGL_ES_BIT, samples = 0, want_visual = EGL_DONT_CARE, i, n = 0;
+	int order[NCONFIGS] = { 1, 3, 0, 2 };	/* smaller depth first (EGL sort rule) */
 
 	if (!dpy_of(d, 1))
 		return EGL_FALSE;
@@ -270,6 +360,7 @@ EGLAPI EGLBoolean EGLAPIENTRY eglChooseConfig(EGLDisplay d, const EGLint *attrib
 		case EGL_STENCIL_SIZE: want_stencil = v; break;
 		case EGL_ALPHA_SIZE: want_alpha = v; break;
 		case EGL_CONFIG_ID: want_id = v; break;
+		case EGL_NATIVE_VISUAL_ID: want_visual = v; break;
 		case EGL_SURFACE_TYPE: surf = v; break;
 		case EGL_RENDERABLE_TYPE: rtype = v; break;
 		case EGL_SAMPLES: case EGL_SAMPLE_BUFFERS: samples = v; break;
@@ -291,16 +382,14 @@ EGLAPI EGLBoolean EGLAPIENTRY eglChooseConfig(EGLDisplay d, const EGLint *attrib
 		*num = 0;
 		return EGL_TRUE;
 	}
-	if (want_depth > 0) {
-		order[0] = 0;
-		order[1] = -1;		/* only the depth config satisfies it */
-	}
-	for (i = 0; i < 2; i++) {
+	for (i = 0; i < NCONFIGS; i++) {
 		int k = order[i];
 
-		if (k < 0)
-			continue;
+		if (want_depth > 0 && !configs[k].depth_size)
+			continue;	/* only the depth configs satisfy it */
 		if (want_id && configs[k].id != want_id)
+			continue;
+		if (want_visual != EGL_DONT_CARE && configs[k].visual != want_visual)
 			continue;
 		if (cfgs && n < size)
 			cfgs[n] = (EGLConfig)&configs[k];
@@ -336,6 +425,55 @@ static void surface_set_buffer(struct egl_surface *s, int idx)
 	s->target.stride = b->stride;
 }
 
+#ifndef N72_HOST
+/* a window surface on a gbm_surface: renders into its bos, the client flips */
+static EGLSurface gbm_window_surface(struct egl_display *dp, const struct egl_config *cfg,
+				     struct gbm_surface *gs)
+{
+	struct egl_surface *s;
+	uint32_t w, h, format;
+
+	/* the bos must belong to the GPU fd this display renders with */
+	if (n72_gbm_gpu_fd(n72_gbm_surface_device(gs)) != dp->plat.fd) {
+		egl_error = EGL_BAD_NATIVE_WINDOW;
+		return EGL_NO_SURFACE;
+	}
+	n72_gbm_surface_size(gs, &w, &h, &format);
+	if (format != (uint32_t)cfg->visual && format != FOURCC_XR24 && format != FOURCC_AR24) {
+		egl_error = EGL_BAD_MATCH;
+		return EGL_NO_SURFACE;
+	}
+	s = surface_new(dp, cfg);
+	if (!s) {
+		egl_error = EGL_BAD_ALLOC;
+		return EGL_NO_SURFACE;
+	}
+	s->is_window = 1;
+	s->width = w;
+	s->height = h;
+	s->present.ops = &present_gbm_ops;
+	s->present.priv = gs;
+	s->present.fd = dp->plat.fd;
+	s->present.width = w;
+	s->present.height = h;
+	if (s->present.ops->init(&s->present)) {
+		free(s);
+		egl_error = EGL_BAD_ALLOC;	/* or a second EGL surface on the same gbm_surface */
+		return EGL_NO_SURFACE;
+	}
+	s->target.width = w;
+	s->target.height = h;
+	surface_set_buffer(s, s->present.ops->acquire(&s->present));
+	if (cfg->depth_size && egl_plat_depth_alloc(&dp->plat, &s->target)) {
+		s->present.ops->destroy(&s->present);
+		free(s);
+		egl_error = EGL_BAD_ALLOC;
+		return EGL_NO_SURFACE;
+	}
+	return s;
+}
+#endif
+
 EGLAPI EGLSurface EGLAPIENTRY eglCreateWindowSurface(EGLDisplay d, EGLConfig config, EGLNativeWindowType win,
 						     const EGLint *attribs)
 {
@@ -347,6 +485,10 @@ EGLAPI EGLSurface EGLAPIENTRY eglCreateWindowSurface(EGLDisplay d, EGLConfig con
 	if (!dp || !(cfg = cfg_of(config)))
 		return EGL_NO_SURFACE;
 	(void)attribs;
+#ifndef N72_HOST
+	if (n72_gbm_is_surface(win))
+		return gbm_window_surface(dp, cfg, (struct gbm_surface *)win);
+#endif
 	if (win) {
 		w = win->width;
 		h = win->height;
@@ -489,6 +631,32 @@ EGLAPI EGLSurface EGLAPIENTRY eglCreatePixmapSurface(EGLDisplay d, EGLConfig con
 	s->is_pixmap = 1;
 	pixmap_target(s, pixmap);	/* no depth buffer, whatever the config says */
 	return s;
+}
+
+EGLAPI EGLSurface EGLAPIENTRY eglCreatePlatformWindowSurfaceEXT(EGLDisplay d, EGLConfig config, void *win,
+								 const EGLint *attribs)
+{
+	return eglCreateWindowSurface(d, config, win, attribs);
+}
+
+EGLAPI EGLSurface EGLAPIENTRY eglCreatePlatformWindowSurface(EGLDisplay d, EGLConfig config, void *win,
+							      const EGLAttrib *attribs)
+{
+	(void)attribs;		/* none are taken (EGL_RENDER_BUFFER is always back) */
+	return eglCreateWindowSurface(d, config, win, NULL);
+}
+
+EGLAPI EGLSurface EGLAPIENTRY eglCreatePlatformPixmapSurfaceEXT(EGLDisplay d, EGLConfig config, void *pixmap,
+								 const EGLint *attribs)
+{
+	return eglCreatePixmapSurface(d, config, pixmap, attribs);
+}
+
+EGLAPI EGLSurface EGLAPIENTRY eglCreatePlatformPixmapSurface(EGLDisplay d, EGLConfig config, void *pixmap,
+							      const EGLAttrib *attribs)
+{
+	(void)attribs;
+	return eglCreatePixmapSurface(d, config, pixmap, NULL);
 }
 
 int n72_egl_pixmap_retarget(void *surface, const struct n72_native_pixmap *p)
@@ -796,8 +964,26 @@ EGLAPI EGLBoolean EGLAPIENTRY eglWaitNative(EGLint engine)
 
 EGLAPI __eglMustCastToProperFunctionPointerType EGLAPIENTRY eglGetProcAddress(const char *name)
 {
-	(void)name;
-	return NULL;	/* no extension entry points */
+	static const struct { const char *name; __eglMustCastToProperFunctionPointerType f; } fns[] = {
+		{ "eglGetPlatformDisplayEXT", (__eglMustCastToProperFunctionPointerType)eglGetPlatformDisplayEXT },
+		{ "eglCreatePlatformWindowSurfaceEXT",
+		  (__eglMustCastToProperFunctionPointerType)eglCreatePlatformWindowSurfaceEXT },
+		{ "eglCreatePlatformPixmapSurfaceEXT",
+		  (__eglMustCastToProperFunctionPointerType)eglCreatePlatformPixmapSurfaceEXT },
+		{ "eglGetPlatformDisplay", (__eglMustCastToProperFunctionPointerType)eglGetPlatformDisplay },
+		{ "eglCreatePlatformWindowSurface",
+		  (__eglMustCastToProperFunctionPointerType)eglCreatePlatformWindowSurface },
+		{ "eglCreatePlatformPixmapSurface",
+		  (__eglMustCastToProperFunctionPointerType)eglCreatePlatformPixmapSurface },
+	};
+	unsigned int i;
+
+	if (!name)
+		return NULL;
+	for (i = 0; i < sizeof(fns) / sizeof(fns[0]); i++)
+		if (!strcmp(name, fns[i].name))
+			return fns[i].f;
+	return NULL;
 }
 
 /* n72 extra: the current draw target's pixels (for tests and frame dumps) */

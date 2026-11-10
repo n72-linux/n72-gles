@@ -1,0 +1,9 @@
+prefix=@PREFIX@
+libdir=${prefix}/lib
+includedir=${prefix}/include
+
+Name: glesv1_cm
+Description: n72-gles OpenGL ES 1.1 Common profile (iPod touch 2G, PowerVR MBX Lite)
+Version: 1.1
+Libs: -L${libdir} -lGLESv1_CM
+Cflags: -I${includedir}
