@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <linux/apple-mbx.h>
 #include "gl_context.h"
 #include "mbxmem.h"
@@ -82,6 +83,7 @@ struct mbx_backend {
 	struct be_state cur_state;	/* as set by the front end (re-applied after a mid-draw flush) */
 	int sc_x, sc_y, sc_w, sc_h, sc_sent;
 	/* options */
+	int opt_quad_strips, block_strip;
 	int opt_preamble, opt_discard, opt_dither, opt_twiddle, opt_mipmap, opt_block_tris, opt_verbose;
 	int opt_blend_type, opt_xyzw, opt_clkgate;
 	int opt_blend_mode;	/* 0 translucent object (GL), 1 punch-through object, 2 destination as a texture (MBX2D style) */
@@ -95,7 +97,16 @@ struct mbx_backend {
 	int vp_sent;
 	uint32_t timeout_ms, max_words;
 	int opt_stats;
+	uint64_t t_scene;	/* scene start (N72_GLES_STATS) */
 };
+
+static uint64_t now_us(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
 
 static int env_int(const char *n, int def)
 {
@@ -144,6 +155,7 @@ static void end_block(struct mbx_backend *m)
 		put(m, 3);
 		m->block_tris = 0;
 	}
+	m->block_strip = 0;
 }
 
 /* The scene start iOS sends: region clip control, then the PRN739 dummy triangle. */
@@ -161,9 +173,12 @@ static void preamble(struct mbx_backend *m)
 		put(m, 3);
 	}
 	m->preamble_words = m->nwords;
+	if (m->opt_stats)
+		m->t_scene = now_us();
 	m->drew = 0;
 	m->have_state = 0;
 	m->block_tris = 0;
+	m->block_strip = 0;
 	m->sc_sent = 0;
 	m->full_clear_first = 0;
 	m->vp_sent = 0;
@@ -573,6 +588,37 @@ static void mbx_draw(struct backend *b, enum be_prim prim, const struct be_verte
 		if (reserve(m, (uint32_t)n * vw + n / 3 * 4 + 8))
 			goto full;
 		for (i = 0; i + 2 < n; i += 3) {
+			/*
+			 * A quad as two triangles (a b c)(a c d), as text and
+			 * images come: one four-vertex strip a b d c instead
+			 * (29 words rather than 42). Strips carry no cull or
+			 * offset bits (iOS: ctx[0x98] & 0x8000000 | 0x40000000),
+			 * so only for the plain list header.
+			 */
+			if (m->opt_quad_strips && i + 5 < n && m->last_hdr == HDR_LIST &&
+			    !memcmp(&v[i + 3], &v[i], sizeof(*v)) &&
+			    !memcmp(&v[i + 4], &v[i + 2], sizeof(*v))) {
+				if (m->block_tris && (!m->block_strip || m->opt_quad_strips == 2))
+					end_block(m);
+				if (!m->block_tris) {
+					put(m, HDR_STRIP);
+					put(m, VGP_ENABLES);
+					m->block_strip = 1;
+				} else {
+					put(m, 2);	/* ends the strip inside the block */
+				}
+				put_vertex(m, &v[i], fmt);
+				put_vertex(m, &v[i + 1], fmt);
+				put_vertex(m, &v[i + 5], fmt);
+				put_vertex(m, &v[i + 2], fmt);
+				m->block_tris += 2;
+				i += 3;
+				if (m->block_tris >= (uint32_t)m->opt_block_tris)
+					end_block(m);
+				continue;
+			}
+			if (m->block_strip)
+				end_block(m);
 			if (!m->block_tris) {
 				put(m, m->last_hdr);
 				put(m, VGP_ENABLES);
@@ -695,6 +741,7 @@ static int mbx_be_flush(struct backend *b)
 	struct mbx_backend *m = (struct mbx_backend *)b;
 	struct be_target *t = b->target;
 	struct mbx_ta_frame fr;
+	uint64_t t_sub;
 	int ret;
 
 	if (!b->frame_open || !m->drew)
@@ -733,6 +780,7 @@ static int mbx_be_flush(struct backend *b)
 			for (i = 0; i < m->nwords; i++)
 				fprintf(stderr, "  ta[%4u] = %08x\n", i, m->words[i]);
 	}
+	t_sub = m->opt_stats ? now_us() : 0;
 	ret = mbx_ta_submit(m->fd, &fr);
 	b->stat_submits++;
 	b->stat_words += m->nwords;
@@ -742,7 +790,9 @@ static int mbx_be_flush(struct backend *b)
 		fprintf(stderr, "be_mbx: MBX_IOC_TA_FRAME failed: stage %u status %08x (%u words)\n",
 			fr.stage, fr.status, m->nwords);
 	else if (m->opt_stats)
-		fprintf(stderr, "be_mbx: %u words, TA %u us, render %u us\n", m->nwords, fr.ta_us, fr.render_us);
+		fprintf(stderr, "be_mbx: %u words, TA %u us, render %u us, ioctl %u us, since scene start %u us\n",
+			m->nwords, fr.ta_us, fr.render_us, (unsigned)(now_us() - t_sub),
+			(unsigned)(t_sub - m->t_scene));
 	m->submitted++;
 	preamble(m);
 	return ret;
@@ -800,6 +850,7 @@ struct backend *be_mbx_create(int fd)
 	m->opt_twiddle = env_int("N72_GLES_TWIDDLE", 0);
 	m->opt_mipmap = env_int("N72_GLES_MIPMAP", 0);
 	m->opt_block_tris = env_int("N72_GLES_BLOCK_TRIS", 32);
+	m->opt_quad_strips = env_int("N72_GLES_QUAD_STRIPS", 1);
 	m->opt_blend_type = env_int("N72_GLES_BLEND_TYPE", 1);
 	{
 		const char *e = getenv("N72_GLES_BLEND_MODE");

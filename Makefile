@@ -36,7 +36,7 @@ HOST_OBJS  = $(patsubst %.c,build/host/%.o,$(HOST_SRCS))
 all: build/libGLESv1_CM.a $(addprefix bin/,$(DEMOS))
 
 build/arm/%.o: src/%.c | build/arm
-	$(CC_ARM) $(ARMFLAGS) -c $< -o $@
+	$(CC_ARM) $(ARMFLAGS) -MMD -MP -c $< -o $@
 
 build/arm:
 	mkdir -p $@
@@ -59,7 +59,7 @@ host: build/host/libGLESv1_CM_host.a $(addprefix build/host/bin/,$(DEMOS)) build
 
 build/host/%.o: %.c
 	@mkdir -p $(dir $@)
-	$(HOSTCC) $(HOSTFLAGS) -c $< -o $@
+	$(HOSTCC) $(HOSTFLAGS) -MMD -MP -c $< -o $@
 
 build/host/libGLESv1_CM_host.a: $(HOST_OBJS)
 	rm -f $@
@@ -83,3 +83,6 @@ clean:
 	rm -rf build bin
 
 .PHONY: all host test docker clean
+
+# header dependencies (a changed struct must rebuild every user)
+-include $(wildcard build/arm/*.d) $(shell find build/host -name '*.d' 2>/dev/null)

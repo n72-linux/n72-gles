@@ -12,6 +12,8 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <stdio.h>
 #include "gl_context.h"
 
 #define OUT_CAP		(3 * 1024)	/* vertices per backend draw */
@@ -43,6 +45,8 @@ struct draw_env {
 	uint32_t reject_mask;			/* outcode bits that matter for rejection */
 	uint32_t clip_mask;			/* bits that force clipping */
 	int flat;
+	int const_col;				/* one colour for every vertex (no array, light or fog) */
+	uint32_t const_abgr;
 	int textured;
 	int fog_pass;				/* emit a second fogged pass */
 	int cull;				/* 0 none, else cull_face */
@@ -180,6 +184,8 @@ static void transform_range(struct draw_env *e, int lo, int hi)
 	float cur_col[4], cur_nrm[3];
 	float us = tex ? c->bound[0]->u_scale : 1.f, vs = tex ? c->bound[0]->v_scale : 1.f;
 	struct xvert *xv = c->xv;
+	/* ortho / 2D: the w row is (0 0 0 1) */
+	int affine = mvp[3] == 0.f && mvp[7] == 0.f && mvp[11] == 0.f && mvp[15] == 1.f;
 
 	memcpy(cur_col, c->color, 16);
 	memcpy(cur_nrm, c->normal, 12);
@@ -211,7 +217,7 @@ static void transform_range(struct draw_env *e, int lo, int hi)
 		o->x = mvp[0] * v[0] + mvp[4] * v[1] + mvp[8] * v[2] + mvp[12] * v[3];
 		o->y = mvp[1] * v[0] + mvp[5] * v[1] + mvp[9] * v[2] + mvp[13] * v[3];
 		o->z = mvp[2] * v[0] + mvp[6] * v[1] + mvp[10] * v[2] + mvp[14] * v[3];
-		o->w = mvp[3] * v[0] + mvp[7] * v[1] + mvp[11] * v[2] + mvp[15] * v[3];
+		o->w = affine ? v[3] : mvp[3] * v[0] + mvp[7] * v[1] + mvp[11] * v[2] + mvp[15] * v[3];
 
 		if (cp) {
 			fc(cp, 4, col);
@@ -490,7 +496,8 @@ static void process_tri(struct draw_env *e, const struct xvert *v0, const struct
 {
 	struct gl_context *c = e->c;
 	uint32_t oc_and = v0->oc & v1->oc & v2->oc, oc_or = v0->oc | v1->oc | v2->oc;
-	uint32_t flat_abgr = e->flat ? pack_abgr(v2->r, v2->g, v2->b, v2->a) : 0;
+	int flat = e->flat || e->const_col;
+	uint32_t flat_abgr = e->const_col ? e->const_abgr : e->flat ? pack_abgr(v2->r, v2->g, v2->b, v2->a) : 0;
 	struct be_vertex w[MAX_POLY];
 	float fog[MAX_POLY];
 	int i, n;
@@ -500,9 +507,9 @@ static void process_tri(struct draw_env *e, const struct xvert *v0, const struct
 	if (!(oc_or & e->clip_mask) && v0->w > 0.f && v1->w > 0.f && v2->w > 0.f) {
 		float area;
 
-		to_window(c, v0, &w[0], flat_abgr, e->flat);
-		to_window(c, v1, &w[1], flat_abgr, e->flat);
-		to_window(c, v2, &w[2], flat_abgr, e->flat);
+		to_window(c, v0, &w[0], flat_abgr, flat);
+		to_window(c, v1, &w[1], flat_abgr, flat);
+		to_window(c, v2, &w[2], flat_abgr, flat);
 		area = tri_area(&w[0], &w[1], &w[2]);
 		if (cull_test(e, area))
 			return;
@@ -527,7 +534,7 @@ static void process_tri(struct draw_env *e, const struct xvert *v0, const struct
 		for (i = 0; i < n; i++) {
 			if (poly[i].w <= 0.f)
 				return;
-			to_window(c, &poly[i], &w[i], flat_abgr, e->flat);
+			to_window(c, &poly[i], &w[i], flat_abgr, flat);
 			fog[i] = poly[i].fog;
 		}
 		for (i = 1; i + 1 < n; i++)
@@ -768,6 +775,146 @@ static void fog_pass_flush(struct draw_env *e)
 	c->state_dirty = 1;
 }
 
+/*
+ * 2D fast path (UI text and images): an affine transform (w = 1), one
+ * colour, no lighting, fog or culling, float arrays. Vertices go straight
+ * to window coordinates; only triangles that touch a clip plane (scissor,
+ * guard band, z) take the general clipper. N72_GLES_FAST2D=0 disables it.
+ */
+struct fast_aux { float x, y, z; uint32_t oc; };
+
+static int dt_on = -1;			/* N72_GLES_DRAWTIME: per-draw timing */
+static uint64_t dt[4];
+
+static uint64_t dt_now(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+
+static int fast_tris(struct draw_env *e, GLint first, GLsizei count, const uint8_t *idx8,
+		     const uint16_t *idx16, int lo, int hi)
+{
+	struct gl_context *c = e->c;
+	const struct gl_array *va = &c->va_vertex, *ta = &c->va_tex[0];
+	const float *m = c->mvp;
+	const uint8_t *vp, *tp = NULL;
+	int n = hi - lo + 1, i, pi, vsz = va->size;
+	/* xv holds 48 bytes a vertex: window vertices (24) then the clip data (16) */
+	struct be_vertex *wv = (struct be_vertex *)c->xv;
+	struct fast_aux *ax = (struct fast_aux *)(wv + n);
+	float gb = c->guard_band, us = 1.f, vs = 1.f, tu = 0.f, tv = 0.f;
+
+	if (!c->opt_fast2d || !e->const_col || e->cull || e->fog_pass || c->en_clip[0] ||
+	    m[3] != 0.f || m[7] != 0.f || m[11] != 0.f || m[15] != 1.f ||
+	    va->type != GL_FLOAT || vsz < 2 || vsz > 3)
+		return 0;
+	if (e->textured) {
+		if (!c->tex_identity[0])
+			return 0;
+		us = c->bound[0]->u_scale;
+		vs = c->bound[0]->v_scale;
+		if (ta->enabled) {
+			if (ta->type != GL_FLOAT || ta->size != 2)
+				return 0;
+			tp = gl_array_ptr(c, ta);
+			if (!tp)
+				return 0;
+			tp += (size_t)lo * ta->real_stride;
+		} else {
+			if (c->texcoord[0][3] != 1.f)
+				return 0;
+			tu = c->texcoord[0][0] * us;
+			tv = c->texcoord[0][1] * vs;
+		}
+	}
+	vp = gl_array_ptr(c, va);
+	if (!vp)
+		return 0;
+	vp += (size_t)lo * va->real_stride;
+	for (i = 0; i < n; i++) {
+		const float *f = (const float *)vp;
+		float x = f[0], y = f[1], z = vsz == 3 ? f[2] : 0.f;
+		float cx = m[0] * x + m[4] * y + m[8] * z + m[12];
+		float cy = m[1] * x + m[5] * y + m[9] * z + m[13];
+		float cz = m[2] * x + m[6] * y + m[10] * z + m[14];
+		struct be_vertex *o = &wv[i];
+		uint32_t oc = 0;
+
+		if (cx < -1.f) oc |= OC_XN;
+		if (cx > 1.f) oc |= OC_XP;
+		if (cy < -1.f) oc |= OC_YN;
+		if (cy > 1.f) oc |= OC_YP;
+		if (cz < -1.f) oc |= OC_ZN;
+		if (cz > 1.f) oc |= OC_ZP;
+		if (oc & (OC_XN | OC_XP | OC_YN | OC_YP)) {
+			if (cx < -gb) oc |= OC_GXN;
+			if (cx > gb) oc |= OC_GXP;
+			if (cy < -gb) oc |= OC_GYN;
+			if (cy > gb) oc |= OC_GYP;
+		}
+		for (pi = 6; pi < e->nplanes; pi++) {
+			const struct plane *p = &e->planes[pi];
+
+			if (p->a * cx + p->b * cy + p->c * cz + p->d < 0.f)
+				oc |= 1u << pi;
+		}
+		ax[i].x = cx; ax[i].y = cy; ax[i].z = cz; ax[i].oc = oc;
+		o->x = c->vp_ox + c->vp_sx * cx;
+		o->y = c->vp_oy + c->vp_sy * cy;
+		o->z = c->vp_oz + c->vp_sz * cz;
+		o->abgr = e->const_abgr;
+		if (tp) {
+			const float *t = (const float *)tp;
+
+			o->u = t[0] * us;
+			o->v = t[1] * vs;
+			tp += ta->real_stride;
+		} else {
+			o->u = tu;
+			o->v = tv;
+		}
+		vp += va->real_stride;
+	}
+	set_prim(c, BE_TRIANGLES, 0.f);
+	for (i = 0; i + 2 < count; i += 3) {
+		int j[3], k;
+		uint32_t oc_and = ~0u, oc_or = 0;
+
+		for (k = 0; k < 3; k++) {
+			j[k] = (idx8 ? idx8[i + k] : idx16 ? idx16[i + k] : first + i + k) - lo;
+			oc_and &= ax[j[k]].oc;
+			oc_or |= ax[j[k]].oc;
+		}
+		if (oc_and & e->reject_mask)
+			continue;
+		if (!(oc_or & e->clip_mask)) {
+			out_push(c, &wv[j[0]]);
+			out_push(c, &wv[j[1]]);
+			out_push(c, &wv[j[2]]);
+			continue;
+		}
+		{
+			struct xvert xv[3];
+
+			for (k = 0; k < 3; k++) {
+				const struct be_vertex *w = &wv[j[k]];
+
+				xv[k].x = ax[j[k]].x; xv[k].y = ax[j[k]].y; xv[k].z = ax[j[k]].z; xv[k].w = 1.f;
+				xv[k].r = c->color[0]; xv[k].g = c->color[1]; xv[k].b = c->color[2]; xv[k].a = c->color[3];
+				xv[k].u = w->u; xv[k].v = w->v;
+				xv[k].fog = 1.f;
+				xv[k].oc = ax[j[k]].oc;
+			}
+			process_tri(e, &xv[0], &xv[1], &xv[2]);
+		}
+	}
+	gl_draw_flush_out(c);
+	return 1;
+}
+
 static void draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 		 int indexed, const void *indices, GLenum itype)
 {
@@ -787,8 +934,14 @@ static void draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 		return;
 	if (indexed && !indices && !c->element_buffer)
 		return;
+	if (dt_on < 0)
+		dt_on = getenv("N72_GLES_DRAWTIME") != NULL;
+	if (dt_on)
+		dt[0] = dt_now();
 	if (gl_begin_frame(c))
 		return;
+	if (dt_on)
+		dt[1] = dt_now();
 
 	if (indexed) {
 		if (c->element_buffer) {
@@ -822,19 +975,33 @@ static void draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 
 	gl_update_matrices(c);
 	gl_tex_unit0_prepare(c);
+	if (dt_on)
+		dt[2] = dt_now();
 	if (c->state_dirty)
 		gl_update_bstate(c);
 	c->be->ops->state(c->be, &c->bstate);
+	if (dt_on)
+		dt[3] = dt_now();
 
 	memset(&e, 0, sizeof(e));
 	e.c = c;
 	e.flat = c->shade_model == GL_FLAT;
+	e.const_col = !c->va_color.enabled && !c->en_lighting && !c->en_fog;
+	if (e.const_col)
+		e.const_abgr = pack_abgr(c->color[0], c->color[1], c->color[2], c->color[3]);
 	e.textured = (c->bstate.flags & BE_TEXTURE) != 0;
 	e.fog_pass = c->en_fog && e.textured && c->opt_fog_pass;
 	e.cull = c->en_cull && !(c->bstate.flags & (BE_CULL_CW | BE_CULL_CCW)) ? (int)c->cull_face : 0;
 	e.front_ccw = c->front_face == GL_CCW;
 	e.fog_out = c->out + OUT_CAP;
 	setup_planes(&e);
+	if (mode == GL_TRIANGLES && fast_tris(&e, first, count, idx8, idx16, lo, hi)) {
+		if (dt_on)
+			fprintf(stderr, "draw %d (fast): begin %u, tex %u, state %u, rest %u us\n", count,
+				(unsigned)(dt[1] - dt[0]), (unsigned)(dt[2] - dt[1]), (unsigned)(dt[3] - dt[2]),
+				(unsigned)(dt_now() - dt[3]));
+		return;
+	}
 	transform_range(&e, lo, hi);
 	set_prim(c, BE_TRIANGLES, 0.f);
 
@@ -891,7 +1058,10 @@ static void draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 #undef V
 	gl_draw_flush_out(c);
 	fog_pass_flush(&e);
-	c->be->stat_tris += 0;
+	if (dt_on)
+		fprintf(stderr, "draw %d: begin %u, tex %u, state %u, rest %u us\n", count,
+			(unsigned)(dt[1] - dt[0]), (unsigned)(dt[2] - dt[1]), (unsigned)(dt[3] - dt[2]),
+			(unsigned)(dt_now() - dt[3]));
 }
 
 GL_API void GL_APIENTRY glDrawArrays(GLenum mode, GLint first, GLsizei count)

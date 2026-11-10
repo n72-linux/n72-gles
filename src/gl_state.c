@@ -90,6 +90,7 @@ void gl_context_init(struct gl_context *c)
 	/* options */
 	c->opt_hw_cull = env_int("N72_GLES_HW_CULL", 0);
 	c->opt_hw_scissor = env_int("N72_GLES_HW_SCISSOR", 0);
+	c->opt_fast2d = env_int("N72_GLES_FAST2D", 1);
 	c->opt_hw_lines = env_int("N72_GLES_HW_LINES", 0);
 	c->opt_fog_pass = env_int("N72_GLES_FOG_PASS", 1);
 	c->guard_band = (float)env_int("N72_GLES_GUARD_PCT", 25) / 100.f + 1.f;

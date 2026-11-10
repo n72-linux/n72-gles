@@ -307,7 +307,7 @@ struct gl_context {
 	float out_size;
 
 	/* options (env N72_GLES_*) */
-	int opt_hw_cull, opt_hw_scissor, opt_hw_lines, opt_fog_pass;
+	int opt_hw_cull, opt_hw_scissor, opt_hw_lines, opt_fog_pass, opt_fast2d;
 	float guard_band;
 };
 
