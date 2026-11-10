@@ -1,0 +1,902 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * n72-gles: glDrawArrays / glDrawElements.
+ *
+ * Per draw call: fetch the vertex range, transform to clip space (and light
+ * in eye space), then assemble primitives, clip them against the frustum
+ * (with a guard band when the viewport covers the target), the scissor box
+ * and the user clip plane, divide by w, map to the target's window space
+ * (y down), cull, and append be_vertex triangles/lines/points to an output
+ * buffer that is handed to the backend.
+ */
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include "gl_context.h"
+
+#define OUT_CAP		(3 * 1024)	/* vertices per backend draw */
+#define MAX_PLANES	12
+#define MAX_POLY	(MAX_PLANES + 3)
+
+/* outcode bits */
+#define OC_XN	(1u << 0)
+#define OC_XP	(1u << 1)
+#define OC_YN	(1u << 2)
+#define OC_YP	(1u << 3)
+#define OC_ZN	(1u << 4)
+#define OC_ZP	(1u << 5)
+#define OC_EXTRA0 6			/* scissor / user planes: bits 6.. */
+#define OC_GXN	(1u << 12)		/* guard band */
+#define OC_GXP	(1u << 13)
+#define OC_GYN	(1u << 14)
+#define OC_GYP	(1u << 15)
+#define OC_STRICT_Z (OC_ZN | OC_ZP)
+#define OC_GUARD (OC_GXN | OC_GXP | OC_GYN | OC_GYP)
+
+struct plane { float a, b, c, d; };
+
+struct draw_env {
+	struct gl_context *c;
+	struct plane planes[MAX_PLANES];	/* 0-5 frustum, then extras */
+	int nplanes;
+	int use_guard;
+	uint32_t reject_mask;			/* outcode bits that matter for rejection */
+	uint32_t clip_mask;			/* bits that force clipping */
+	int flat;
+	int textured;
+	int fog_pass;				/* emit a second fogged pass */
+	int cull;				/* 0 none, else cull_face */
+	int front_ccw;
+	float psize;
+	struct be_vertex *fog_out;
+	int fog_n;
+};
+
+/* ------------------------------------------------------------- fetch */
+
+typedef void (*fetch_fn)(const uint8_t *p, int n, float *out);
+
+static void fetch_float(const uint8_t *p, int n, float *o) { memcpy(o, p, n * 4); }
+static void fetch_fixed(const uint8_t *p, int n, float *o)
+{
+	const int32_t *v = (const int32_t *)p;
+	int i;
+
+	for (i = 0; i < n; i++)
+		o[i] = X_TO_F(v[i]);
+}
+static void fetch_short(const uint8_t *p, int n, float *o)
+{
+	const int16_t *v = (const int16_t *)p;
+	int i;
+
+	for (i = 0; i < n; i++)
+		o[i] = v[i];
+}
+static void fetch_byte(const uint8_t *p, int n, float *o)
+{
+	const int8_t *v = (const int8_t *)p;
+	int i;
+
+	for (i = 0; i < n; i++)
+		o[i] = v[i];
+}
+static void fetch_ubyte_norm(const uint8_t *p, int n, float *o)
+{
+	int i;
+
+	for (i = 0; i < n; i++)
+		o[i] = p[i] * (1.f / 255.f);
+}
+static void fetch_byte_norm(const uint8_t *p, int n, float *o)
+{
+	const int8_t *v = (const int8_t *)p;
+	int i;
+
+	for (i = 0; i < n; i++)
+		o[i] = (2.f * v[i] + 1.f) * (1.f / 255.f);
+}
+static void fetch_short_norm(const uint8_t *p, int n, float *o)
+{
+	const int16_t *v = (const int16_t *)p;
+	int i;
+
+	for (i = 0; i < n; i++)
+		o[i] = (2.f * v[i] + 1.f) * (1.f / 65535.f);
+}
+
+static fetch_fn fetcher(GLenum type, int normalized)
+{
+	switch (type) {
+	case GL_FLOAT: return fetch_float;
+	case GL_FIXED: return fetch_fixed;
+	case GL_SHORT: return normalized ? fetch_short_norm : fetch_short;
+	case GL_BYTE: return normalized ? fetch_byte_norm : fetch_byte;
+	case GL_UNSIGNED_BYTE: return fetch_ubyte_norm;
+	default: return fetch_float;
+	}
+}
+
+/* ------------------------------------------------------------ transform */
+
+static uint32_t outcode(const struct draw_env *e, const struct xvert *v)
+{
+	uint32_t oc = 0;
+	float w = v->w, gw = w * e->c->guard_band;
+	int i;
+
+	if (v->x < -w) oc |= OC_XN;
+	if (v->x > w) oc |= OC_XP;
+	if (v->y < -w) oc |= OC_YN;
+	if (v->y > w) oc |= OC_YP;
+	if (v->z < -w) oc |= OC_ZN;
+	if (v->z > w) oc |= OC_ZP;
+	if (v->x < -gw) oc |= OC_GXN;
+	if (v->x > gw) oc |= OC_GXP;
+	if (v->y < -gw) oc |= OC_GYN;
+	if (v->y > gw) oc |= OC_GYP;
+	for (i = 6; i < e->nplanes; i++) {
+		const struct plane *p = &e->planes[i];
+
+		if (p->a * v->x + p->b * v->y + p->c * v->z + p->d * w < 0.f)
+			oc |= 1u << i;
+	}
+	return oc;
+}
+
+/* fog factor from eye-space depth */
+static float fog_factor(const struct gl_context *c, float eye_z)
+{
+	float d = eye_z < 0.f ? -eye_z : eye_z, f;
+
+	switch (c->fog_mode) {
+	case GL_LINEAR:
+		f = c->fog_end != c->fog_start ? (c->fog_end - d) / (c->fog_end - c->fog_start) : 1.f;
+		break;
+	case GL_EXP2:
+		f = expf(-(c->fog_density * d) * (c->fog_density * d));
+		break;
+	default:
+		f = expf(-c->fog_density * d);
+		break;
+	}
+	return clampf(f, 0.f, 1.f);
+}
+
+/*
+ * Transform vertices [lo, hi] of the arrays into c->xv[0 .. hi - lo].
+ */
+static void transform_range(struct draw_env *e, int lo, int hi)
+{
+	struct gl_context *c = e->c;
+	const struct gl_array *va = &c->va_vertex, *na = &c->va_normal, *ca = &c->va_color;
+	const struct gl_array *ta = &c->va_tex[0];
+	const uint8_t *vp = gl_array_ptr(c, va), *np = NULL, *cp = NULL, *tp = NULL;
+	fetch_fn fv = fetcher(va->type, 0), fn = NULL, fc = NULL, ft = NULL;
+	const float *mvp = c->mvp, *mv = c->mv[c->mv_sp];
+	int lit = c->en_lighting, need_eye = lit || c->en_fog || c->en_clip[0];
+	int fog = c->en_fog, i, n = hi - lo + 1;
+	int tex = e->textured, texmat = tex && !c->tex_identity[0];
+	float cur_col[4], cur_nrm[3];
+	float us = tex ? c->bound[0]->u_scale : 1.f, vs = tex ? c->bound[0]->v_scale : 1.f;
+	struct xvert *xv = c->xv;
+
+	memcpy(cur_col, c->color, 16);
+	memcpy(cur_nrm, c->normal, 12);
+	if (lit && na->enabled) {
+		np = gl_array_ptr(c, na);
+		fn = fetcher(na->type, 1);
+	}
+	if (ca->enabled) {
+		cp = gl_array_ptr(c, ca);
+		fc = fetcher(ca->type, 1);
+	}
+	if (tex && ta->enabled) {
+		tp = gl_array_ptr(c, ta);
+		ft = fetcher(ta->type, 0);
+	}
+	if (!vp)
+		return;
+	vp += (size_t)lo * va->real_stride;
+	if (np) np += (size_t)lo * na->real_stride;
+	if (cp) cp += (size_t)lo * ca->real_stride;
+	if (tp) tp += (size_t)lo * ta->real_stride;
+
+	for (i = 0; i < n; i++) {
+		struct xvert *o = &xv[i];
+		float v[4] = { 0, 0, 0, 1 }, col[4], eye[4], eye_z = 0.f;
+
+		fv(vp, va->size, v);
+		vp += va->real_stride;
+		o->x = mvp[0] * v[0] + mvp[4] * v[1] + mvp[8] * v[2] + mvp[12] * v[3];
+		o->y = mvp[1] * v[0] + mvp[5] * v[1] + mvp[9] * v[2] + mvp[13] * v[3];
+		o->z = mvp[2] * v[0] + mvp[6] * v[1] + mvp[10] * v[2] + mvp[14] * v[3];
+		o->w = mvp[3] * v[0] + mvp[7] * v[1] + mvp[11] * v[2] + mvp[15] * v[3];
+
+		if (cp) {
+			fc(cp, 4, col);
+			cp += ca->real_stride;
+		} else {
+			memcpy(col, cur_col, 16);
+		}
+		if (need_eye) {
+			if (c->mv_identity) {
+				memcpy(eye, v, 16);
+			} else {
+				eye[0] = mv[0] * v[0] + mv[4] * v[1] + mv[8] * v[2] + mv[12] * v[3];
+				eye[1] = mv[1] * v[0] + mv[5] * v[1] + mv[9] * v[2] + mv[13] * v[3];
+				eye[2] = mv[2] * v[0] + mv[6] * v[1] + mv[10] * v[2] + mv[14] * v[3];
+				eye[3] = mv[3] * v[0] + mv[7] * v[1] + mv[11] * v[2] + mv[15] * v[3];
+			}
+			if (eye[3] != 1.f && eye[3] != 0.f) {
+				float iw = 1.f / eye[3];
+
+				eye[0] *= iw; eye[1] *= iw; eye[2] *= iw;
+			}
+			eye_z = eye[2];
+		}
+		if (lit) {
+			float nrm[3], en[3], lc[4];
+			const float *m3 = c->mv_inv3;
+
+			if (np) {
+				fn(np, 3, nrm);
+				np += na->real_stride;
+			} else {
+				memcpy(nrm, cur_nrm, 12);
+			}
+			en[0] = m3[0] * nrm[0] + m3[1] * nrm[1] + m3[2] * nrm[2];
+			en[1] = m3[3] * nrm[0] + m3[4] * nrm[1] + m3[5] * nrm[2];
+			en[2] = m3[6] * nrm[0] + m3[7] * nrm[1] + m3[8] * nrm[2];
+			if (c->en_normalize) {
+				float l = sqrtf(en[0] * en[0] + en[1] * en[1] + en[2] * en[2]);
+
+				if (l > 0.f) {
+					l = 1.f / l;
+					en[0] *= l; en[1] *= l; en[2] *= l;
+				}
+			} else if (c->en_rescale) {
+				en[0] *= c->mv_scale; en[1] *= c->mv_scale; en[2] *= c->mv_scale;
+			}
+			gl_light_vertex(c, eye, en, col, lc);
+			memcpy(col, lc, 16);
+		}
+		o->r = col[0]; o->g = col[1]; o->b = col[2]; o->a = col[3];
+		if (tex) {
+			float t[4] = { 0, 0, 0, 1 };
+
+			if (tp) {
+				ft(tp, ta->size, t);
+				tp += ta->real_stride;
+			} else {
+				memcpy(t, c->texcoord[0], 16);
+			}
+			if (texmat) {
+				float tt[4];
+
+				mat4_xform4(c->tex[0][c->tex_sp[0]], t, tt);
+				if (tt[3] != 0.f && tt[3] != 1.f) {
+					tt[0] /= tt[3]; tt[1] /= tt[3];
+				}
+				t[0] = tt[0]; t[1] = tt[1];
+			} else if (t[3] != 1.f && t[3] != 0.f) {
+				t[0] /= t[3]; t[1] /= t[3];
+			}
+			o->u = t[0] * us; o->v = t[1] * vs;
+		} else {
+			o->u = o->v = 0.f;
+		}
+		o->fog = fog ? fog_factor(c, eye_z) : 1.f;
+		if (fog && !e->fog_pass) {	/* untextured: fold the fog into the colour */
+			float f = o->fog, g = 1.f - f;
+
+			o->r = o->r * f + c->fog_color[0] * g;
+			o->g = o->g * f + c->fog_color[1] * g;
+			o->b = o->b * f + c->fog_color[2] * g;
+		}
+		/* (the user clip plane is plane 6 in clip space, see setup_planes) */
+		o->oc = outcode(e, o);
+	}
+}
+
+/* ------------------------------------------------------------- output */
+
+static inline void out_push(struct gl_context *c, const struct be_vertex *v)
+{
+	if (c->out_n >= c->out_cap)
+		gl_draw_flush_out(c);
+	c->out[c->out_n++] = *v;
+}
+
+void gl_draw_flush_out(struct gl_context *c)
+{
+	if (c->out_n && c->frame_open)
+		c->be->ops->draw(c->be, c->out_prim, c->out, c->out_n, c->out_size);
+	c->out_n = 0;
+}
+
+static void set_prim(struct gl_context *c, enum be_prim p, float size)
+{
+	if (c->out_n && (c->out_prim != p || c->out_size != size))
+		gl_draw_flush_out(c);
+	c->out_prim = p;
+	c->out_size = size;
+}
+
+/* clip space -> window (target, y down) */
+static inline void to_window(const struct gl_context *c, const struct xvert *v, struct be_vertex *o,
+			     uint32_t flat_abgr, int flat)
+{
+	float iw = 1.f / v->w;
+	float z = c->vp_oz + c->vp_sz * v->z * iw;
+
+	o->x = c->vp_ox + c->vp_sx * v->x * iw;
+	o->y = c->vp_oy + c->vp_sy * v->y * iw;
+	o->z = z < 0.f ? 0.f : z > 1.f ? 1.f : z;
+	o->abgr = flat ? flat_abgr : pack_abgr(v->r, v->g, v->b, v->a);
+	o->u = v->u;
+	o->v = v->v;
+}
+
+static inline void fog_vertex(const struct gl_context *c, const struct be_vertex *w, float f,
+			      struct be_vertex *o)
+{
+	*o = *w;
+	o->abgr = pack_abgr(c->fog_color[0], c->fog_color[1], c->fog_color[2], 1.f - f);
+}
+
+/* ------------------------------------------------------------ clipping */
+
+static inline float plane_dist(const struct plane *p, const struct xvert *v)
+{
+	return p->a * v->x + p->b * v->y + p->c * v->z + p->d * v->w;
+}
+
+static void lerp_vert(struct xvert *o, const struct xvert *a, const struct xvert *b, float t)
+{
+	o->x = a->x + (b->x - a->x) * t;
+	o->y = a->y + (b->y - a->y) * t;
+	o->z = a->z + (b->z - a->z) * t;
+	o->w = a->w + (b->w - a->w) * t;
+	o->r = a->r + (b->r - a->r) * t;
+	o->g = a->g + (b->g - a->g) * t;
+	o->b = a->b + (b->b - a->b) * t;
+	o->a = a->a + (b->a - a->a) * t;
+	o->u = a->u + (b->u - a->u) * t;
+	o->v = a->v + (b->v - a->v) * t;
+	o->fog = a->fog + (b->fog - a->fog) * t;
+	o->oc = 0;
+}
+
+/* Sutherland-Hodgman against the planes whose bits are set in mask. Returns the vertex count. */
+static int clip_polygon(const struct draw_env *e, struct xvert *poly, int n, uint32_t mask)
+{
+	struct xvert tmp[MAX_POLY];
+	int pi;
+
+	for (pi = 0; pi < e->nplanes && n >= 3; pi++) {
+		const struct plane *p = &e->planes[pi];
+		int i, m = 0;
+		float dprev;
+		const struct xvert *prev;
+
+		if (!(mask & (1u << pi)))
+			continue;
+		prev = &poly[n - 1];
+		dprev = plane_dist(p, prev);
+		for (i = 0; i < n; i++) {
+			const struct xvert *cur = &poly[i];
+			float d = plane_dist(p, cur);
+
+			if (d >= 0.f) {
+				if (dprev < 0.f && m < MAX_POLY)
+					lerp_vert(&tmp[m++], prev, cur, dprev / (dprev - d));
+				if (m < MAX_POLY)
+					tmp[m++] = *cur;
+			} else if (dprev >= 0.f && m < MAX_POLY) {
+				lerp_vert(&tmp[m++], prev, cur, dprev / (dprev - d));
+			}
+			prev = cur;
+			dprev = d;
+		}
+		memcpy(poly, tmp, m * sizeof(*poly));
+		n = m;
+	}
+	return n >= 3 ? n : 0;
+}
+
+/* Clip a segment; returns 0 if gone. a/b are overwritten with the clipped ends. */
+static int clip_segment(const struct draw_env *e, struct xvert *a, struct xvert *b, uint32_t mask)
+{
+	float t0 = 0.f, t1 = 1.f;
+	struct xvert na, nb;
+	int pi;
+
+	for (pi = 0; pi < e->nplanes; pi++) {
+		const struct plane *p = &e->planes[pi];
+		float d0, d1;
+
+		if (!(mask & (1u << pi)))
+			continue;
+		d0 = plane_dist(p, a);
+		d1 = plane_dist(p, b);
+		if (d0 < 0.f && d1 < 0.f)
+			return 0;
+		if (d0 < 0.f) {
+			float t = d0 / (d0 - d1);
+
+			if (t > t0) t0 = t;
+		} else if (d1 < 0.f) {
+			float t = d0 / (d0 - d1);
+
+			if (t < t1) t1 = t;
+		}
+	}
+	if (t0 > t1)
+		return 0;
+	lerp_vert(&na, a, b, t0);
+	lerp_vert(&nb, a, b, t1);
+	*a = na;
+	*b = nb;
+	return 1;
+}
+
+/* ---------------------------------------------------------- triangles */
+
+static inline float tri_area(const struct be_vertex *a, const struct be_vertex *b, const struct be_vertex *cc)
+{
+	return (b->x - a->x) * (cc->y - a->y) - (cc->x - a->x) * (b->y - a->y);
+}
+
+/* area > 0 in y-down space means clockwise on screen = counter-clockwise in GL window space */
+static inline int cull_test(const struct draw_env *e, float area)
+{
+	int ccw_gl;
+
+	if (!e->cull)
+		return 0;
+	if (e->cull == GL_FRONT_AND_BACK)
+		return 1;
+	ccw_gl = area > 0.f;
+	{
+		int is_front = e->front_ccw ? ccw_gl : !ccw_gl;
+
+		return e->cull == GL_BACK ? !is_front : is_front;
+	}
+}
+
+static void emit_tri(struct draw_env *e, const struct be_vertex *a, const struct be_vertex *b,
+		     const struct be_vertex *cc, const float *fog3)
+{
+	struct gl_context *c = e->c;
+
+	out_push(c, a);
+	out_push(c, b);
+	out_push(c, cc);
+	if (e->fog_pass) {
+		if (e->fog_n + 3 > OUT_CAP)
+			return;		/* (dropped: fog pass buffer full; flushed per draw call) */
+		fog_vertex(c, a, fog3[0], &e->fog_out[e->fog_n++]);
+		fog_vertex(c, b, fog3[1], &e->fog_out[e->fog_n++]);
+		fog_vertex(c, cc, fog3[2], &e->fog_out[e->fog_n++]);
+	}
+}
+
+static void process_tri(struct draw_env *e, const struct xvert *v0, const struct xvert *v1,
+			const struct xvert *v2)
+{
+	struct gl_context *c = e->c;
+	uint32_t oc_and = v0->oc & v1->oc & v2->oc, oc_or = v0->oc | v1->oc | v2->oc;
+	uint32_t flat_abgr = e->flat ? pack_abgr(v2->r, v2->g, v2->b, v2->a) : 0;
+	struct be_vertex w[MAX_POLY];
+	float fog[MAX_POLY];
+	int i, n;
+
+	if (oc_and & e->reject_mask)
+		return;
+	if (!(oc_or & e->clip_mask) && v0->w > 0.f && v1->w > 0.f && v2->w > 0.f) {
+		float area;
+
+		to_window(c, v0, &w[0], flat_abgr, e->flat);
+		to_window(c, v1, &w[1], flat_abgr, e->flat);
+		to_window(c, v2, &w[2], flat_abgr, e->flat);
+		area = tri_area(&w[0], &w[1], &w[2]);
+		if (cull_test(e, area))
+			return;
+		fog[0] = v0->fog; fog[1] = v1->fog; fog[2] = v2->fog;
+		emit_tri(e, &w[0], &w[1], &w[2], fog);
+		return;
+	}
+	{
+		struct xvert poly[MAX_POLY];
+		uint32_t mask = oc_or;
+		float area = 0.f;
+
+		poly[0] = *v0; poly[1] = *v1; poly[2] = *v2;
+		/* guard-band bits only select the strict planes */
+		if (mask & (OC_GXN | OC_GXP)) mask |= OC_XN | OC_XP;
+		if (mask & (OC_GYN | OC_GYP)) mask |= OC_YN | OC_YP;
+		if (v0->w <= 0.f || v1->w <= 0.f || v2->w <= 0.f)
+			mask |= 0x3f;
+		n = clip_polygon(e, poly, 3, mask & ((1u << e->nplanes) - 1));
+		if (n < 3)
+			return;
+		for (i = 0; i < n; i++) {
+			if (poly[i].w <= 0.f)
+				return;
+			to_window(c, &poly[i], &w[i], flat_abgr, e->flat);
+			fog[i] = poly[i].fog;
+		}
+		for (i = 1; i + 1 < n; i++)
+			area += tri_area(&w[0], &w[i], &w[i + 1]);
+		if (cull_test(e, area))
+			return;
+		for (i = 1; i + 1 < n; i++) {
+			float f3[3] = { fog[0], fog[i], fog[i + 1] };
+
+			emit_tri(e, &w[0], &w[i], &w[i + 1], f3);
+		}
+	}
+}
+
+/* -------------------------------------------------------------- lines */
+
+static void emit_line_quad(struct draw_env *e, const struct be_vertex *a, const struct be_vertex *b,
+			   float width, const float *fog2)
+{
+	float dx = b->x - a->x, dy = b->y - a->y, len = sqrtf(dx * dx + dy * dy), nx, ny;
+	struct be_vertex q[4];
+	float f3a[3] = { fog2[0], fog2[0], fog2[1] }, f3b[3] = { fog2[0], fog2[1], fog2[1] };
+
+	if (len == 0.f) {
+		dx = 1.f; dy = 0.f;
+	} else {
+		dx /= len; dy /= len;
+	}
+	nx = -dy * width * 0.5f;
+	ny = dx * width * 0.5f;
+	q[0] = *a; q[0].x += nx; q[0].y += ny;
+	q[1] = *a; q[1].x -= nx; q[1].y -= ny;
+	q[2] = *b; q[2].x += nx; q[2].y += ny;
+	q[3] = *b; q[3].x -= nx; q[3].y -= ny;
+	emit_tri(e, &q[0], &q[1], &q[2], f3a);
+	emit_tri(e, &q[1], &q[3], &q[2], f3b);
+}
+
+static void process_line(struct draw_env *e, const struct xvert *v0, const struct xvert *v1)
+{
+	struct gl_context *c = e->c;
+	struct xvert a = *v0, b = *v1;
+	uint32_t flat_abgr = e->flat ? pack_abgr(v1->r, v1->g, v1->b, v1->a) : 0;
+	uint32_t mask = (a.oc | b.oc);
+	struct be_vertex wa, wb;
+	float fog2[2];
+
+	if ((a.oc & b.oc) & e->reject_mask)
+		return;
+	if (mask & (OC_GXN | OC_GXP)) mask |= OC_XN | OC_XP;
+	if (mask & (OC_GYN | OC_GYP)) mask |= OC_YN | OC_YP;
+	if (a.w <= 0.f || b.w <= 0.f)
+		mask |= 0x3f;
+	if ((mask & e->clip_mask) || a.w <= 0.f || b.w <= 0.f) {
+		if (!clip_segment(e, &a, &b, mask & ((1u << e->nplanes) - 1)))
+			return;
+		if (a.w <= 0.f || b.w <= 0.f)
+			return;
+	}
+	to_window(c, &a, &wa, flat_abgr, e->flat);
+	to_window(c, &b, &wb, flat_abgr, e->flat);
+	fog2[0] = a.fog; fog2[1] = b.fog;
+	if (c->opt_hw_lines) {
+		set_prim(c, BE_LINES, c->line_width);
+		out_push(c, &wa);
+		out_push(c, &wb);
+		return;
+	}
+	emit_line_quad(e, &wa, &wb, c->line_width, fog2);
+}
+
+/* ------------------------------------------------------------- points */
+
+static void process_point(struct draw_env *e, const struct xvert *v, float size)
+{
+	struct gl_context *c = e->c;
+	struct be_vertex w, q[4];
+	float h = size * 0.5f, fog3[3];
+
+	if (v->oc & (e->reject_mask | 0x3f))
+		return;
+	if (v->w <= 0.f)
+		return;
+	to_window(c, v, &w, 0, 0);
+	if (c->opt_hw_lines) {
+		set_prim(c, BE_POINTS, size);
+		out_push(c, &w);
+		return;
+	}
+	fog3[0] = fog3[1] = fog3[2] = v->fog;
+	q[0] = w; q[0].x -= h; q[0].y -= h;
+	q[1] = w; q[1].x -= h; q[1].y += h;
+	q[2] = w; q[2].x += h; q[2].y -= h;
+	q[3] = w; q[3].x += h; q[3].y += h;
+	if (c->en_point_sprite && c->tex_coord_replace[0]) {
+		q[0].u = 0; q[0].v = 0; q[1].u = 0; q[1].v = 1;
+		q[2].u = 1; q[2].v = 0; q[3].u = 1; q[3].v = 1;
+	}
+	emit_tri(e, &q[0], &q[1], &q[2], fog3);
+	emit_tri(e, &q[1], &q[3], &q[2], fog3);
+}
+
+/* ---------------------------------------------------------- the draw */
+
+static void setup_planes(struct draw_env *e)
+{
+	struct gl_context *c = e->c;
+	static const struct plane frustum[6] = {
+		{ 1, 0, 0, 1 }, { -1, 0, 0, 1 }, { 0, 1, 0, 1 }, { 0, -1, 0, 1 }, { 0, 0, 1, 1 }, { 0, 0, -1, 1 },
+	};
+	int full_vp = c->target && c->vp_x <= 0 && c->vp_y <= 0 &&
+		      c->vp_x + c->vp_w >= (int)c->target->width && c->vp_y + c->vp_h >= (int)c->target->height;
+
+	memcpy(e->planes, frustum, sizeof(frustum));
+	e->nplanes = 6;
+	e->use_guard = full_vp;
+	e->reject_mask = 0x3f;
+	e->clip_mask = full_vp ? (OC_STRICT_Z | OC_GUARD) : 0x3f;
+
+	if (c->en_clip[0]) {
+		/*
+		 * Eye-space plane P: P . eye >= 0. The outcode bit 6 was set per
+		 * vertex from eye coordinates; for interpolation the clipper needs
+		 * the plane in clip space: P_clip = P * MV * MVP^-1 ... Too costly
+		 * here; instead we transform the plane with the projection inverse
+		 * is also needed. We use the simpler route: a plane in clip space
+		 * q such that q . clip = P . eye, where clip = Proj * eye, i.e.
+		 * q = P * Proj^-1. Computed once per draw call below.
+		 */
+		const float *pm = c->proj[c->proj_sp];
+		float m[16], inv[16], q[4];
+		int i, j, k;
+
+		/* invert the projection matrix (Gauss-Jordan on the column-major array, treating it transposed) */
+		memcpy(m, pm, sizeof(m));
+		mat4_identity(inv);
+		for (i = 0; i < 4; i++) {
+			int p = i;
+			float piv, f;
+
+			for (j = i + 1; j < 4; j++)
+				if (fabsf(m[j * 4 + i]) > fabsf(m[p * 4 + i]))
+					p = j;
+			if (m[p * 4 + i] == 0.f)
+				goto noplane;
+			if (p != i)
+				for (j = 0; j < 4; j++) {
+					float t = m[i * 4 + j]; m[i * 4 + j] = m[p * 4 + j]; m[p * 4 + j] = t;
+					t = inv[i * 4 + j]; inv[i * 4 + j] = inv[p * 4 + j]; inv[p * 4 + j] = t;
+				}
+			piv = 1.f / m[i * 4 + i];
+			for (j = 0; j < 4; j++) {
+				m[i * 4 + j] *= piv;
+				inv[i * 4 + j] *= piv;
+			}
+			for (k = 0; k < 4; k++) {
+				if (k == i)
+					continue;
+				f = m[k * 4 + i];
+				for (j = 0; j < 4; j++) {
+					m[k * 4 + j] -= f * m[i * 4 + j];
+					inv[k * 4 + j] -= f * inv[i * 4 + j];
+				}
+			}
+		}
+		/* inv = (Proj^T)^-1 stored row-major = (Proj^-1)^T; q_j = sum_i P_i (Proj^-1)_ij = sum_i P_i inv[j*4+i] */
+		for (j = 0; j < 4; j++)
+			q[j] = c->clip_plane[0][0] * inv[j * 4 + 0] + c->clip_plane[0][1] * inv[j * 4 + 1] +
+			       c->clip_plane[0][2] * inv[j * 4 + 2] + c->clip_plane[0][3] * inv[j * 4 + 3];
+		e->planes[6].a = q[0]; e->planes[6].b = q[1]; e->planes[6].c = q[2]; e->planes[6].d = q[3];
+		e->nplanes = 7;
+		e->reject_mask |= 1u << 6;
+		e->clip_mask |= 1u << 6;
+noplane:
+		;
+	}
+	if (c->en_scissor && !c->opt_hw_scissor && c->vp_w > 0 && c->vp_h > 0) {
+		/* scissor box in NDC: x_ndc in [ax, bx] -> planes x - ax w >= 0, bx w - x >= 0 */
+		float ax = (c->sc_x - c->vp_x) * 2.f / c->vp_w - 1.f;
+		float bx = (c->sc_x + c->sc_w - c->vp_x) * 2.f / c->vp_w - 1.f;
+		float ay = (c->sc_y - c->vp_y) * 2.f / c->vp_h - 1.f;
+		float by = (c->sc_y + c->sc_h - c->vp_y) * 2.f / c->vp_h - 1.f;
+		int n = e->nplanes;
+
+		if (ax > -1.f) { e->planes[n].a = 1; e->planes[n].b = 0; e->planes[n].c = 0; e->planes[n].d = -ax; n++; }
+		if (bx < 1.f) { e->planes[n].a = -1; e->planes[n].b = 0; e->planes[n].c = 0; e->planes[n].d = bx; n++; }
+		if (ay > -1.f) { e->planes[n].a = 0; e->planes[n].b = 1; e->planes[n].c = 0; e->planes[n].d = -ay; n++; }
+		if (by < 1.f) { e->planes[n].a = 0; e->planes[n].b = -1; e->planes[n].c = 0; e->planes[n].d = by; n++; }
+		while (e->nplanes < n) {
+			e->reject_mask |= 1u << e->nplanes;
+			e->clip_mask |= 1u << e->nplanes;
+			e->nplanes++;
+		}
+	}
+}
+
+static int ensure_cap(struct gl_context *c, int nverts)
+{
+	if (nverts > c->xv_cap) {
+		int cap = c->xv_cap ? c->xv_cap : 1024;
+		void *p;
+
+		while (cap < nverts)
+			cap *= 2;
+		p = realloc(c->xv, cap * sizeof(struct xvert));
+		if (!p)
+			return -1;
+		c->xv = p;
+		c->xv_cap = cap;
+	}
+	if (!c->out) {
+		c->out = malloc(2 * OUT_CAP * sizeof(struct be_vertex));
+		if (!c->out)
+			return -1;
+		c->out_cap = OUT_CAP;
+	}
+	return 0;
+}
+
+static void fog_pass_flush(struct draw_env *e)
+{
+	struct gl_context *c = e->c;
+	struct be_state s = c->bstate;
+
+	if (!e->fog_n)
+		return;
+	gl_draw_flush_out(c);
+	s.flags &= ~(BE_TEXTURE | BE_ALPHA_TEST | BE_DEPTH_WRITE);
+	s.flags |= BE_BLEND | BE_SMOOTH;
+	s.blend_src = 2 + (GL_SRC_ALPHA - 0x300);
+	s.blend_dst = 2 + (GL_ONE_MINUS_SRC_ALPHA - 0x300);
+	if (s.flags & BE_DEPTH_TEST)
+		s.depth_func = GL_LEQUAL - GL_NEVER;
+	s.tex = NULL;
+	c->be->ops->state(c->be, &s);
+	c->be->ops->draw(c->be, BE_TRIANGLES, e->fog_out, e->fog_n, 0.f);
+	e->fog_n = 0;
+	c->state_dirty = 1;
+}
+
+static void draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
+		 int indexed, const void *indices, GLenum itype)
+{
+	struct draw_env e;
+	const uint8_t *idx8 = NULL;
+	const uint16_t *idx16 = NULL;
+	int lo, hi, i;
+	float psize;
+
+	if (mode > GL_TRIANGLE_FAN)
+		GL_ERR(GL_INVALID_ENUM);
+	if (count < 0 || first < 0)
+		GL_ERR(GL_INVALID_VALUE);
+	if (indexed && itype != GL_UNSIGNED_BYTE && itype != GL_UNSIGNED_SHORT)
+		GL_ERR(GL_INVALID_ENUM);
+	if (!c->va_vertex.enabled || count == 0 || !c->target)
+		return;
+	if (indexed && !indices && !c->element_buffer)
+		return;
+	if (gl_begin_frame(c))
+		return;
+
+	if (indexed) {
+		if (c->element_buffer) {
+			struct gl_buffer *b = gl_buffer_lookup(c, c->element_buffer);
+
+			if (!b || !b->data)
+				return;
+			indices = (const uint8_t *)b->data + (uintptr_t)indices;
+		}
+		if (itype == GL_UNSIGNED_BYTE) {
+			idx8 = indices;
+			lo = hi = idx8[0];
+			for (i = 1; i < count; i++) {
+				if (idx8[i] < lo) lo = idx8[i];
+				if (idx8[i] > hi) hi = idx8[i];
+			}
+		} else {
+			idx16 = indices;
+			lo = hi = idx16[0];
+			for (i = 1; i < count; i++) {
+				if (idx16[i] < lo) lo = idx16[i];
+				if (idx16[i] > hi) hi = idx16[i];
+			}
+		}
+	} else {
+		lo = first;
+		hi = first + count - 1;
+	}
+	if (ensure_cap(c, hi - lo + 1))
+		GL_ERR(GL_OUT_OF_MEMORY);
+
+	gl_update_matrices(c);
+	gl_tex_unit0_prepare(c);
+	if (c->state_dirty)
+		gl_update_bstate(c);
+	c->be->ops->state(c->be, &c->bstate);
+
+	memset(&e, 0, sizeof(e));
+	e.c = c;
+	e.flat = c->shade_model == GL_FLAT;
+	e.textured = (c->bstate.flags & BE_TEXTURE) != 0;
+	e.fog_pass = c->en_fog && e.textured && c->opt_fog_pass;
+	e.cull = c->en_cull && !(c->bstate.flags & (BE_CULL_CW | BE_CULL_CCW)) ? (int)c->cull_face : 0;
+	e.front_ccw = c->front_face == GL_CCW;
+	e.fog_out = c->out + OUT_CAP;
+	setup_planes(&e);
+	transform_range(&e, lo, hi);
+	set_prim(c, BE_TRIANGLES, 0.f);
+
+#define V(k) (&c->xv[(idx8 ? idx8[k] : idx16 ? idx16[k] : (first + (k))) - lo])
+	switch (mode) {
+	case GL_POINTS:
+		psize = c->point_size;
+		for (i = 0; i < count; i++) {
+			if (c->va_pointsize.enabled) {
+				const uint8_t *p = gl_array_ptr(c, &c->va_pointsize);
+				int k = idx8 ? idx8[i] : idx16 ? idx16[i] : first + i;
+
+				if (p) {
+					p += (size_t)k * c->va_pointsize.real_stride;
+					psize = c->va_pointsize.type == GL_FIXED ? X_TO_F(*(const int32_t *)p)
+										 : *(const float *)p;
+				}
+			}
+			process_point(&e, V(i), clampf(psize, c->point_size_min > 1.f ? c->point_size_min : 1.f,
+						       c->point_size_max));
+		}
+		break;
+	case GL_LINES:
+		for (i = 0; i + 1 < count; i += 2)
+			process_line(&e, V(i), V(i + 1));
+		break;
+	case GL_LINE_LOOP:
+		for (i = 0; i + 1 < count; i++)
+			process_line(&e, V(i), V(i + 1));
+		if (count > 1)
+			process_line(&e, V(count - 1), V(0));
+		break;
+	case GL_LINE_STRIP:
+		for (i = 0; i + 1 < count; i++)
+			process_line(&e, V(i), V(i + 1));
+		break;
+	case GL_TRIANGLES:
+		for (i = 0; i + 2 < count; i += 3)
+			process_tri(&e, V(i), V(i + 1), V(i + 2));
+		break;
+	case GL_TRIANGLE_STRIP:
+		for (i = 0; i + 2 < count; i++) {
+			if (i & 1)
+				process_tri(&e, V(i + 1), V(i), V(i + 2));
+			else
+				process_tri(&e, V(i), V(i + 1), V(i + 2));
+		}
+		break;
+	case GL_TRIANGLE_FAN:
+		for (i = 1; i + 1 < count; i++)
+			process_tri(&e, V(0), V(i), V(i + 1));
+		break;
+	}
+#undef V
+	gl_draw_flush_out(c);
+	fog_pass_flush(&e);
+	c->be->stat_tris += 0;
+}
+
+GL_API void GL_APIENTRY glDrawArrays(GLenum mode, GLint first, GLsizei count)
+{
+	draw(gl_cur, mode, first, count, 0, NULL, 0);
+}
+
+GL_API void GL_APIENTRY glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices)
+{
+	draw(gl_cur, mode, 0, count, 1, indices, type);
+}

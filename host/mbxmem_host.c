@@ -1,0 +1,61 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * n72-gles host stub for mbxmem: buffers in malloc memory, TA frames
+ * recorded (the last stream is kept for the tests) and optionally rendered
+ * nowhere. Lets be_mbx.c be unit-tested on the host.
+ */
+#include <stdlib.h>
+#include <string.h>
+#include <linux/apple-mbx.h>
+#include "mbxmem.h"
+#include "mbxmem_host.h"
+
+uint32_t *host_ta_words;
+uint32_t host_ta_count;
+struct mbx_ta_frame host_ta_last;
+int host_ta_submits;
+
+int mbx_open(void) { return 1000; }
+
+int mbx_alloc(int fd, uint32_t size, uint32_t flags, struct mbx_buf *b)
+{
+	static uint32_t next_gpu = 0x1000000;
+
+	(void)fd;
+	memset(b, 0, sizeof(*b));
+	b->cpu = calloc(1, size);
+	if (!b->cpu)
+		return -1;
+	b->gpu = next_gpu;
+	next_gpu += (size + 4095) & ~4095u;
+	b->handle = b->gpu >> 12;
+	b->size = size;
+	b->cached = (flags & MBX_ALLOC_CACHED) != 0;
+	return 0;
+}
+
+void mbx_free(int fd, struct mbx_buf *b)
+{
+	(void)fd;
+	free(b->cpu);
+	memset(b, 0, sizeof(*b));
+}
+
+void mbx_clean(int fd, const struct mbx_buf *b, uint32_t off, uint32_t size) { (void)fd; (void)b; (void)off; (void)size; }
+void mbx_flush(int fd, const struct mbx_buf *b, uint32_t off, uint32_t size) { (void)fd; (void)b; (void)off; (void)size; }
+
+int mbx_ta_submit(int fd, struct mbx_ta_frame *f)
+{
+	(void)fd;
+	free(host_ta_words);
+	host_ta_words = malloc((size_t)f->count * 4);
+	if (host_ta_words) {
+		memcpy(host_ta_words, (const void *)(uintptr_t)f->words, (size_t)f->count * 4);
+		host_ta_count = f->count;
+	}
+	host_ta_last = *f;
+	host_ta_submits++;
+	f->ta_us = 100;
+	f->render_us = 3000;
+	return 0;
+}

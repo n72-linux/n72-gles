@@ -1,0 +1,742 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * n72-gles: a minimal EGL 1.4 for one display (/dev/mbx or host memory),
+ * two configs (XRGB8888 with and without a depth buffer), GLES 1 contexts,
+ * window surfaces presented by page flips, and pbuffers.
+ */
+#include <stdlib.h>
+#include <string.h>
+#include <EGL/egl.h>
+#include "egl_plat.h"
+#include "n72egl.h"
+
+#define N72_EGL_MAGIC_DPY	0x4e377064
+#define N72_EGL_MAGIC_CTX	0x4e377063
+#define N72_EGL_MAGIC_SURF	0x4e377073
+
+struct egl_config {
+	EGLint id, depth_size;
+};
+
+static const struct egl_config configs[2] = {
+	{ 1, 24 },	/* XRGB8888 + depth */
+	{ 2, 0 },	/* XRGB8888 */
+};
+
+struct egl_display {
+	uint32_t magic;
+	int initialized;
+	struct egl_display_plat plat;
+	struct backend *be;
+	int be_users;
+};
+
+struct egl_surface {
+	uint32_t magic;
+	struct egl_display *dpy;
+	const struct egl_config *cfg;
+	int is_window;
+	uint32_t width, height;
+	struct be_target target;	/* what the context renders into (window: the acquired buffer) */
+	struct present present;
+	int cur_buf;
+	int swap_interval;
+	int bound;
+	struct egl_context *ctx;	/* current context drawing to it */
+};
+
+struct egl_context {
+	uint32_t magic;
+	struct egl_display *dpy;
+	const struct egl_config *cfg;
+	struct gl_context gl;
+	struct egl_surface *draw;
+	int ever_current;
+};
+
+static struct egl_display the_display = { .magic = N72_EGL_MAGIC_DPY };
+static EGLint egl_error = EGL_SUCCESS;
+static struct egl_context *cur_ctx;
+
+static EGLBoolean fail(EGLint e)
+{
+	egl_error = e;
+	return EGL_FALSE;
+}
+
+static struct egl_display *dpy_of(EGLDisplay d, int need_init)
+{
+	struct egl_display *dp = d;
+
+	if (dp != &the_display) {
+		egl_error = EGL_BAD_DISPLAY;
+		return NULL;
+	}
+	if (need_init && !dp->initialized) {
+		egl_error = EGL_NOT_INITIALIZED;
+		return NULL;
+	}
+	return dp;
+}
+
+static const struct egl_config *cfg_of(EGLConfig c)
+{
+	if (c == (EGLConfig)&configs[0] || c == (EGLConfig)&configs[1])
+		return c;
+	egl_error = EGL_BAD_CONFIG;
+	return NULL;
+}
+
+static struct egl_surface *surf_of(EGLSurface s)
+{
+	struct egl_surface *sf = s;
+
+	if (!sf || sf->magic != N72_EGL_MAGIC_SURF) {
+		egl_error = EGL_BAD_SURFACE;
+		return NULL;
+	}
+	return sf;
+}
+
+static struct egl_context *ctx_of(EGLContext c)
+{
+	struct egl_context *cx = c;
+
+	if (!cx || cx->magic != N72_EGL_MAGIC_CTX) {
+		egl_error = EGL_BAD_CONTEXT;
+		return NULL;
+	}
+	return cx;
+}
+
+/* ------------------------------------------------------------- display */
+
+EGLAPI EGLint EGLAPIENTRY eglGetError(void)
+{
+	EGLint e = egl_error;
+
+	egl_error = EGL_SUCCESS;
+	return e;
+}
+
+EGLAPI EGLDisplay EGLAPIENTRY eglGetDisplay(EGLNativeDisplayType id)
+{
+	if (id != EGL_DEFAULT_DISPLAY)
+		return EGL_NO_DISPLAY;
+	return &the_display;
+}
+
+EGLAPI EGLBoolean EGLAPIENTRY eglInitialize(EGLDisplay d, EGLint *major, EGLint *minor)
+{
+	struct egl_display *dp = dpy_of(d, 0);
+
+	if (!dp)
+		return EGL_FALSE;
+	if (!dp->initialized) {
+		if (egl_plat_open(&dp->plat))
+			return fail(EGL_NOT_INITIALIZED);
+		dp->be = egl_plat_backend(&dp->plat);
+		if (!dp->be) {
+			egl_plat_close(&dp->plat);
+			return fail(EGL_NOT_INITIALIZED);
+		}
+		dp->initialized = 1;
+	}
+	if (major) *major = 1;
+	if (minor) *minor = 4;
+	return EGL_TRUE;
+}
+
+EGLAPI EGLBoolean EGLAPIENTRY eglTerminate(EGLDisplay d)
+{
+	struct egl_display *dp = dpy_of(d, 0);
+
+	if (!dp)
+		return EGL_FALSE;
+	if (dp->initialized) {
+		if (cur_ctx)
+			eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+		dp->be->ops->destroy(dp->be);
+		dp->be = NULL;
+		egl_plat_close(&dp->plat);
+		dp->initialized = 0;
+	}
+	return EGL_TRUE;
+}
+
+EGLAPI const char *EGLAPIENTRY eglQueryString(EGLDisplay d, EGLint name)
+{
+	if (!dpy_of(d, 1))
+		return NULL;
+	switch (name) {
+	case EGL_CLIENT_APIS: return "OpenGL_ES";
+	case EGL_VENDOR: return "n72-gles";
+	case EGL_VERSION: return "1.4 n72-gles";
+	case EGL_EXTENSIONS: return "";
+	default: egl_error = EGL_BAD_PARAMETER; return NULL;
+	}
+}
+
+EGLAPI EGLBoolean EGLAPIENTRY eglBindAPI(EGLenum api)
+{
+	if (api != EGL_OPENGL_ES_API)
+		return fail(EGL_BAD_PARAMETER);
+	return EGL_TRUE;
+}
+
+EGLAPI EGLenum EGLAPIENTRY eglQueryAPI(void) { return EGL_OPENGL_ES_API; }
+EGLAPI EGLBoolean EGLAPIENTRY eglReleaseThread(void) { return EGL_TRUE; }
+
+/* ------------------------------------------------------------- configs */
+
+static EGLint config_attr(const struct egl_config *c, EGLint attr, EGLint *v)
+{
+	switch (attr) {
+	case EGL_BUFFER_SIZE: *v = 24; break;
+	case EGL_RED_SIZE: case EGL_GREEN_SIZE: case EGL_BLUE_SIZE: *v = 8; break;
+	case EGL_ALPHA_SIZE: *v = 0; break;
+	case EGL_LUMINANCE_SIZE: case EGL_ALPHA_MASK_SIZE: *v = 0; break;
+	case EGL_DEPTH_SIZE: *v = c->depth_size; break;
+	case EGL_STENCIL_SIZE: *v = 0; break;
+	case EGL_CONFIG_ID: *v = c->id; break;
+	case EGL_CONFIG_CAVEAT: *v = EGL_NONE; break;
+	case EGL_COLOR_BUFFER_TYPE: *v = EGL_RGB_BUFFER; break;
+	case EGL_SURFACE_TYPE: *v = EGL_WINDOW_BIT | EGL_PBUFFER_BIT; break;
+	case EGL_RENDERABLE_TYPE: case EGL_CONFORMANT: *v = EGL_OPENGL_ES_BIT; break;
+	case EGL_NATIVE_RENDERABLE: *v = EGL_TRUE; break;
+	case EGL_NATIVE_VISUAL_ID: *v = 0; break;
+	case EGL_NATIVE_VISUAL_TYPE: *v = EGL_NONE; break;
+	case EGL_SAMPLES: case EGL_SAMPLE_BUFFERS: *v = 0; break;
+	case EGL_LEVEL: *v = 0; break;
+	case EGL_MAX_PBUFFER_WIDTH: case EGL_MAX_PBUFFER_HEIGHT: *v = 1024; break;
+	case EGL_MAX_PBUFFER_PIXELS: *v = 1024 * 1024; break;
+	case EGL_MIN_SWAP_INTERVAL: *v = 0; break;
+	case EGL_MAX_SWAP_INTERVAL: *v = 1; break;
+	case EGL_TRANSPARENT_TYPE: *v = EGL_NONE; break;
+	case EGL_TRANSPARENT_RED_VALUE: case EGL_TRANSPARENT_GREEN_VALUE: case EGL_TRANSPARENT_BLUE_VALUE: *v = 0; break;
+	case EGL_BIND_TO_TEXTURE_RGB: case EGL_BIND_TO_TEXTURE_RGBA: *v = EGL_FALSE; break;
+	default: return 0;
+	}
+	return 1;
+}
+
+EGLAPI EGLBoolean EGLAPIENTRY eglGetConfigAttrib(EGLDisplay d, EGLConfig config, EGLint attr, EGLint *v)
+{
+	const struct egl_config *c;
+
+	if (!dpy_of(d, 1) || !(c = cfg_of(config)))
+		return EGL_FALSE;
+	if (!config_attr(c, attr, v))
+		return fail(EGL_BAD_ATTRIBUTE);
+	return EGL_TRUE;
+}
+
+EGLAPI EGLBoolean EGLAPIENTRY eglGetConfigs(EGLDisplay d, EGLConfig *cfgs, EGLint size, EGLint *num)
+{
+	int i;
+
+	if (!dpy_of(d, 1))
+		return EGL_FALSE;
+	if (!num)
+		return fail(EGL_BAD_PARAMETER);
+	if (!cfgs) {
+		*num = 2;
+		return EGL_TRUE;
+	}
+	for (i = 0; i < 2 && i < size; i++)
+		cfgs[i] = (EGLConfig)&configs[i];
+	*num = i;
+	return EGL_TRUE;
+}
+
+EGLAPI EGLBoolean EGLAPIENTRY eglChooseConfig(EGLDisplay d, const EGLint *attribs, EGLConfig *cfgs,
+					      EGLint size, EGLint *num)
+{
+	EGLint want_depth = 0, want_stencil = 0, want_alpha = 0, want_id = 0, surf = EGL_WINDOW_BIT;
+	EGLint rtype = EGL_OPENGL_ES_BIT, samples = 0, i, n = 0;
+	int order[2] = { 1, 0 };	/* smaller depth first (EGL sort rule) */
+
+	if (!dpy_of(d, 1))
+		return EGL_FALSE;
+	if (!num)
+		return fail(EGL_BAD_PARAMETER);
+	for (i = 0; attribs && attribs[i] != EGL_NONE; i += 2) {
+		EGLint v = attribs[i + 1];
+
+		switch (attribs[i]) {
+		case EGL_DEPTH_SIZE: want_depth = v; break;
+		case EGL_STENCIL_SIZE: want_stencil = v; break;
+		case EGL_ALPHA_SIZE: want_alpha = v; break;
+		case EGL_CONFIG_ID: want_id = v; break;
+		case EGL_SURFACE_TYPE: surf = v; break;
+		case EGL_RENDERABLE_TYPE: rtype = v; break;
+		case EGL_SAMPLES: case EGL_SAMPLE_BUFFERS: samples = v; break;
+		case EGL_RED_SIZE: case EGL_GREEN_SIZE: case EGL_BLUE_SIZE:
+			if (v > 8) return fail(EGL_BAD_ATTRIBUTE);
+			break;
+		case EGL_BUFFER_SIZE: case EGL_LEVEL: case EGL_NATIVE_RENDERABLE: case EGL_CONFIG_CAVEAT:
+		case EGL_NATIVE_VISUAL_TYPE: case EGL_TRANSPARENT_TYPE: case EGL_MIN_SWAP_INTERVAL:
+		case EGL_MAX_SWAP_INTERVAL: case EGL_BIND_TO_TEXTURE_RGB: case EGL_BIND_TO_TEXTURE_RGBA:
+		case EGL_LUMINANCE_SIZE: case EGL_ALPHA_MASK_SIZE: case EGL_COLOR_BUFFER_TYPE:
+		case EGL_CONFORMANT: case EGL_MATCH_NATIVE_PIXMAP:
+			break;
+		default:
+			return fail(EGL_BAD_ATTRIBUTE);
+		}
+	}
+	if (want_stencil > 0 || want_alpha > 0 || samples > 0 || (rtype & ~EGL_OPENGL_ES_BIT) ||
+	    (surf & ~(EGL_WINDOW_BIT | EGL_PBUFFER_BIT))) {
+		*num = 0;
+		return EGL_TRUE;
+	}
+	if (want_depth > 0) {
+		order[0] = 0;
+		order[1] = -1;		/* only the depth config satisfies it */
+	}
+	for (i = 0; i < 2; i++) {
+		int k = order[i];
+
+		if (k < 0)
+			continue;
+		if (want_id && configs[k].id != want_id)
+			continue;
+		if (cfgs && n < size)
+			cfgs[n] = (EGLConfig)&configs[k];
+		n++;
+	}
+	*num = cfgs ? (n < size ? n : size) : n;
+	return EGL_TRUE;
+}
+
+/* ------------------------------------------------------------ surfaces */
+
+static struct egl_surface *surface_new(struct egl_display *dp, const struct egl_config *cfg)
+{
+	struct egl_surface *s = calloc(1, sizeof(*s));
+
+	if (!s)
+		return NULL;
+	s->magic = N72_EGL_MAGIC_SURF;
+	s->dpy = dp;
+	s->cfg = cfg;
+	s->swap_interval = 1;
+	return s;
+}
+
+static void surface_set_buffer(struct egl_surface *s, int idx)
+{
+	struct be_target *b = &s->present.buf[idx];
+
+	s->cur_buf = idx;
+	s->target.cpu = b->cpu;
+	s->target.gpu = b->gpu;
+	s->target.handle = b->handle;
+	s->target.stride = b->stride;
+}
+
+EGLAPI EGLSurface EGLAPIENTRY eglCreateWindowSurface(EGLDisplay d, EGLConfig config, EGLNativeWindowType win,
+						     const EGLint *attribs)
+{
+	struct egl_display *dp = dpy_of(d, 1);
+	const struct egl_config *cfg;
+	struct egl_surface *s;
+	uint32_t w, h, flags = 0;
+
+	if (!dp || !(cfg = cfg_of(config)))
+		return EGL_NO_SURFACE;
+	(void)attribs;
+	if (win) {
+		w = win->width;
+		h = win->height;
+		flags = win->flags;
+	} else {
+		w = h = 0;
+	}
+	if (!w) w = dp->plat.screen_w;
+	if (!h) h = dp->plat.screen_h;
+	if (w > dp->plat.screen_w || h > dp->plat.screen_h) {
+		egl_error = EGL_BAD_NATIVE_WINDOW;
+		return EGL_NO_SURFACE;
+	}
+	s = surface_new(dp, cfg);
+	if (!s) {
+		egl_error = EGL_BAD_ALLOC;
+		return EGL_NO_SURFACE;
+	}
+	s->is_window = 1;
+	s->width = w;
+	s->height = h;
+	s->present.ops = egl_plat_present(&dp->plat, flags);
+	s->present.fd = dp->plat.fd;
+	s->present.width = dp->plat.screen_w;
+	s->present.height = dp->plat.screen_h;
+	if (s->present.ops->init(&s->present)) {
+		const struct present_ops *fallback = egl_plat_present(&dp->plat, N72_WINDOW_NO_FLIP);
+
+		if (s->present.ops != fallback) {
+			s->present.ops = fallback;	/* no page flipping: copy */
+			if (s->present.ops->init(&s->present))
+				goto fail;
+		} else {
+			goto fail;
+		}
+	}
+	s->target.width = w;
+	s->target.height = h;
+	surface_set_buffer(s, s->present.ops->acquire(&s->present));
+	if (cfg->depth_size && egl_plat_depth_alloc(&dp->plat, &s->target)) {
+		s->present.ops->destroy(&s->present);
+		goto fail;
+	}
+	return s;
+fail:
+	free(s);
+	egl_error = EGL_BAD_ALLOC;
+	return EGL_NO_SURFACE;
+}
+
+EGLAPI EGLSurface EGLAPIENTRY eglCreatePbufferSurface(EGLDisplay d, EGLConfig config, const EGLint *attribs)
+{
+	struct egl_display *dp = dpy_of(d, 1);
+	const struct egl_config *cfg;
+	struct egl_surface *s;
+	EGLint w = 0, h = 0, i;
+
+	if (!dp || !(cfg = cfg_of(config)))
+		return EGL_NO_SURFACE;
+	for (i = 0; attribs && attribs[i] != EGL_NONE; i += 2) {
+		switch (attribs[i]) {
+		case EGL_WIDTH: w = attribs[i + 1]; break;
+		case EGL_HEIGHT: h = attribs[i + 1]; break;
+		case EGL_LARGEST_PBUFFER: case EGL_TEXTURE_FORMAT: case EGL_TEXTURE_TARGET:
+		case EGL_MIPMAP_TEXTURE: case EGL_VG_COLORSPACE: case EGL_VG_ALPHA_FORMAT:
+			break;
+		default:
+			egl_error = EGL_BAD_ATTRIBUTE;
+			return EGL_NO_SURFACE;
+		}
+	}
+	if (w < 0 || h < 0 || w > 1024 || h > 1024) {
+		egl_error = EGL_BAD_ATTRIBUTE;
+		return EGL_NO_SURFACE;
+	}
+	s = surface_new(dp, cfg);
+	if (!s) {
+		egl_error = EGL_BAD_ALLOC;
+		return EGL_NO_SURFACE;
+	}
+	s->width = w;
+	s->height = h;
+	if (w && h) {
+		if (egl_plat_target_alloc(&dp->plat, &s->target, w, h)) {
+			free(s);
+			egl_error = EGL_BAD_ALLOC;
+			return EGL_NO_SURFACE;
+		}
+		if (cfg->depth_size && egl_plat_depth_alloc(&dp->plat, &s->target)) {
+			egl_plat_target_free(&dp->plat, &s->target);
+			free(s);
+			egl_error = EGL_BAD_ALLOC;
+			return EGL_NO_SURFACE;
+		}
+	}
+	return s;
+}
+
+EGLAPI EGLSurface EGLAPIENTRY eglCreatePixmapSurface(EGLDisplay d, EGLConfig c, EGLNativePixmapType p,
+						     const EGLint *a)
+{
+	(void)c; (void)p; (void)a;
+	if (dpy_of(d, 1))
+		egl_error = EGL_BAD_MATCH;
+	return EGL_NO_SURFACE;
+}
+
+EGLAPI EGLBoolean EGLAPIENTRY eglDestroySurface(EGLDisplay d, EGLSurface surface)
+{
+	struct egl_display *dp = dpy_of(d, 1);
+	struct egl_surface *s;
+
+	if (!dp || !(s = surf_of(surface)))
+		return EGL_FALSE;
+	if (s->ctx) {
+		/* current: destroyed when released (keep it simple: release now) */
+		if (cur_ctx == s->ctx)
+			eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+	}
+	if (s->is_window) {
+		s->present.ops->finish(&s->present);
+		s->present.ops->destroy(&s->present);
+	} else if (s->target.cpu) {
+		egl_plat_target_free(&dp->plat, &s->target);
+	}
+	if (s->target.depth_cpu)
+		egl_plat_depth_free(&dp->plat, &s->target);
+	s->magic = 0;
+	free(s);
+	return EGL_TRUE;
+}
+
+EGLAPI EGLBoolean EGLAPIENTRY eglQuerySurface(EGLDisplay d, EGLSurface surface, EGLint attr, EGLint *v)
+{
+	struct egl_surface *s;
+
+	if (!dpy_of(d, 1) || !(s = surf_of(surface)))
+		return EGL_FALSE;
+	switch (attr) {
+	case EGL_WIDTH: *v = s->width; break;
+	case EGL_HEIGHT: *v = s->height; break;
+	case EGL_CONFIG_ID: *v = s->cfg->id; break;
+	case EGL_LARGEST_PBUFFER: *v = EGL_FALSE; break;
+	case EGL_TEXTURE_FORMAT: *v = EGL_NO_TEXTURE; break;
+	case EGL_TEXTURE_TARGET: *v = EGL_NO_TEXTURE; break;
+	case EGL_MIPMAP_TEXTURE: case EGL_MIPMAP_LEVEL: *v = 0; break;
+	case EGL_RENDER_BUFFER: *v = s->is_window ? EGL_BACK_BUFFER : EGL_SINGLE_BUFFER; break;
+	case EGL_SWAP_BEHAVIOR: *v = EGL_BUFFER_DESTROYED; break;
+	case EGL_MULTISAMPLE_RESOLVE: *v = EGL_MULTISAMPLE_RESOLVE_DEFAULT; break;
+	case EGL_HORIZONTAL_RESOLUTION: case EGL_VERTICAL_RESOLUTION: *v = EGL_UNKNOWN; break;
+	case EGL_PIXEL_ASPECT_RATIO: *v = EGL_DISPLAY_SCALING; break;
+	case EGL_VG_COLORSPACE: *v = EGL_VG_COLORSPACE_sRGB; break;
+	case EGL_VG_ALPHA_FORMAT: *v = EGL_VG_ALPHA_FORMAT_NONPRE; break;
+	default: return fail(EGL_BAD_ATTRIBUTE);
+	}
+	return EGL_TRUE;
+}
+
+EGLAPI EGLBoolean EGLAPIENTRY eglSurfaceAttrib(EGLDisplay d, EGLSurface s, EGLint a, EGLint v)
+{
+	(void)a; (void)v;
+	if (!dpy_of(d, 1) || !surf_of(s))
+		return EGL_FALSE;
+	return EGL_TRUE;
+}
+
+EGLAPI EGLBoolean EGLAPIENTRY eglBindTexImage(EGLDisplay d, EGLSurface s, EGLint b)
+{
+	(void)b;
+	if (!dpy_of(d, 1) || !surf_of(s))
+		return EGL_FALSE;
+	return fail(EGL_BAD_MATCH);
+}
+
+EGLAPI EGLBoolean EGLAPIENTRY eglReleaseTexImage(EGLDisplay d, EGLSurface s, EGLint b)
+{
+	(void)b;
+	if (!dpy_of(d, 1) || !surf_of(s))
+		return EGL_FALSE;
+	return fail(EGL_BAD_MATCH);
+}
+
+EGLAPI EGLBoolean EGLAPIENTRY eglCopyBuffers(EGLDisplay d, EGLSurface s, EGLNativePixmapType t)
+{
+	(void)t;
+	if (!dpy_of(d, 1) || !surf_of(s))
+		return EGL_FALSE;
+	return fail(EGL_BAD_NATIVE_PIXMAP);
+}
+
+/* ------------------------------------------------------------ contexts */
+
+EGLAPI EGLContext EGLAPIENTRY eglCreateContext(EGLDisplay d, EGLConfig config, EGLContext share,
+					       const EGLint *attribs)
+{
+	struct egl_display *dp = dpy_of(d, 1);
+	const struct egl_config *cfg;
+	struct egl_context *c;
+	int i;
+
+	if (!dp || !(cfg = cfg_of(config)))
+		return EGL_NO_CONTEXT;
+	for (i = 0; attribs && attribs[i] != EGL_NONE; i += 2) {
+		if (attribs[i] == EGL_CONTEXT_CLIENT_VERSION) {
+			if (attribs[i + 1] != 1) {
+				egl_error = EGL_BAD_CONFIG;	/* no GLES 2: the MBX has no shaders */
+				return EGL_NO_CONTEXT;
+			}
+		} else {
+			egl_error = EGL_BAD_ATTRIBUTE;
+			return EGL_NO_CONTEXT;
+		}
+	}
+	if (share != EGL_NO_CONTEXT) {
+		egl_error = EGL_BAD_CONTEXT;	/* sharing not implemented */
+		return EGL_NO_CONTEXT;
+	}
+	c = calloc(1, sizeof(*c));
+	if (!c) {
+		egl_error = EGL_BAD_ALLOC;
+		return EGL_NO_CONTEXT;
+	}
+	c->magic = N72_EGL_MAGIC_CTX;
+	c->dpy = dp;
+	c->cfg = cfg;
+	gl_context_init(&c->gl);
+	c->gl.be = dp->be;
+	return c;
+}
+
+EGLAPI EGLBoolean EGLAPIENTRY eglDestroyContext(EGLDisplay d, EGLContext context)
+{
+	struct egl_context *c;
+
+	if (!dpy_of(d, 1) || !(c = ctx_of(context)))
+		return EGL_FALSE;
+	if (cur_ctx == c)
+		eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+	gl_context_destroy(&c->gl);
+	c->magic = 0;
+	free(c);
+	return EGL_TRUE;
+}
+
+EGLAPI EGLBoolean EGLAPIENTRY eglMakeCurrent(EGLDisplay d, EGLSurface draw, EGLSurface read, EGLContext context)
+{
+	struct egl_display *dp = dpy_of(d, 0);
+	struct egl_context *c = NULL;
+	struct egl_surface *s = NULL;
+
+	if (!dp)
+		return EGL_FALSE;
+	if (context != EGL_NO_CONTEXT) {
+		if (!dp->initialized)
+			return fail(EGL_NOT_INITIALIZED);
+		c = ctx_of(context);
+		if (!c)
+			return EGL_FALSE;
+		if (draw == EGL_NO_SURFACE || read == EGL_NO_SURFACE)
+			return fail(EGL_BAD_MATCH);
+		s = surf_of(draw);
+		if (!s || !surf_of(read))
+			return EGL_FALSE;
+		if (read != draw)
+			return fail(EGL_BAD_MATCH);
+		if (s->cfg != c->cfg)
+			return fail(EGL_BAD_MATCH);
+		if (s->ctx && s->ctx != c)
+			return fail(EGL_BAD_ACCESS);
+	} else if (draw != EGL_NO_SURFACE || read != EGL_NO_SURFACE) {
+		return fail(EGL_BAD_MATCH);
+	}
+	/* release the old binding */
+	if (cur_ctx) {
+		gl_end_frame(&cur_ctx->gl, 1);
+		if (cur_ctx->draw) {
+			cur_ctx->draw->ctx = NULL;
+			cur_ctx->draw = NULL;
+		}
+		cur_ctx->gl.target = NULL;
+	}
+	cur_ctx = c;
+	if (c) {
+		c->draw = s;
+		s->ctx = c;
+		c->gl.target = s->target.cpu ? &s->target : NULL;
+		gl_cur = &c->gl;
+		if (!c->ever_current) {
+			c->ever_current = 1;
+			c->gl.vp_x = c->gl.vp_y = 0;
+			c->gl.vp_w = s->width;
+			c->gl.vp_h = s->height;
+			c->gl.sc_x = c->gl.sc_y = 0;
+			c->gl.sc_w = s->width;
+			c->gl.sc_h = s->height;
+		}
+		gl_viewport_update(&c->gl);
+		c->gl.state_dirty = 1;
+	} else {
+		gl_make_none_current();
+	}
+	return EGL_TRUE;
+}
+
+EGLAPI EGLContext EGLAPIENTRY eglGetCurrentContext(void)
+{
+	return cur_ctx ? (EGLContext)cur_ctx : EGL_NO_CONTEXT;
+}
+
+EGLAPI EGLSurface EGLAPIENTRY eglGetCurrentSurface(EGLint which)
+{
+	if (which != EGL_DRAW && which != EGL_READ) {
+		egl_error = EGL_BAD_PARAMETER;
+		return EGL_NO_SURFACE;
+	}
+	return cur_ctx && cur_ctx->draw ? (EGLSurface)cur_ctx->draw : EGL_NO_SURFACE;
+}
+
+EGLAPI EGLDisplay EGLAPIENTRY eglGetCurrentDisplay(void)
+{
+	return cur_ctx ? (EGLDisplay)cur_ctx->dpy : EGL_NO_DISPLAY;
+}
+
+EGLAPI EGLBoolean EGLAPIENTRY eglQueryContext(EGLDisplay d, EGLContext context, EGLint attr, EGLint *v)
+{
+	struct egl_context *c;
+
+	if (!dpy_of(d, 1) || !(c = ctx_of(context)))
+		return EGL_FALSE;
+	switch (attr) {
+	case EGL_CONFIG_ID: *v = c->cfg->id; break;
+	case EGL_CONTEXT_CLIENT_TYPE: *v = EGL_OPENGL_ES_API; break;
+	case EGL_CONTEXT_CLIENT_VERSION: *v = 1; break;
+	case EGL_RENDER_BUFFER: *v = c->draw ? (c->draw->is_window ? EGL_BACK_BUFFER : EGL_SINGLE_BUFFER) : EGL_NONE; break;
+	default: return fail(EGL_BAD_ATTRIBUTE);
+	}
+	return EGL_TRUE;
+}
+
+/* ------------------------------------------------------------- swapping */
+
+EGLAPI EGLBoolean EGLAPIENTRY eglSwapBuffers(EGLDisplay d, EGLSurface surface)
+{
+	struct egl_surface *s;
+
+	if (!dpy_of(d, 1) || !(s = surf_of(surface)))
+		return EGL_FALSE;
+	if (!s->ctx || s->ctx != cur_ctx)
+		return fail(EGL_BAD_SURFACE);
+	gl_end_frame(&s->ctx->gl, 0);
+	if (s->is_window) {
+		s->present.ops->present(&s->present, s->cur_buf, s->swap_interval);
+		surface_set_buffer(s, s->present.ops->acquire(&s->present));
+	}
+	return EGL_TRUE;
+}
+
+EGLAPI EGLBoolean EGLAPIENTRY eglSwapInterval(EGLDisplay d, EGLint interval)
+{
+	if (!dpy_of(d, 1))
+		return EGL_FALSE;
+	if (!cur_ctx || !cur_ctx->draw)
+		return fail(EGL_BAD_CONTEXT);
+	cur_ctx->draw->swap_interval = interval < 0 ? 0 : interval > 1 ? 1 : interval;
+	return EGL_TRUE;
+}
+
+EGLAPI EGLBoolean EGLAPIENTRY eglWaitGL(void)
+{
+	if (cur_ctx)
+		gl_end_frame(&cur_ctx->gl, 1);
+	return EGL_TRUE;
+}
+
+EGLAPI EGLBoolean EGLAPIENTRY eglWaitClient(void) { return eglWaitGL(); }
+
+EGLAPI EGLBoolean EGLAPIENTRY eglWaitNative(EGLint engine)
+{
+	(void)engine;
+	if (cur_ctx && cur_ctx->draw && cur_ctx->draw->is_window)
+		cur_ctx->draw->present.ops->finish(&cur_ctx->draw->present);
+	return EGL_TRUE;
+}
+
+EGLAPI __eglMustCastToProperFunctionPointerType EGLAPIENTRY eglGetProcAddress(const char *name)
+{
+	(void)name;
+	return NULL;	/* no extension entry points */
+}
+
+/* n72 extra: the current draw target's pixels (for tests and frame dumps) */
+const struct be_target *n72_egl_current_target(void)
+{
+	return cur_ctx && cur_ctx->draw ? &cur_ctx->draw->target : NULL;
+}

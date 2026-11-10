@@ -1,0 +1,383 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * n72-gles: internal context, state and backend interface.
+ *
+ * The front end (gl_*.c) keeps GLES 1.1 state, transforms, lights and clips
+ * on the CPU and hands screen-space primitives to a backend (be_mbx.c for
+ * the MBX tile accelerator, be_sw.c for a software rasteriser used by the
+ * host tests).
+ */
+#ifndef GL_CONTEXT_H
+#define GL_CONTEXT_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <GLES/gl.h>
+#include <GLES/glext.h>
+
+#define GLES_MAX_LIGHTS		8
+#define GLES_MAX_TEX_UNITS	2	/* state for two; the backends draw unit 0 */
+#define GLES_MAX_CLIP_PLANES	1
+#define GLES_MV_STACK		16
+#define GLES_PROJ_STACK		2
+#define GLES_TEX_STACK		2
+#define GLES_MAX_TEX_SIZE	1024
+#define GLES_MAX_VIEWPORT	1024
+
+/* ------------------------------------------------------------- vectors */
+
+typedef float vec4[4];
+typedef float mat4[16];		/* column major, as GL */
+
+/* ------------------------------------------------- backend-facing types */
+
+/* A vertex in window space: x right, y DOWN from the top of the target. */
+struct be_vertex {
+	float x, y, z;		/* z in [0, 1] */
+	uint32_t abgr;		/* colour, red in the low byte */
+	float u, v;		/* texture unit 0, in texture units (0..1 = once) */
+};
+
+/* Primitive kinds a backend draws (after CPU clipping). */
+enum be_prim {
+	BE_TRIANGLES,		/* 3 vertices each */
+	BE_LINES,		/* 2 vertices each, width in be_draw's size */
+	BE_POINTS,		/* 1 vertex each, diameter in size */
+};
+
+/* Flags in be_state.flags */
+#define BE_DEPTH_TEST	(1u << 0)
+#define BE_DEPTH_WRITE	(1u << 1)
+#define BE_BLEND	(1u << 2)
+#define BE_ALPHA_TEST	(1u << 3)
+#define BE_TEXTURE	(1u << 4)
+#define BE_COLOR_WRITE	(1u << 5)
+#define BE_SMOOTH	(1u << 6)	/* Gouraud (else flat: all vertices carry the same colour anyway) */
+#define BE_CULL_CW	(1u << 7)	/* hardware culling of clockwise triangles (optional) */
+#define BE_CULL_CCW	(1u << 8)
+#define BE_POLY_OFFSET	(1u << 9)
+
+struct gl_texture;
+
+struct be_state {
+	uint32_t flags;
+	uint8_t depth_func;	/* 0 NEVER .. 7 ALWAYS, GL order */
+	uint8_t blend_src;	/* GL enum - 0x300 (0x300..0x308), or 0/1 for ZERO/ONE: see be_blend_code */
+	uint8_t blend_dst;
+	uint8_t alpha_func;	/* 0..7 */
+	uint8_t alpha_ref;	/* 0..255 */
+	uint8_t tex_env;	/* 0 MODULATE 1 DECAL 2 BLEND 3 REPLACE 4 ADD */
+	int16_t poly_offset;	/* units, clamped */
+	uint32_t env_color;	/* ABGR */
+	struct gl_texture *tex;	/* unit 0's texture when BE_TEXTURE */
+	int scissor_x, scissor_y, scissor_w, scissor_h;	/* in target pixels, y down; w <= 0: off */
+};
+
+/* Hardware pixel formats a texture is stored in (also what be_sw samples). */
+enum be_texfmt {
+	BE_TEX_ARGB8888,	/* also RGB888 with alpha 0xff */
+	BE_TEX_RGB565,
+	BE_TEX_ARGB4444,
+	BE_TEX_ARGB1555,
+	BE_TEX_A8,
+	BE_TEX_L8,
+	BE_TEX_LA88,		/* L in the low byte */
+};
+
+/* Combine class for the TSP combine table: 0 A, 1 L, 2 LA, 3 RGB, 4 RGBA */
+#define BE_TEXCLASS_A	0
+#define BE_TEXCLASS_L	1
+#define BE_TEXCLASS_LA	2
+#define BE_TEXCLASS_RGB	3
+#define BE_TEXCLASS_RGBA 4
+
+/* A render target as the backend sees it. */
+struct be_target {
+	void *cpu;		/* CPU mapping (uncached) of the colour buffer */
+	uint32_t gpu;		/* GPU address (MBX) */
+	uint32_t handle;	/* MBX buffer handle (for sync/free) */
+	uint32_t width, height, stride;	/* stride in bytes */
+	void *depth_cpu;	/* NULL: no depth buffer */
+	uint32_t depth_gpu, depth_handle, depth_size;
+};
+
+struct backend;
+
+struct be_ops {
+	const char *name;
+	/* Textures: storage is laid out by the backend (linear or twiddled). */
+	int (*tex_alloc)(struct backend *, struct gl_texture *);	/* sizes/levels set; fills tex->store */
+	void (*tex_free)(struct backend *, struct gl_texture *);
+	void (*tex_dirty)(struct backend *, struct gl_texture *);	/* CPU wrote tex->store */
+	uint32_t (*tex_index)(const struct gl_texture *, int level, int x, int y);	/* pixel index in level */
+	/* Frames */
+	void (*begin)(struct backend *, struct be_target *);
+	void (*clear)(struct backend *, uint32_t mask, uint32_t abgr, float depth,
+		      int x, int y, int w, int h);	/* rect in target pixels, y down */
+	void (*state)(struct backend *, const struct be_state *);
+	void (*draw)(struct backend *, enum be_prim, const struct be_vertex *, int n, float size);
+	int (*flush)(struct backend *);		/* submit what is pending; the target stays bound */
+	int (*finish)(struct backend *);	/* flush and wait */
+	void (*end)(struct backend *);		/* finish + unbind */
+	void (*destroy)(struct backend *);
+};
+
+struct backend {
+	const struct be_ops *ops;
+	struct be_target *target;
+	int frame_open;
+	uint32_t frame_id;	/* id of the open (or next) frame; textures record it in used_frame */
+	/* statistics for demos */
+	uint32_t stat_frames, stat_submits, stat_tris, stat_words;
+	uint32_t stat_ta_us, stat_render_us;
+};
+
+struct backend *be_mbx_create(int mbx_fd);
+struct backend *be_sw_create(void);
+
+/* ------------------------------------------------------------ textures */
+
+struct gl_texture {
+	GLuint name;
+	int w, h;			/* level 0, as given to glTexImage2D */
+	int sw, sh;			/* storage size: at least 8 (images below 8 px are replicated) */
+	int lw, lh;			/* log2 of the storage size */
+	float u_scale, v_scale;		/* w / sw, h / sh: applied to texture coordinates */
+	int levels;			/* levels present (1 unless mipmapped) */
+	enum be_texfmt fmt;
+	int texclass;			/* BE_TEXCLASS_* */
+	GLenum gl_format;		/* as uploaded */
+	GLenum min_filter, mag_filter, wrap_s, wrap_t;
+	GLboolean generate_mipmap;
+	int complete;
+	/* storage */
+	void *store;			/* pixels, backend layout */
+	uint32_t store_size;		/* bytes */
+	uint32_t level_off[11];		/* byte offset of each level */
+	uint32_t gpu, handle;		/* MBX */
+	int twiddled;
+	uint32_t used_frame;		/* backend frame number that last referenced it */
+	int dirty;
+	struct gl_texture *next;	/* hash chain */
+};
+
+/* ------------------------------------------------------------- arrays */
+
+struct gl_array {
+	GLint size;
+	GLenum type;
+	GLsizei stride;			/* as given */
+	GLsizei real_stride;		/* bytes between elements */
+	const void *ptr;		/* client pointer or offset */
+	GLuint buffer;			/* bound VBO at gl*Pointer time */
+	GLboolean enabled;
+};
+
+struct gl_buffer {
+	GLuint name;
+	void *data;
+	GLsizeiptr size;
+	GLenum usage;
+	struct gl_buffer *next;
+};
+
+/* ------------------------------------------------------------- lights */
+
+struct gl_light {
+	vec4 ambient, diffuse, specular;
+	vec4 position;			/* eye space */
+	float spot_dir[3];		/* eye space */
+	float spot_exp, spot_cutoff;
+	float att[3];			/* constant, linear, quadratic */
+	/* derived */
+	float spot_cos;
+	int enabled;
+};
+
+struct gl_material {
+	vec4 ambient, diffuse, specular, emission;
+	float shininess;
+};
+
+/* ---------------------------------------------------------- the context */
+
+struct gl_context {
+	GLenum error;
+	struct backend *be;
+	struct be_target *target;	/* current draw surface's target (owned by EGL) */
+	int frame_open;
+
+	/* matrices */
+	GLenum matrix_mode;
+	mat4 mv[GLES_MV_STACK];
+	mat4 proj[GLES_PROJ_STACK];
+	mat4 tex[GLES_MAX_TEX_UNITS][GLES_TEX_STACK];
+	int mv_sp, proj_sp, tex_sp[GLES_MAX_TEX_UNITS];
+	int mv_dirty, proj_dirty;
+	mat4 mvp;			/* derived */
+	float mv_inv3[9];		/* inverse transpose of the upper 3x3 of mv (for normals) */
+	float mv_scale;			/* for GL_RESCALE_NORMAL */
+	int mv_identity, tex_identity[GLES_MAX_TEX_UNITS];
+
+	/* viewport / depth range */
+	GLint vp_x, vp_y, vp_w, vp_h;
+	float depth_near, depth_far;
+	/* derived window transform (y down in target space) */
+	float vp_sx, vp_ox, vp_sy, vp_oy, vp_sz, vp_oz;
+
+	/* current vertex attributes */
+	vec4 color;
+	float normal[3];
+	vec4 texcoord[GLES_MAX_TEX_UNITS];
+	float point_size, line_width;
+
+	/* arrays */
+	struct gl_array va_vertex, va_normal, va_color, va_tex[GLES_MAX_TEX_UNITS], va_pointsize;
+	GLuint array_buffer, element_buffer;
+	GLenum client_active_texture, active_texture;
+	struct gl_buffer *buffers[64];	/* hash */
+	GLuint next_buffer_name;
+
+	/* enables */
+	GLboolean en_lighting, en_cull, en_depth, en_blend, en_alpha, en_scissor,
+		  en_fog, en_normalize, en_rescale, en_color_material, en_dither,
+		  en_tex[GLES_MAX_TEX_UNITS], en_clip[GLES_MAX_CLIP_PLANES],
+		  en_poly_offset, en_multisample, en_point_smooth, en_line_smooth,
+		  en_sample_alpha_to_coverage, en_sample_alpha_to_one, en_sample_coverage,
+		  en_point_sprite, en_logic_op;
+	GLboolean light_on[GLES_MAX_LIGHTS];
+
+	/* raster state */
+	GLenum cull_face, front_face, shade_model;
+	GLenum depth_func;
+	GLboolean depth_mask;
+	GLboolean color_mask[4];
+	GLenum blend_src, blend_dst;
+	GLenum alpha_func;
+	float alpha_ref;
+	GLint sc_x, sc_y, sc_w, sc_h;
+	vec4 clear_color;
+	float clear_depth;
+	GLint clear_stencil;
+	float poly_factor, poly_units;
+	GLenum logic_op;
+	GLenum hint_perspective, hint_point_smooth, hint_line_smooth, hint_fog, hint_mipmap;
+	float sample_coverage;
+	GLboolean sample_invert;
+	GLint pack_align, unpack_align;
+
+	/* lighting */
+	struct gl_light light[GLES_MAX_LIGHTS];
+	struct gl_material mat;
+	vec4 light_model_ambient;
+	GLboolean light_two_side;
+	GLenum color_material_mode;
+
+	/* fog */
+	GLenum fog_mode;
+	float fog_density, fog_start, fog_end;
+	vec4 fog_color;
+
+	/* point parameters */
+	float point_size_min, point_size_max, point_fade_threshold, point_att[3];
+
+	/* textures */
+	struct gl_texture *tex_hash[64];
+	GLuint next_tex_name;
+	struct gl_texture *bound[GLES_MAX_TEX_UNITS];	/* NULL = default texture 0 */
+	struct gl_texture default_tex[GLES_MAX_TEX_UNITS];
+	GLenum tex_env_mode[GLES_MAX_TEX_UNITS];
+	vec4 tex_env_color[GLES_MAX_TEX_UNITS];
+	GLenum tex_env_combine_rgb[GLES_MAX_TEX_UNITS], tex_env_combine_alpha[GLES_MAX_TEX_UNITS];
+	GLboolean tex_coord_replace[GLES_MAX_TEX_UNITS];
+
+	/* clip planes (eye space) */
+	vec4 clip_plane[GLES_MAX_CLIP_PLANES];
+
+	/* derived backend state (rebuilt when state_dirty) */
+	struct be_state bstate;
+	int state_dirty;
+
+	/* scratch for a draw call */
+	struct xvert *xv;
+	int xv_cap;
+	struct be_vertex *out;
+	int out_cap, out_n;
+	enum be_prim out_prim;
+	float out_size;
+
+	/* options (env N72_GLES_*) */
+	int opt_hw_cull, opt_hw_scissor, opt_hw_lines, opt_fog_pass;
+	float guard_band;
+};
+
+/* transformed vertex (clip space + attributes) */
+struct xvert {
+	float x, y, z, w;	/* clip coordinates */
+	float r, g, b, a;	/* lit / array colour */
+	float u, v;		/* unit 0 texcoords after the texture matrix */
+	float fog;		/* fog factor f (1 = no fog) */
+	uint32_t oc;		/* outcode: bits 0-5 strict planes, bit 8+ guard band */
+};
+
+extern struct gl_context *gl_cur;
+
+/* gl_state.c */
+void gl_set_error(GLenum e);
+#define GL_ERR(e) do { gl_set_error(e); return; } while (0)
+#define GL_ERR_RET(e, v) do { gl_set_error(e); return (v); } while (0)
+void gl_context_init(struct gl_context *c);
+void gl_context_destroy(struct gl_context *c);
+void gl_make_none_current(void);
+void gl_update_bstate(struct gl_context *c);
+void gl_viewport_update(struct gl_context *c);
+int gl_begin_frame(struct gl_context *c);	/* opens a backend frame on c->target */
+void gl_end_frame(struct gl_context *c, int wait);
+
+/* gl_matrix.c */
+void mat4_identity(mat4 m);
+void mat4_mul(mat4 out, const mat4 a, const mat4 b);
+void mat4_xform4(const mat4 m, const float *v, float *out);
+int mat4_is_identity(const mat4 m);
+void gl_update_matrices(struct gl_context *c);
+
+/* gl_texture.c */
+struct gl_texture *gl_tex_lookup(struct gl_context *c, GLuint name);
+void gl_tex_destroy_all(struct gl_context *c);
+int gl_tex_class_of(enum be_texfmt f);
+void gl_tex_unit0_prepare(struct gl_context *c);
+
+/* gl_light.c */
+void gl_light_init(struct gl_context *c);
+void gl_light_vertex(struct gl_context *c, const float *eye_pos, const float *eye_nrm,
+		     const float *base_color, float *out);
+
+/* gl_array.c */
+struct gl_buffer *gl_buffer_lookup(struct gl_context *c, GLuint name);
+const void *gl_array_ptr(struct gl_context *c, const struct gl_array *a);
+void gl_buffers_destroy_all(struct gl_context *c);
+
+/* gl_draw.c */
+void gl_draw_flush_out(struct gl_context *c);
+
+/* helpers */
+static inline uint32_t pack_abgr(float r, float g, float b, float a)
+{
+	int ir = (int)(r * 255.f + 0.5f), ig = (int)(g * 255.f + 0.5f);
+	int ib = (int)(b * 255.f + 0.5f), ia = (int)(a * 255.f + 0.5f);
+
+	ir = ir < 0 ? 0 : ir > 255 ? 255 : ir;
+	ig = ig < 0 ? 0 : ig > 255 ? 255 : ig;
+	ib = ib < 0 ? 0 : ib > 255 ? 255 : ib;
+	ia = ia < 0 ? 0 : ia > 255 ? 255 : ia;
+	return (uint32_t)ia << 24 | (uint32_t)ib << 16 | (uint32_t)ig << 8 | (uint32_t)ir;
+}
+
+static inline float clampf(float v, float lo, float hi)
+{
+	return v < lo ? lo : v > hi ? hi : v;
+}
+
+#define X_TO_F(x) ((float)(x) * (1.0f / 65536.0f))
+
+#endif

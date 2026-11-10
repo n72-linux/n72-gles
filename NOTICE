@@ -1,0 +1,24 @@
+n72-gles is under the MIT licence (LICENSE). The API headers it ships are
+the Khronos Group's, each with its own notice (include/n72egl.h,
+include/gbm.h and include/EGL/eglplatform.h are ours; the git history shows
+the few lines added to the Khronos files):
+
+include/EGL/egl.h, include/EGL/eglext.h
+    Copyright 2013-2020 The Khronos Group Inc.
+    Apache License 2.0: LICENSES/Apache-2.0.txt
+include/GLES/glplatform.h
+    Copyright (c) 2017 The Khronos Group Inc.
+    Apache License 2.0: LICENSES/Apache-2.0.txt
+include/GLES/gl.h, include/GLES/glext.h
+    Copyright (c) 2013-2017 The Khronos Group Inc.
+    MIT licence (the text is in each file)
+include/KHR/khrplatform.h
+    Copyright (c) 2008-2009 The Khronos Group Inc.
+    MIT licence (the text is in the file)
+
+include/gbm.h is our own; its names, formats and flag values follow Mesa's
+gbm.h so that programs written for Mesa's GBM build against it.
+
+The library talks to the kernel through <linux/apple-mbx.h> and
+<drm/apple_mbx_drm.h>, kernel uapi headers (GPL-2.0 WITH
+Linux-syscall-note) that are not part of this repository.

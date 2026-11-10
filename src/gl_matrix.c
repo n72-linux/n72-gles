@@ -1,0 +1,298 @@
+/* SPDX-License-Identifier: MIT */
+/* n72-gles: matrix stacks (column-major, as GL). */
+#include <math.h>
+#include <string.h>
+#include "gl_context.h"
+
+void mat4_identity(mat4 m)
+{
+	memset(m, 0, sizeof(mat4));
+	m[0] = m[5] = m[10] = m[15] = 1.f;
+}
+
+int mat4_is_identity(const mat4 m)
+{
+	static const mat4 id = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+
+	return !memcmp(m, id, sizeof(mat4));
+}
+
+/* out = a * b (column major: out[col][row]) */
+void mat4_mul(mat4 out, const mat4 a, const mat4 b)
+{
+	mat4 t;
+	int i, j;
+
+	for (i = 0; i < 4; i++)		/* column of b */
+		for (j = 0; j < 4; j++)	/* row */
+			t[i * 4 + j] = a[j] * b[i * 4] + a[4 + j] * b[i * 4 + 1] +
+				       a[8 + j] * b[i * 4 + 2] + a[12 + j] * b[i * 4 + 3];
+	memcpy(out, t, sizeof(t));
+}
+
+void mat4_xform4(const mat4 m, const float *v, float *out)
+{
+	out[0] = m[0] * v[0] + m[4] * v[1] + m[8] * v[2] + m[12] * v[3];
+	out[1] = m[1] * v[0] + m[5] * v[1] + m[9] * v[2] + m[13] * v[3];
+	out[2] = m[2] * v[0] + m[6] * v[1] + m[10] * v[2] + m[14] * v[3];
+	out[3] = m[3] * v[0] + m[7] * v[1] + m[11] * v[2] + m[15] * v[3];
+}
+
+static float *cur_matrix(struct gl_context *c)
+{
+	switch (c->matrix_mode) {
+	case GL_PROJECTION:
+		c->proj_dirty = 1;
+		return c->proj[c->proj_sp];
+	case GL_TEXTURE: {
+		int u = c->active_texture - GL_TEXTURE0;
+
+		c->tex_identity[u] = -1;
+		return c->tex[u][c->tex_sp[u]];
+	}
+	default:
+		c->mv_dirty = 1;
+		return c->mv[c->mv_sp];
+	}
+}
+
+/* Inverse-transpose of the upper 3x3 of m (for normals) and the scale it applies. */
+static void mv_normal_matrix(struct gl_context *c)
+{
+	const float *m = c->mv[c->mv_sp];
+	float a = m[0], b = m[4], cc = m[8], d = m[1], e = m[5], f = m[9], g = m[2], h = m[6], i = m[10];
+	float A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g;
+	float det = a * A + b * B + cc * C;
+	float inv = det != 0.f ? 1.f / det : 0.f;
+	float *n = c->mv_inv3;
+
+	/* inverse (cofactor^T / det), then transpose -> cofactor / det, stored row major */
+	n[0] = A * inv;			n[1] = B * inv;			n[2] = C * inv;
+	n[3] = -(b * i - cc * h) * inv;	n[4] = (a * i - cc * g) * inv;	n[5] = -(a * h - b * g) * inv;
+	n[6] = (b * f - cc * e) * inv;	n[7] = -(a * f - cc * d) * inv;	n[8] = (a * e - b * d) * inv;
+	/* GL_RESCALE_NORMAL: 1 / length of a transformed unit normal (row 2 of the inverse transpose) */
+	{
+		float l = sqrtf(n[6] * n[6] + n[7] * n[7] + n[8] * n[8]);
+
+		c->mv_scale = l > 0.f ? 1.f / l : 1.f;
+	}
+}
+
+void gl_update_matrices(struct gl_context *c)
+{
+	if (c->mv_dirty || c->proj_dirty) {
+		mat4_mul(c->mvp, c->proj[c->proj_sp], c->mv[c->mv_sp]);
+		if (c->mv_dirty) {
+			mv_normal_matrix(c);
+			c->mv_identity = mat4_is_identity(c->mv[c->mv_sp]);
+		}
+		c->mv_dirty = c->proj_dirty = 0;
+	}
+	if (c->tex_identity[0] < 0)
+		c->tex_identity[0] = mat4_is_identity(c->tex[0][c->tex_sp[0]]);
+	if (c->tex_identity[1] < 0)
+		c->tex_identity[1] = mat4_is_identity(c->tex[1][c->tex_sp[1]]);
+}
+
+/* ------------------------------------------------------------ GL API */
+
+GL_API void GL_APIENTRY glMatrixMode(GLenum mode)
+{
+	if (mode != GL_MODELVIEW && mode != GL_PROJECTION && mode != GL_TEXTURE)
+		GL_ERR(GL_INVALID_ENUM);
+	gl_cur->matrix_mode = mode;
+}
+
+GL_API void GL_APIENTRY glLoadIdentity(void)
+{
+	mat4_identity(cur_matrix(gl_cur));
+}
+
+GL_API void GL_APIENTRY glLoadMatrixf(const GLfloat *m)
+{
+	memcpy(cur_matrix(gl_cur), m, sizeof(mat4));
+}
+
+GL_API void GL_APIENTRY glMultMatrixf(const GLfloat *m)
+{
+	float *cm = cur_matrix(gl_cur);
+
+	mat4_mul(cm, cm, m);
+}
+
+GL_API void GL_APIENTRY glPushMatrix(void)
+{
+	struct gl_context *c = gl_cur;
+
+	switch (c->matrix_mode) {
+	case GL_PROJECTION:
+		if (c->proj_sp + 1 >= GLES_PROJ_STACK)
+			GL_ERR(GL_STACK_OVERFLOW);
+		memcpy(c->proj[c->proj_sp + 1], c->proj[c->proj_sp], sizeof(mat4));
+		c->proj_sp++;
+		break;
+	case GL_TEXTURE: {
+		int u = c->active_texture - GL_TEXTURE0;
+
+		if (c->tex_sp[u] + 1 >= GLES_TEX_STACK)
+			GL_ERR(GL_STACK_OVERFLOW);
+		memcpy(c->tex[u][c->tex_sp[u] + 1], c->tex[u][c->tex_sp[u]], sizeof(mat4));
+		c->tex_sp[u]++;
+		break;
+	}
+	default:
+		if (c->mv_sp + 1 >= GLES_MV_STACK)
+			GL_ERR(GL_STACK_OVERFLOW);
+		memcpy(c->mv[c->mv_sp + 1], c->mv[c->mv_sp], sizeof(mat4));
+		c->mv_sp++;
+		break;
+	}
+}
+
+GL_API void GL_APIENTRY glPopMatrix(void)
+{
+	struct gl_context *c = gl_cur;
+
+	switch (c->matrix_mode) {
+	case GL_PROJECTION:
+		if (c->proj_sp == 0)
+			GL_ERR(GL_STACK_UNDERFLOW);
+		c->proj_sp--;
+		c->proj_dirty = 1;
+		break;
+	case GL_TEXTURE: {
+		int u = c->active_texture - GL_TEXTURE0;
+
+		if (c->tex_sp[u] == 0)
+			GL_ERR(GL_STACK_UNDERFLOW);
+		c->tex_sp[u]--;
+		c->tex_identity[u] = -1;
+		break;
+	}
+	default:
+		if (c->mv_sp == 0)
+			GL_ERR(GL_STACK_UNDERFLOW);
+		c->mv_sp--;
+		c->mv_dirty = 1;
+		break;
+	}
+}
+
+GL_API void GL_APIENTRY glTranslatef(GLfloat x, GLfloat y, GLfloat z)
+{
+	float *m = cur_matrix(gl_cur);
+
+	m[12] += m[0] * x + m[4] * y + m[8] * z;
+	m[13] += m[1] * x + m[5] * y + m[9] * z;
+	m[14] += m[2] * x + m[6] * y + m[10] * z;
+	m[15] += m[3] * x + m[7] * y + m[11] * z;
+}
+
+GL_API void GL_APIENTRY glScalef(GLfloat x, GLfloat y, GLfloat z)
+{
+	float *m = cur_matrix(gl_cur);
+	int i;
+
+	for (i = 0; i < 4; i++) {
+		m[i] *= x;
+		m[4 + i] *= y;
+		m[8 + i] *= z;
+	}
+}
+
+GL_API void GL_APIENTRY glRotatef(GLfloat angle, GLfloat x, GLfloat y, GLfloat z)
+{
+	float len = sqrtf(x * x + y * y + z * z);
+	float a = angle * (3.14159265358979f / 180.f), s = sinf(a), cc = cosf(a), t;
+	mat4 r;
+
+	if (len == 0.f)
+		return;
+	x /= len; y /= len; z /= len;
+	t = 1.f - cc;
+	r[0] = x * x * t + cc;	r[4] = x * y * t - z * s;	r[8] = x * z * t + y * s;	r[12] = 0;
+	r[1] = y * x * t + z * s;	r[5] = y * y * t + cc;	r[9] = y * z * t - x * s;	r[13] = 0;
+	r[2] = x * z * t - y * s;	r[6] = y * z * t + x * s;	r[10] = z * z * t + cc;	r[14] = 0;
+	r[3] = 0;			r[7] = 0;			r[11] = 0;			r[15] = 1;
+	glMultMatrixf(r);
+}
+
+GL_API void GL_APIENTRY glFrustumf(GLfloat l, GLfloat r, GLfloat b, GLfloat t, GLfloat n, GLfloat f)
+{
+	mat4 m;
+
+	if (n <= 0.f || f <= 0.f || l == r || b == t || n == f)
+		GL_ERR(GL_INVALID_VALUE);
+	memset(m, 0, sizeof(m));
+	m[0] = 2.f * n / (r - l);
+	m[5] = 2.f * n / (t - b);
+	m[8] = (r + l) / (r - l);
+	m[9] = (t + b) / (t - b);
+	m[10] = -(f + n) / (f - n);
+	m[11] = -1.f;
+	m[14] = -2.f * f * n / (f - n);
+	glMultMatrixf(m);
+}
+
+GL_API void GL_APIENTRY glOrthof(GLfloat l, GLfloat r, GLfloat b, GLfloat t, GLfloat n, GLfloat f)
+{
+	mat4 m;
+
+	if (l == r || b == t || n == f)
+		GL_ERR(GL_INVALID_VALUE);
+	memset(m, 0, sizeof(m));
+	m[0] = 2.f / (r - l);
+	m[5] = 2.f / (t - b);
+	m[10] = -2.f / (f - n);
+	m[12] = -(r + l) / (r - l);
+	m[13] = -(t + b) / (t - b);
+	m[14] = -(f + n) / (f - n);
+	m[15] = 1.f;
+	glMultMatrixf(m);
+}
+
+/* fixed-point variants */
+GL_API void GL_APIENTRY glLoadMatrixx(const GLfixed *m)
+{
+	mat4 f;
+	int i;
+
+	for (i = 0; i < 16; i++)
+		f[i] = X_TO_F(m[i]);
+	glLoadMatrixf(f);
+}
+
+GL_API void GL_APIENTRY glMultMatrixx(const GLfixed *m)
+{
+	mat4 f;
+	int i;
+
+	for (i = 0; i < 16; i++)
+		f[i] = X_TO_F(m[i]);
+	glMultMatrixf(f);
+}
+
+GL_API void GL_APIENTRY glTranslatex(GLfixed x, GLfixed y, GLfixed z)
+{
+	glTranslatef(X_TO_F(x), X_TO_F(y), X_TO_F(z));
+}
+
+GL_API void GL_APIENTRY glScalex(GLfixed x, GLfixed y, GLfixed z)
+{
+	glScalef(X_TO_F(x), X_TO_F(y), X_TO_F(z));
+}
+
+GL_API void GL_APIENTRY glRotatex(GLfixed a, GLfixed x, GLfixed y, GLfixed z)
+{
+	glRotatef(X_TO_F(a), X_TO_F(x), X_TO_F(y), X_TO_F(z));
+}
+
+GL_API void GL_APIENTRY glFrustumx(GLfixed l, GLfixed r, GLfixed b, GLfixed t, GLfixed n, GLfixed f)
+{
+	glFrustumf(X_TO_F(l), X_TO_F(r), X_TO_F(b), X_TO_F(t), X_TO_F(n), X_TO_F(f));
+}
+
+GL_API void GL_APIENTRY glOrthox(GLfixed l, GLfixed r, GLfixed b, GLfixed t, GLfixed n, GLfixed f)
+{
+	glOrthof(X_TO_F(l), X_TO_F(r), X_TO_F(b), X_TO_F(t), X_TO_F(n), X_TO_F(f));
+}

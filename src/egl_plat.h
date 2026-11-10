@@ -1,0 +1,32 @@
+/* SPDX-License-Identifier: MIT */
+/* n72-gles: what EGL needs from the platform (device: /dev/mbx; host: memory). */
+#ifndef EGL_PLAT_H
+#define EGL_PLAT_H
+
+#include <stdint.h>
+#include "gl_context.h"
+#include "present.h"
+
+struct egl_display_plat {
+	int fd;
+	uint32_t screen_w, screen_h, screen_stride;
+};
+
+int egl_plat_open(struct egl_display_plat *p);
+void egl_plat_close(struct egl_display_plat *p);
+struct backend *egl_plat_backend(struct egl_display_plat *p);
+/* an offscreen colour target (pbuffer) */
+int egl_plat_target_alloc(struct egl_display_plat *p, struct be_target *t, uint32_t w, uint32_t h);
+void egl_plat_target_free(struct egl_display_plat *p, struct be_target *t);
+/* a depth buffer for t (tiles * 512 bytes) */
+int egl_plat_depth_alloc(struct egl_display_plat *p, struct be_target *t);
+void egl_plat_depth_free(struct egl_display_plat *p, struct be_target *t);
+/* presentation for a window with these n72_native_window flags */
+const struct present_ops *egl_plat_present(struct egl_display_plat *p, uint32_t flags);
+
+static inline uint32_t depth_buffer_size(uint32_t w, uint32_t h)
+{
+	return ((w + 15) / 16 * 2) * ((h + 15) / 16) * 512;
+}
+
+#endif

@@ -1,0 +1,854 @@
+/* SPDX-License-Identifier: MIT */
+/* n72-gles: context init, enables, raster state, queries, errors, frames. */
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "gl_context.h"
+
+struct gl_context *gl_cur;
+
+static struct gl_context null_ctx;	/* GL calls without a current context go here */
+
+void gl_set_error(GLenum e)
+{
+	if (gl_cur->error == GL_NO_ERROR)
+		gl_cur->error = e;
+}
+
+static int env_int(const char *name, int def)
+{
+	const char *e = getenv(name);
+
+	return e ? atoi(e) : def;
+}
+
+void gl_context_init(struct gl_context *c)
+{
+	int i;
+
+	memset(c, 0, sizeof(*c));
+	c->matrix_mode = GL_MODELVIEW;
+	mat4_identity(c->mv[0]);
+	mat4_identity(c->proj[0]);
+	mat4_identity(c->tex[0][0]);
+	mat4_identity(c->tex[1][0]);
+	c->mv_dirty = c->proj_dirty = 1;
+	c->tex_identity[0] = c->tex_identity[1] = 1;
+	c->depth_near = 0.f;
+	c->depth_far = 1.f;
+	c->color[0] = c->color[1] = c->color[2] = c->color[3] = 1.f;
+	c->normal[2] = 1.f;
+	for (i = 0; i < GLES_MAX_TEX_UNITS; i++) {
+		c->texcoord[i][3] = 1.f;
+		c->va_tex[i].size = 4;
+		c->va_tex[i].type = GL_FLOAT;
+		c->tex_env_mode[i] = GL_MODULATE;
+		c->tex_env_combine_rgb[i] = GL_MODULATE;
+		c->tex_env_combine_alpha[i] = GL_MODULATE;
+		c->default_tex[i].min_filter = GL_NEAREST_MIPMAP_LINEAR;
+		c->default_tex[i].mag_filter = GL_LINEAR;
+		c->default_tex[i].wrap_s = c->default_tex[i].wrap_t = GL_REPEAT;
+	}
+	c->point_size = c->line_width = 1.f;
+	c->point_size_max = 64.f;
+	c->point_size_min = 0.f;
+	c->point_fade_threshold = 1.f;
+	c->point_att[0] = 1.f;
+	c->va_vertex.size = 4; c->va_vertex.type = GL_FLOAT;
+	c->va_normal.size = 3; c->va_normal.type = GL_FLOAT;
+	c->va_color.size = 4; c->va_color.type = GL_FLOAT;
+	c->va_pointsize.size = 1; c->va_pointsize.type = GL_FLOAT;
+	c->client_active_texture = c->active_texture = GL_TEXTURE0;
+	c->next_buffer_name = 1;
+	c->next_tex_name = 1;
+	c->en_dither = GL_TRUE;
+	c->en_multisample = GL_TRUE;
+	c->cull_face = GL_BACK;
+	c->front_face = GL_CCW;
+	c->shade_model = GL_SMOOTH;
+	c->depth_func = GL_LESS;
+	c->depth_mask = GL_TRUE;
+	c->color_mask[0] = c->color_mask[1] = c->color_mask[2] = c->color_mask[3] = GL_TRUE;
+	c->blend_src = GL_ONE;
+	c->blend_dst = GL_ZERO;
+	c->alpha_func = GL_ALWAYS;
+	c->clear_depth = 1.f;
+	c->logic_op = GL_COPY;
+	c->hint_perspective = c->hint_point_smooth = c->hint_line_smooth = c->hint_fog =
+		c->hint_mipmap = GL_DONT_CARE;
+	c->sample_coverage = 1.f;
+	c->pack_align = c->unpack_align = 4;
+	c->fog_mode = GL_EXP;
+	c->fog_density = 1.f;
+	c->fog_end = 1.f;
+	c->light_model_ambient[0] = c->light_model_ambient[1] = c->light_model_ambient[2] = 0.2f;
+	c->light_model_ambient[3] = 1.f;
+	c->color_material_mode = GL_AMBIENT_AND_DIFFUSE;
+	gl_light_init(c);
+	c->state_dirty = 1;
+	/* options */
+	c->opt_hw_cull = env_int("N72_GLES_HW_CULL", 0);
+	c->opt_hw_scissor = env_int("N72_GLES_HW_SCISSOR", 0);
+	c->opt_hw_lines = env_int("N72_GLES_HW_LINES", 0);
+	c->opt_fog_pass = env_int("N72_GLES_FOG_PASS", 1);
+	c->guard_band = (float)env_int("N72_GLES_GUARD_PCT", 25) / 100.f + 1.f;
+	c->vp_w = c->vp_h = 0;		/* set when a surface is made current */
+}
+
+void gl_context_destroy(struct gl_context *c)
+{
+	gl_tex_destroy_all(c);
+	gl_buffers_destroy_all(c);
+	free(c->xv);
+	free(c->out);
+	c->xv = NULL;
+	c->out = NULL;
+}
+
+/* window transform: GL window y up -> target y down */
+void gl_viewport_update(struct gl_context *c)
+{
+	float H = c->target ? (float)c->target->height : (float)c->vp_h;
+
+	c->vp_sx = c->vp_w * 0.5f;
+	c->vp_ox = c->vp_x + c->vp_w * 0.5f;
+	c->vp_sy = -c->vp_h * 0.5f;
+	c->vp_oy = H - (c->vp_y + c->vp_h * 0.5f);
+	c->vp_sz = (c->depth_far - c->depth_near) * 0.5f;
+	c->vp_oz = (c->depth_far + c->depth_near) * 0.5f;
+}
+
+/* ------------------------------------------------------------- frames */
+
+int gl_begin_frame(struct gl_context *c)
+{
+	if (!c->target || !c->be)
+		return -1;
+	if (!c->frame_open) {
+		c->be->ops->begin(c->be, c->target);
+		c->frame_open = 1;
+		c->state_dirty = 1;
+	}
+	return 0;
+}
+
+void gl_end_frame(struct gl_context *c, int wait)
+{
+	if (!c->frame_open)
+		return;
+	gl_draw_flush_out(c);
+	if (wait)
+		c->be->ops->end(c->be);
+	else
+		c->be->ops->end(c->be);
+	c->frame_open = 0;
+}
+
+/* Rebuild the backend state from the GL state. */
+void gl_update_bstate(struct gl_context *c)
+{
+	struct be_state *s = &c->bstate;
+	int u = 0;
+	struct gl_texture *t;
+
+	memset(s, 0, sizeof(*s));
+	if (c->en_depth && c->target && c->target->depth_cpu) {
+		s->flags |= BE_DEPTH_TEST;
+		s->depth_func = c->depth_func - GL_NEVER;
+	} else {
+		s->depth_func = 7;
+	}
+	if (c->depth_mask && c->target && c->target->depth_cpu)
+		s->flags |= BE_DEPTH_WRITE;
+	if (c->en_blend && !(c->blend_src == GL_ONE && c->blend_dst == GL_ZERO)) {
+		s->flags |= BE_BLEND;
+		s->blend_src = c->blend_src >= 0x300 ? c->blend_src - 0x300 + 2 : c->blend_src;
+		s->blend_dst = c->blend_dst >= 0x300 ? c->blend_dst - 0x300 + 2 : c->blend_dst;
+	} else {
+		s->blend_src = 1;
+		s->blend_dst = 0;
+	}
+	if (c->en_alpha && c->alpha_func != GL_ALWAYS) {
+		s->flags |= BE_ALPHA_TEST;
+		s->alpha_func = c->alpha_func - GL_NEVER;
+		s->alpha_ref = (uint8_t)clampf(c->alpha_ref * 255.f + 0.5f, 0.f, 255.f);
+	}
+	if (c->color_mask[0] || c->color_mask[1] || c->color_mask[2] || c->color_mask[3])
+		s->flags |= BE_COLOR_WRITE;
+	if (c->shade_model == GL_SMOOTH)
+		s->flags |= BE_SMOOTH;
+	t = c->bound[u];
+	if (c->en_tex[u] && t && t->complete) {
+		s->flags |= BE_TEXTURE;
+		s->tex = t;
+		switch (c->tex_env_mode[u]) {
+		case GL_DECAL: s->tex_env = 1; break;
+		case GL_BLEND: s->tex_env = 2; break;
+		case GL_REPLACE: s->tex_env = 3; break;
+		case GL_ADD: s->tex_env = 4; break;
+		default: s->tex_env = 0; break;	/* MODULATE, COMBINE (unsupported: modulate) */
+		}
+		s->env_color = pack_abgr(c->tex_env_color[u][0], c->tex_env_color[u][1],
+					 c->tex_env_color[u][2], c->tex_env_color[u][3]);
+	}
+	if (c->en_poly_offset) {
+		float un = c->poly_units;
+
+		s->flags |= BE_POLY_OFFSET;
+		s->poly_offset = (int16_t)clampf(un, -32767.f, 32767.f);
+	}
+	if (c->opt_hw_cull && c->en_cull && c->cull_face != GL_FRONT_AND_BACK) {
+		/* GL front = CCW in GL window space = CW in the target's y-down space */
+		int cull_front = c->cull_face == GL_FRONT;
+		int front_is_cw_in_target = c->front_face == GL_CCW;
+		int cull_cw = cull_front ? front_is_cw_in_target : !front_is_cw_in_target;
+
+		s->flags |= cull_cw ? BE_CULL_CW : BE_CULL_CCW;
+	}
+	if (c->opt_hw_scissor && c->en_scissor && c->target) {
+		s->scissor_x = c->sc_x;
+		s->scissor_y = (int)c->target->height - (c->sc_y + c->sc_h);
+		s->scissor_w = c->sc_w;
+		s->scissor_h = c->sc_h;
+	}
+	c->state_dirty = 0;
+}
+
+/* ------------------------------------------------------------- enables */
+
+static GLboolean *enable_slot(struct gl_context *c, GLenum cap)
+{
+	switch (cap) {
+	case GL_LIGHTING: return &c->en_lighting;
+	case GL_CULL_FACE: return &c->en_cull;
+	case GL_DEPTH_TEST: return &c->en_depth;
+	case GL_BLEND: return &c->en_blend;
+	case GL_ALPHA_TEST: return &c->en_alpha;
+	case GL_SCISSOR_TEST: return &c->en_scissor;
+	case GL_FOG: return &c->en_fog;
+	case GL_NORMALIZE: return &c->en_normalize;
+	case GL_RESCALE_NORMAL: return &c->en_rescale;
+	case GL_COLOR_MATERIAL: return &c->en_color_material;
+	case GL_DITHER: return &c->en_dither;
+	case GL_TEXTURE_2D: return &c->en_tex[c->active_texture - GL_TEXTURE0];
+	case GL_CLIP_PLANE0: return &c->en_clip[0];
+	case GL_POLYGON_OFFSET_FILL: return &c->en_poly_offset;
+	case GL_MULTISAMPLE: return &c->en_multisample;
+	case GL_POINT_SMOOTH: return &c->en_point_smooth;
+	case GL_LINE_SMOOTH: return &c->en_line_smooth;
+	case GL_SAMPLE_ALPHA_TO_COVERAGE: return &c->en_sample_alpha_to_coverage;
+	case GL_SAMPLE_ALPHA_TO_ONE: return &c->en_sample_alpha_to_one;
+	case GL_SAMPLE_COVERAGE: return &c->en_sample_coverage;
+	case GL_POINT_SPRITE_OES: return &c->en_point_sprite;
+	case GL_COLOR_LOGIC_OP: return &c->en_logic_op;
+	case GL_STENCIL_TEST: return NULL;	/* no stencil buffer: accepted, ignored */
+	default:
+		if (cap >= GL_LIGHT0 && cap < GL_LIGHT0 + GLES_MAX_LIGHTS)
+			return &c->light_on[cap - GL_LIGHT0];
+		return NULL;
+	}
+}
+
+static void set_enable(GLenum cap, GLboolean v)
+{
+	GLboolean *p = enable_slot(gl_cur, cap);
+
+	if (!p) {
+		if (cap != GL_STENCIL_TEST)
+			gl_set_error(GL_INVALID_ENUM);
+		return;
+	}
+	if (*p != v) {
+		*p = v;
+		gl_cur->state_dirty = 1;
+	}
+}
+
+GL_API void GL_APIENTRY glEnable(GLenum cap) { set_enable(cap, GL_TRUE); }
+GL_API void GL_APIENTRY glDisable(GLenum cap) { set_enable(cap, GL_FALSE); }
+
+GL_API GLboolean GL_APIENTRY glIsEnabled(GLenum cap)
+{
+	GLboolean *p = enable_slot(gl_cur, cap);
+
+	if (!p)
+		GL_ERR_RET(GL_INVALID_ENUM, GL_FALSE);
+	return *p;
+}
+
+/* -------------------------------------------------------- raster state */
+
+GL_API GLenum GL_APIENTRY glGetError(void)
+{
+	GLenum e = gl_cur->error;
+
+	gl_cur->error = GL_NO_ERROR;
+	return e;
+}
+
+GL_API const GLubyte *GL_APIENTRY glGetString(GLenum name)
+{
+	switch (name) {
+	case GL_VENDOR: return (const GLubyte *)"n72-gles";
+	case GL_RENDERER: return (const GLubyte *)(gl_cur->be ? gl_cur->be->ops->name : "none");
+	case GL_VERSION: return (const GLubyte *)"OpenGL ES-CM 1.1";
+	case GL_EXTENSIONS: return (const GLubyte *)"GL_OES_read_format GL_OES_point_size_array";
+	default: GL_ERR_RET(GL_INVALID_ENUM, NULL);
+	}
+}
+
+GL_API void GL_APIENTRY glClearColor(GLfloat r, GLfloat g, GLfloat b, GLfloat a)
+{
+	gl_cur->clear_color[0] = clampf(r, 0.f, 1.f);
+	gl_cur->clear_color[1] = clampf(g, 0.f, 1.f);
+	gl_cur->clear_color[2] = clampf(b, 0.f, 1.f);
+	gl_cur->clear_color[3] = clampf(a, 0.f, 1.f);
+}
+
+GL_API void GL_APIENTRY glClearDepthf(GLfloat d) { gl_cur->clear_depth = clampf(d, 0.f, 1.f); }
+GL_API void GL_APIENTRY glClearStencil(GLint s) { gl_cur->clear_stencil = s; }
+
+GL_API void GL_APIENTRY glClear(GLbitfield mask)
+{
+	struct gl_context *c = gl_cur;
+	int x, y, w, h;
+	uint32_t m = 0;
+
+	if (mask & ~(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT))
+		GL_ERR(GL_INVALID_VALUE);
+	if (gl_begin_frame(c))
+		return;
+	gl_draw_flush_out(c);
+	if ((mask & GL_COLOR_BUFFER_BIT) &&
+	    (c->color_mask[0] || c->color_mask[1] || c->color_mask[2] || c->color_mask[3]))
+		m |= GL_COLOR_BUFFER_BIT;
+	if ((mask & GL_DEPTH_BUFFER_BIT) && c->depth_mask && c->target->depth_cpu)
+		m |= GL_DEPTH_BUFFER_BIT;
+	if (!m)
+		return;
+	x = 0; y = 0; w = c->target->width; h = c->target->height;
+	if (c->en_scissor) {
+		int x0 = c->sc_x < 0 ? 0 : c->sc_x, x1 = c->sc_x + c->sc_w;
+		int gy0 = c->sc_y < 0 ? 0 : c->sc_y, gy1 = c->sc_y + c->sc_h;
+
+		if (x1 > w) x1 = w;
+		if (gy1 > h) gy1 = h;
+		if (x1 <= x0 || gy1 <= gy0)
+			return;
+		x = x0; w = x1 - x0;
+		y = h - gy1; h = gy1 - gy0;
+	}
+	c->be->ops->clear(c->be, m, pack_abgr(c->clear_color[0], c->clear_color[1],
+					       c->clear_color[2], c->clear_color[3]),
+			  c->clear_depth, x, y, w, h);
+}
+
+GL_API void GL_APIENTRY glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a)
+{
+	gl_cur->color_mask[0] = r; gl_cur->color_mask[1] = g;
+	gl_cur->color_mask[2] = b; gl_cur->color_mask[3] = a;
+	gl_cur->state_dirty = 1;
+}
+
+GL_API void GL_APIENTRY glDepthMask(GLboolean f)
+{
+	gl_cur->depth_mask = f;
+	gl_cur->state_dirty = 1;
+}
+
+GL_API void GL_APIENTRY glDepthFunc(GLenum f)
+{
+	if (f < GL_NEVER || f > GL_ALWAYS)
+		GL_ERR(GL_INVALID_ENUM);
+	gl_cur->depth_func = f;
+	gl_cur->state_dirty = 1;
+}
+
+GL_API void GL_APIENTRY glDepthRangef(GLfloat n, GLfloat f)
+{
+	gl_cur->depth_near = clampf(n, 0.f, 1.f);
+	gl_cur->depth_far = clampf(f, 0.f, 1.f);
+	gl_viewport_update(gl_cur);
+}
+
+GL_API void GL_APIENTRY glViewport(GLint x, GLint y, GLsizei w, GLsizei h)
+{
+	if (w < 0 || h < 0)
+		GL_ERR(GL_INVALID_VALUE);
+	if (w > GLES_MAX_VIEWPORT) w = GLES_MAX_VIEWPORT;
+	if (h > GLES_MAX_VIEWPORT) h = GLES_MAX_VIEWPORT;
+	gl_cur->vp_x = x; gl_cur->vp_y = y; gl_cur->vp_w = w; gl_cur->vp_h = h;
+	gl_viewport_update(gl_cur);
+}
+
+GL_API void GL_APIENTRY glScissor(GLint x, GLint y, GLsizei w, GLsizei h)
+{
+	if (w < 0 || h < 0)
+		GL_ERR(GL_INVALID_VALUE);
+	gl_cur->sc_x = x; gl_cur->sc_y = y; gl_cur->sc_w = w; gl_cur->sc_h = h;
+	gl_cur->state_dirty = 1;
+}
+
+static int blend_factor_ok(GLenum f, int dst)
+{
+	switch (f) {
+	case GL_ZERO: case GL_ONE: case GL_SRC_ALPHA: case GL_ONE_MINUS_SRC_ALPHA:
+	case GL_DST_ALPHA: case GL_ONE_MINUS_DST_ALPHA:
+		return 1;
+	case GL_DST_COLOR: case GL_ONE_MINUS_DST_COLOR: case GL_SRC_ALPHA_SATURATE:
+		return !dst;
+	case GL_SRC_COLOR: case GL_ONE_MINUS_SRC_COLOR:
+		return dst;
+	default:
+		return 0;
+	}
+}
+
+GL_API void GL_APIENTRY glBlendFunc(GLenum s, GLenum d)
+{
+	if (!blend_factor_ok(s, 0) || !blend_factor_ok(d, 1))
+		GL_ERR(GL_INVALID_ENUM);
+	gl_cur->blend_src = s;
+	gl_cur->blend_dst = d;
+	gl_cur->state_dirty = 1;
+}
+
+GL_API void GL_APIENTRY glAlphaFunc(GLenum f, GLclampf ref)
+{
+	if (f < GL_NEVER || f > GL_ALWAYS)
+		GL_ERR(GL_INVALID_ENUM);
+	gl_cur->alpha_func = f;
+	gl_cur->alpha_ref = clampf(ref, 0.f, 1.f);
+	gl_cur->state_dirty = 1;
+}
+
+GL_API void GL_APIENTRY glCullFace(GLenum m)
+{
+	if (m != GL_FRONT && m != GL_BACK && m != GL_FRONT_AND_BACK)
+		GL_ERR(GL_INVALID_ENUM);
+	gl_cur->cull_face = m;
+	gl_cur->state_dirty = 1;
+}
+
+GL_API void GL_APIENTRY glFrontFace(GLenum m)
+{
+	if (m != GL_CW && m != GL_CCW)
+		GL_ERR(GL_INVALID_ENUM);
+	gl_cur->front_face = m;
+	gl_cur->state_dirty = 1;
+}
+
+GL_API void GL_APIENTRY glShadeModel(GLenum m)
+{
+	if (m != GL_FLAT && m != GL_SMOOTH)
+		GL_ERR(GL_INVALID_ENUM);
+	gl_cur->shade_model = m;
+	gl_cur->state_dirty = 1;
+}
+
+GL_API void GL_APIENTRY glPolygonOffset(GLfloat factor, GLfloat units)
+{
+	gl_cur->poly_factor = factor;
+	gl_cur->poly_units = units;
+	gl_cur->state_dirty = 1;
+}
+
+GL_API void GL_APIENTRY glLogicOp(GLenum op)
+{
+	if (op < GL_CLEAR || op > GL_SET)
+		GL_ERR(GL_INVALID_ENUM);
+	gl_cur->logic_op = op;	/* accepted; not applied (no logic ops in this backend) */
+}
+
+GL_API void GL_APIENTRY glHint(GLenum target, GLenum mode)
+{
+	struct gl_context *c = gl_cur;
+
+	if (mode != GL_FASTEST && mode != GL_NICEST && mode != GL_DONT_CARE)
+		GL_ERR(GL_INVALID_ENUM);
+	switch (target) {
+	case GL_PERSPECTIVE_CORRECTION_HINT: c->hint_perspective = mode; break;
+	case GL_POINT_SMOOTH_HINT: c->hint_point_smooth = mode; break;
+	case GL_LINE_SMOOTH_HINT: c->hint_line_smooth = mode; break;
+	case GL_FOG_HINT: c->hint_fog = mode; break;
+	case GL_GENERATE_MIPMAP_HINT: c->hint_mipmap = mode; break;
+	default: GL_ERR(GL_INVALID_ENUM);
+	}
+}
+
+GL_API void GL_APIENTRY glSampleCoverage(GLclampf v, GLboolean invert)
+{
+	gl_cur->sample_coverage = clampf(v, 0.f, 1.f);
+	gl_cur->sample_invert = invert;
+}
+
+GL_API void GL_APIENTRY glLineWidth(GLfloat w)
+{
+	if (w <= 0.f)
+		GL_ERR(GL_INVALID_VALUE);
+	gl_cur->line_width = w;
+}
+
+GL_API void GL_APIENTRY glPointSize(GLfloat s)
+{
+	if (s <= 0.f)
+		GL_ERR(GL_INVALID_VALUE);
+	gl_cur->point_size = s;
+}
+
+GL_API void GL_APIENTRY glPointParameterf(GLenum pname, GLfloat v)
+{
+	glPointParameterfv(pname, &v);
+}
+
+GL_API void GL_APIENTRY glPointParameterfv(GLenum pname, const GLfloat *v)
+{
+	struct gl_context *c = gl_cur;
+
+	switch (pname) {
+	case GL_POINT_SIZE_MIN: c->point_size_min = v[0]; break;
+	case GL_POINT_SIZE_MAX: c->point_size_max = v[0]; break;
+	case GL_POINT_FADE_THRESHOLD_SIZE: c->point_fade_threshold = v[0]; break;
+	case GL_POINT_DISTANCE_ATTENUATION:
+		c->point_att[0] = v[0]; c->point_att[1] = v[1]; c->point_att[2] = v[2]; break;
+	default: GL_ERR(GL_INVALID_ENUM);
+	}
+}
+
+GL_API void GL_APIENTRY glPixelStorei(GLenum pname, GLint param)
+{
+	if (param != 1 && param != 2 && param != 4 && param != 8)
+		GL_ERR(GL_INVALID_VALUE);
+	if (pname == GL_PACK_ALIGNMENT)
+		gl_cur->pack_align = param;
+	else if (pname == GL_UNPACK_ALIGNMENT)
+		gl_cur->unpack_align = param;
+	else
+		GL_ERR(GL_INVALID_ENUM);
+}
+
+GL_API void GL_APIENTRY glStencilFunc(GLenum f, GLint r, GLuint m) { (void)f; (void)r; (void)m; }
+GL_API void GL_APIENTRY glStencilMask(GLuint m) { (void)m; }
+GL_API void GL_APIENTRY glStencilOp(GLenum a, GLenum b, GLenum c) { (void)a; (void)b; (void)c; }
+
+GL_API void GL_APIENTRY glClipPlanef(GLenum plane, const GLfloat *eq)
+{
+	struct gl_context *c = gl_cur;
+	float m[16], inv_t[16];
+	int i, j;
+
+	if (plane != GL_CLIP_PLANE0)
+		GL_ERR(GL_INVALID_ENUM);
+	/*
+	 * The plane is given in object space and transformed by the inverse
+	 * transpose of the modelview matrix into eye space. We invert the
+	 * 4x4 by Gauss-Jordan (rare call).
+	 */
+	memcpy(m, c->mv[c->mv_sp], sizeof(m));
+	mat4_identity(inv_t);
+	for (i = 0; i < 4; i++) {
+		int p = i;
+		float piv, f;
+
+		for (j = i + 1; j < 4; j++)
+			if (fabsf(m[j * 4 + i]) > fabsf(m[p * 4 + i]))	/* treating m as row-major rows = columns of GL: we invert the transpose */
+				p = j;
+		if (m[p * 4 + i] == 0.f)
+			return;
+		if (p != i)
+			for (j = 0; j < 4; j++) {
+				float t = m[i * 4 + j]; m[i * 4 + j] = m[p * 4 + j]; m[p * 4 + j] = t;
+				t = inv_t[i * 4 + j]; inv_t[i * 4 + j] = inv_t[p * 4 + j]; inv_t[p * 4 + j] = t;
+			}
+		piv = 1.f / m[i * 4 + i];
+		for (j = 0; j < 4; j++) {
+			m[i * 4 + j] *= piv;
+			inv_t[i * 4 + j] *= piv;
+		}
+		for (p = 0; p < 4; p++) {
+			if (p == i)
+				continue;
+			f = m[p * 4 + i];
+			for (j = 0; j < 4; j++) {
+				m[p * 4 + j] -= f * m[i * 4 + j];
+				inv_t[p * 4 + j] -= f * inv_t[i * 4 + j];
+			}
+		}
+	}
+	/* inv_t is the inverse of mv^T (row-major view of GL's column-major = transpose); eye plane = eq * mv^-1 */
+	for (i = 0; i < 4; i++)
+		c->clip_plane[0][i] = eq[0] * inv_t[i * 4 + 0] + eq[1] * inv_t[i * 4 + 1] +
+				      eq[2] * inv_t[i * 4 + 2] + eq[3] * inv_t[i * 4 + 3];
+}
+
+GL_API void GL_APIENTRY glGetClipPlanef(GLenum plane, GLfloat *eq)
+{
+	if (plane != GL_CLIP_PLANE0)
+		GL_ERR(GL_INVALID_ENUM);
+	memcpy(eq, gl_cur->clip_plane[0], sizeof(vec4));
+}
+
+GL_API void GL_APIENTRY glFlush(void)
+{
+	struct gl_context *c = gl_cur;
+
+	if (c->frame_open) {
+		gl_draw_flush_out(c);
+		c->be->ops->flush(c->be);
+	}
+}
+
+GL_API void GL_APIENTRY glFinish(void)
+{
+	struct gl_context *c = gl_cur;
+
+	if (c->frame_open) {
+		gl_draw_flush_out(c);
+		c->be->ops->finish(c->be);
+	}
+}
+
+/* ------------------------------------------------------------- queries */
+
+/* Fill v[] with floats for pname; return the count, 0 for an unknown pname. */
+static int get_float(struct gl_context *c, GLenum pname, float *v, int *is_int)
+{
+	int i, u = c->active_texture - GL_TEXTURE0;
+
+	*is_int = 1;
+	switch (pname) {
+	case GL_MODELVIEW_MATRIX: *is_int = 0; memcpy(v, c->mv[c->mv_sp], 64); return 16;
+	case GL_PROJECTION_MATRIX: *is_int = 0; memcpy(v, c->proj[c->proj_sp], 64); return 16;
+	case GL_TEXTURE_MATRIX: *is_int = 0; memcpy(v, c->tex[u][c->tex_sp[u]], 64); return 16;
+	case GL_MODELVIEW_STACK_DEPTH: v[0] = c->mv_sp + 1; return 1;
+	case GL_PROJECTION_STACK_DEPTH: v[0] = c->proj_sp + 1; return 1;
+	case GL_TEXTURE_STACK_DEPTH: v[0] = c->tex_sp[u] + 1; return 1;
+	case GL_MAX_MODELVIEW_STACK_DEPTH: v[0] = GLES_MV_STACK; return 1;
+	case GL_MAX_PROJECTION_STACK_DEPTH: v[0] = GLES_PROJ_STACK; return 1;
+	case GL_MAX_TEXTURE_STACK_DEPTH: v[0] = GLES_TEX_STACK; return 1;
+	case GL_MATRIX_MODE: v[0] = c->matrix_mode; return 1;
+	case GL_VIEWPORT: v[0] = c->vp_x; v[1] = c->vp_y; v[2] = c->vp_w; v[3] = c->vp_h; return 4;
+	case GL_DEPTH_RANGE: *is_int = 0; v[0] = c->depth_near; v[1] = c->depth_far; return 2;
+	case GL_CURRENT_COLOR: *is_int = 0; memcpy(v, c->color, 16); return 4;
+	case GL_CURRENT_NORMAL: *is_int = 0; memcpy(v, c->normal, 12); return 3;
+	case GL_CURRENT_TEXTURE_COORDS: *is_int = 0; memcpy(v, c->texcoord[u], 16); return 4;
+	case GL_POINT_SIZE: *is_int = 0; v[0] = c->point_size; return 1;
+	case GL_LINE_WIDTH: *is_int = 0; v[0] = c->line_width; return 1;
+	case GL_CULL_FACE_MODE: v[0] = c->cull_face; return 1;
+	case GL_FRONT_FACE: v[0] = c->front_face; return 1;
+	case GL_SHADE_MODEL: v[0] = c->shade_model; return 1;
+	case GL_DEPTH_FUNC: v[0] = c->depth_func; return 1;
+	case GL_DEPTH_WRITEMASK: v[0] = c->depth_mask; return 1;
+	case GL_DEPTH_CLEAR_VALUE: *is_int = 0; v[0] = c->clear_depth; return 1;
+	case GL_COLOR_CLEAR_VALUE: *is_int = 0; memcpy(v, c->clear_color, 16); return 4;
+	case GL_COLOR_WRITEMASK: for (i = 0; i < 4; i++) v[i] = c->color_mask[i]; return 4;
+	case GL_BLEND_SRC: v[0] = c->blend_src; return 1;
+	case GL_BLEND_DST: v[0] = c->blend_dst; return 1;
+	case GL_ALPHA_TEST_FUNC: v[0] = c->alpha_func; return 1;
+	case GL_ALPHA_TEST_REF: *is_int = 0; v[0] = c->alpha_ref; return 1;
+	case GL_SCISSOR_BOX: v[0] = c->sc_x; v[1] = c->sc_y; v[2] = c->sc_w; v[3] = c->sc_h; return 4;
+	case GL_STENCIL_CLEAR_VALUE: v[0] = c->clear_stencil; return 1;
+	case GL_LOGIC_OP_MODE: v[0] = c->logic_op; return 1;
+	case GL_POLYGON_OFFSET_FACTOR: *is_int = 0; v[0] = c->poly_factor; return 1;
+	case GL_POLYGON_OFFSET_UNITS: *is_int = 0; v[0] = c->poly_units; return 1;
+	case GL_PERSPECTIVE_CORRECTION_HINT: v[0] = c->hint_perspective; return 1;
+	case GL_POINT_SMOOTH_HINT: v[0] = c->hint_point_smooth; return 1;
+	case GL_LINE_SMOOTH_HINT: v[0] = c->hint_line_smooth; return 1;
+	case GL_FOG_HINT: v[0] = c->hint_fog; return 1;
+	case GL_GENERATE_MIPMAP_HINT: v[0] = c->hint_mipmap; return 1;
+	case GL_SAMPLE_COVERAGE_VALUE: *is_int = 0; v[0] = c->sample_coverage; return 1;
+	case GL_SAMPLE_COVERAGE_INVERT: v[0] = c->sample_invert; return 1;
+	case GL_PACK_ALIGNMENT: v[0] = c->pack_align; return 1;
+	case GL_UNPACK_ALIGNMENT: v[0] = c->unpack_align; return 1;
+	case GL_LIGHT_MODEL_AMBIENT: *is_int = 0; memcpy(v, c->light_model_ambient, 16); return 4;
+	case GL_LIGHT_MODEL_TWO_SIDE: v[0] = c->light_two_side; return 1;
+	case GL_FOG_MODE: v[0] = c->fog_mode; return 1;
+	case GL_FOG_DENSITY: *is_int = 0; v[0] = c->fog_density; return 1;
+	case GL_FOG_START: *is_int = 0; v[0] = c->fog_start; return 1;
+	case GL_FOG_END: *is_int = 0; v[0] = c->fog_end; return 1;
+	case GL_FOG_COLOR: *is_int = 0; memcpy(v, c->fog_color, 16); return 4;
+	case GL_POINT_SIZE_MIN: *is_int = 0; v[0] = c->point_size_min; return 1;
+	case GL_POINT_SIZE_MAX: *is_int = 0; v[0] = c->point_size_max; return 1;
+	case GL_POINT_FADE_THRESHOLD_SIZE: *is_int = 0; v[0] = c->point_fade_threshold; return 1;
+	case GL_POINT_DISTANCE_ATTENUATION: *is_int = 0; memcpy(v, c->point_att, 12); return 3;
+	case GL_ACTIVE_TEXTURE: v[0] = c->active_texture; return 1;
+	case GL_CLIENT_ACTIVE_TEXTURE: v[0] = c->client_active_texture; return 1;
+	case GL_TEXTURE_BINDING_2D: v[0] = c->bound[u] ? c->bound[u]->name : 0; return 1;
+	case GL_ARRAY_BUFFER_BINDING: v[0] = c->array_buffer; return 1;
+	case GL_ELEMENT_ARRAY_BUFFER_BINDING: v[0] = c->element_buffer; return 1;
+	case GL_VERTEX_ARRAY_SIZE: v[0] = c->va_vertex.size; return 1;
+	case GL_VERTEX_ARRAY_TYPE: v[0] = c->va_vertex.type; return 1;
+	case GL_VERTEX_ARRAY_STRIDE: v[0] = c->va_vertex.stride; return 1;
+	case GL_VERTEX_ARRAY_BUFFER_BINDING: v[0] = c->va_vertex.buffer; return 1;
+	case GL_NORMAL_ARRAY_TYPE: v[0] = c->va_normal.type; return 1;
+	case GL_NORMAL_ARRAY_STRIDE: v[0] = c->va_normal.stride; return 1;
+	case GL_NORMAL_ARRAY_BUFFER_BINDING: v[0] = c->va_normal.buffer; return 1;
+	case GL_COLOR_ARRAY_SIZE: v[0] = c->va_color.size; return 1;
+	case GL_COLOR_ARRAY_TYPE: v[0] = c->va_color.type; return 1;
+	case GL_COLOR_ARRAY_STRIDE: v[0] = c->va_color.stride; return 1;
+	case GL_COLOR_ARRAY_BUFFER_BINDING: v[0] = c->va_color.buffer; return 1;
+	case GL_TEXTURE_COORD_ARRAY_SIZE: v[0] = c->va_tex[c->client_active_texture - GL_TEXTURE0].size; return 1;
+	case GL_TEXTURE_COORD_ARRAY_TYPE: v[0] = c->va_tex[c->client_active_texture - GL_TEXTURE0].type; return 1;
+	case GL_TEXTURE_COORD_ARRAY_STRIDE: v[0] = c->va_tex[c->client_active_texture - GL_TEXTURE0].stride; return 1;
+	case GL_TEXTURE_COORD_ARRAY_BUFFER_BINDING: v[0] = c->va_tex[c->client_active_texture - GL_TEXTURE0].buffer; return 1;
+	case GL_POINT_SIZE_ARRAY_TYPE_OES: v[0] = c->va_pointsize.type; return 1;
+	case GL_POINT_SIZE_ARRAY_STRIDE_OES: v[0] = c->va_pointsize.stride; return 1;
+	case GL_POINT_SIZE_ARRAY_BUFFER_BINDING_OES: v[0] = c->va_pointsize.buffer; return 1;
+	case GL_MAX_LIGHTS: v[0] = GLES_MAX_LIGHTS; return 1;
+	case GL_MAX_CLIP_PLANES: v[0] = GLES_MAX_CLIP_PLANES; return 1;
+	case GL_MAX_TEXTURE_SIZE: v[0] = GLES_MAX_TEX_SIZE; return 1;
+	case GL_MAX_TEXTURE_UNITS: v[0] = GLES_MAX_TEX_UNITS; return 1;
+	case GL_MAX_VIEWPORT_DIMS: v[0] = GLES_MAX_VIEWPORT; v[1] = GLES_MAX_VIEWPORT; return 2;
+	case GL_SUBPIXEL_BITS: v[0] = 4; return 1;
+	case GL_RED_BITS: case GL_GREEN_BITS: case GL_BLUE_BITS: v[0] = 8; return 1;
+	case GL_ALPHA_BITS: v[0] = 8; return 1;
+	case GL_DEPTH_BITS: v[0] = c->target && c->target->depth_cpu ? 24 : 0; return 1;
+	case GL_STENCIL_BITS: v[0] = 0; return 1;
+	case GL_SAMPLE_BUFFERS: v[0] = 0; return 1;
+	case GL_SAMPLES: v[0] = 0; return 1;
+	case GL_ALIASED_POINT_SIZE_RANGE: *is_int = 0; v[0] = 1; v[1] = 64; return 2;
+	case GL_SMOOTH_POINT_SIZE_RANGE: *is_int = 0; v[0] = 1; v[1] = 1; return 2;
+	case GL_ALIASED_LINE_WIDTH_RANGE: *is_int = 0; v[0] = 1; v[1] = 64; return 2;
+	case GL_SMOOTH_LINE_WIDTH_RANGE: *is_int = 0; v[0] = 1; v[1] = 1; return 2;
+	case GL_NUM_COMPRESSED_TEXTURE_FORMATS: v[0] = 0; return 1;
+	case GL_COMPRESSED_TEXTURE_FORMATS: return 0;
+	case GL_IMPLEMENTATION_COLOR_READ_TYPE_OES: v[0] = GL_UNSIGNED_BYTE; return 1;
+	case GL_IMPLEMENTATION_COLOR_READ_FORMAT_OES: v[0] = GL_RGBA; return 1;
+	default:
+		if (pname == GL_CLIP_PLANE0) {
+			*is_int = 0; memcpy(v, c->clip_plane[0], 16); return 4;
+		}
+		{
+			GLboolean *e = enable_slot(c, pname);
+
+			if (e) {
+				v[0] = *e;
+				return 1;
+			}
+		}
+		if (pname == GL_VERTEX_ARRAY) { v[0] = c->va_vertex.enabled; return 1; }
+		if (pname == GL_NORMAL_ARRAY) { v[0] = c->va_normal.enabled; return 1; }
+		if (pname == GL_COLOR_ARRAY) { v[0] = c->va_color.enabled; return 1; }
+		if (pname == GL_TEXTURE_COORD_ARRAY) { v[0] = c->va_tex[c->client_active_texture - GL_TEXTURE0].enabled; return 1; }
+		if (pname == GL_POINT_SIZE_ARRAY_OES) { v[0] = c->va_pointsize.enabled; return 1; }
+		return 0;
+	}
+}
+
+GL_API void GL_APIENTRY glGetFloatv(GLenum pname, GLfloat *params)
+{
+	float v[16];
+	int is_int, n = get_float(gl_cur, pname, v, &is_int);
+
+	if (!n)
+		GL_ERR(GL_INVALID_ENUM);
+	memcpy(params, v, n * sizeof(float));
+}
+
+GL_API void GL_APIENTRY glGetIntegerv(GLenum pname, GLint *params)
+{
+	float v[16];
+	int i, is_int, n = get_float(gl_cur, pname, v, &is_int);
+
+	if (!n)
+		GL_ERR(GL_INVALID_ENUM);
+	for (i = 0; i < n; i++) {
+		if (is_int)
+			params[i] = (GLint)v[i];
+		else if (pname == GL_DEPTH_RANGE || pname == GL_COLOR_CLEAR_VALUE ||
+			 pname == GL_CURRENT_COLOR || pname == GL_DEPTH_CLEAR_VALUE ||
+			 pname == GL_ALPHA_TEST_REF)
+			params[i] = (GLint)floorf(v[i] * 2147483647.f);	/* colours/depths map [0,1] (and [-1,1]) to the int range */
+		else
+			params[i] = (GLint)(v[i] < 0 ? v[i] - 0.5f : v[i] + 0.5f);
+	}
+}
+
+GL_API void GL_APIENTRY glGetBooleanv(GLenum pname, GLboolean *params)
+{
+	float v[16];
+	int i, is_int, n = get_float(gl_cur, pname, v, &is_int);
+
+	if (!n)
+		GL_ERR(GL_INVALID_ENUM);
+	for (i = 0; i < n; i++)
+		params[i] = v[i] != 0.f;
+}
+
+GL_API void GL_APIENTRY glGetFixedv(GLenum pname, GLfixed *params)
+{
+	float v[16];
+	int i, is_int, n = get_float(gl_cur, pname, v, &is_int);
+
+	if (!n)
+		GL_ERR(GL_INVALID_ENUM);
+	for (i = 0; i < n; i++)
+		params[i] = (GLfixed)(v[i] * 65536.f);
+}
+
+GL_API void GL_APIENTRY glGetPointerv(GLenum pname, void **params)
+{
+	struct gl_context *c = gl_cur;
+
+	switch (pname) {
+	case GL_VERTEX_ARRAY_POINTER: *params = (void *)c->va_vertex.ptr; break;
+	case GL_NORMAL_ARRAY_POINTER: *params = (void *)c->va_normal.ptr; break;
+	case GL_COLOR_ARRAY_POINTER: *params = (void *)c->va_color.ptr; break;
+	case GL_TEXTURE_COORD_ARRAY_POINTER:
+		*params = (void *)c->va_tex[c->client_active_texture - GL_TEXTURE0].ptr; break;
+	case GL_POINT_SIZE_ARRAY_POINTER_OES: *params = (void *)c->va_pointsize.ptr; break;
+	default: GL_ERR(GL_INVALID_ENUM);
+	}
+}
+
+/* fixed-point entry points for the state above */
+GL_API void GL_APIENTRY glClearColorx(GLclampx r, GLclampx g, GLclampx b, GLclampx a)
+{
+	glClearColor(X_TO_F(r), X_TO_F(g), X_TO_F(b), X_TO_F(a));
+}
+GL_API void GL_APIENTRY glClearDepthx(GLclampx d) { glClearDepthf(X_TO_F(d)); }
+GL_API void GL_APIENTRY glDepthRangex(GLclampx n, GLclampx f) { glDepthRangef(X_TO_F(n), X_TO_F(f)); }
+GL_API void GL_APIENTRY glAlphaFuncx(GLenum f, GLclampx r) { glAlphaFunc(f, X_TO_F(r)); }
+GL_API void GL_APIENTRY glLineWidthx(GLfixed w) { glLineWidth(X_TO_F(w)); }
+GL_API void GL_APIENTRY glPointSizex(GLfixed s) { glPointSize(X_TO_F(s)); }
+GL_API void GL_APIENTRY glPolygonOffsetx(GLfixed f, GLfixed u) { glPolygonOffset(X_TO_F(f), X_TO_F(u)); }
+GL_API void GL_APIENTRY glSampleCoveragex(GLclampx v, GLboolean i) { glSampleCoverage(X_TO_F(v), i); }
+GL_API void GL_APIENTRY glPointParameterx(GLenum p, GLfixed v) { glPointParameterf(p, X_TO_F(v)); }
+GL_API void GL_APIENTRY glPointParameterxv(GLenum p, const GLfixed *v)
+{
+	float f[3] = { X_TO_F(v[0]), 0, 0 };
+
+	if (p == GL_POINT_DISTANCE_ATTENUATION) {
+		f[1] = X_TO_F(v[1]);
+		f[2] = X_TO_F(v[2]);
+	}
+	glPointParameterfv(p, f);
+}
+GL_API void GL_APIENTRY glClipPlanex(GLenum p, const GLfixed *eq)
+{
+	float f[4] = { X_TO_F(eq[0]), X_TO_F(eq[1]), X_TO_F(eq[2]), X_TO_F(eq[3]) };
+
+	glClipPlanef(p, f);
+}
+GL_API void GL_APIENTRY glGetClipPlanex(GLenum p, GLfixed *eq)
+{
+	float f[4];
+	int i;
+
+	glGetClipPlanef(p, f);
+	for (i = 0; i < 4; i++)
+		eq[i] = (GLfixed)(f[i] * 65536.f);
+}
+
+/* the "no context" context: errors are swallowed, nothing draws */
+void gl_make_none_current(void)
+{
+	gl_context_init(&null_ctx);
+	gl_cur = &null_ctx;
+}
+
+__attribute__((constructor)) static void init_null_ctx(void)
+{
+	gl_make_none_current();
+}
