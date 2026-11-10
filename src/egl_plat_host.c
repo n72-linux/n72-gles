@@ -20,6 +20,8 @@ void egl_plat_close(struct egl_display_plat *p) { (void)p; }
 struct backend *egl_plat_backend(struct egl_display_plat *p)
 {
 	(void)p;
+	if (getenv("N72_HOST_MBX"))	/* the MBX word emitter over the host stub (streams recorded, nothing drawn) */
+		return be_mbx_create(1000);
 	return be_sw_create();
 }
 

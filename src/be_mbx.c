@@ -33,7 +33,7 @@
 #include "pixfmt.h"
 
 #define TA_INITIAL_WORDS	(64 * 1024)
-#define TA_MAX_WORDS		(1024 * 1024)	/* 4 MiB; the driver copies the stream */
+#define TA_MAX_WORDS		(1024 * 1024)	/* 4 MiB; the driver copies the stream (N72_GLES_MAX_WORDS) */
 
 #define HDR_STRIP	0x48000000u
 #define HDR_LIST	0x78020000u
@@ -82,7 +82,7 @@ struct mbx_backend {
 	/* options */
 	int opt_preamble, opt_discard, opt_dither, opt_twiddle, opt_mipmap, opt_block_tris, opt_verbose;
 	int opt_blend_type, opt_xyzw, opt_clkgate;
-	uint32_t timeout_ms;
+	uint32_t timeout_ms, max_words;
 	int opt_stats;
 };
 
@@ -98,12 +98,12 @@ static int env_int(const char *n, int def)
 static int reserve(struct mbx_backend *m, uint32_t n)
 {
 	if (m->nwords + n > m->cap) {
-		uint32_t cap = m->cap ? m->cap * 2 : TA_INITIAL_WORDS;
+		uint32_t cap = m->cap ? m->cap * 2 : (TA_INITIAL_WORDS < m->max_words ? TA_INITIAL_WORDS : m->max_words);
 		uint32_t *p;
 
 		while (cap < m->nwords + n)
 			cap *= 2;
-		if (cap > TA_MAX_WORDS)
+		if (cap > m->max_words)
 			return -1;
 		p = realloc(m->words, cap * sizeof(uint32_t));
 		if (!p)
@@ -652,9 +652,12 @@ struct backend *be_mbx_create(int fd)
 	m->opt_verbose = env_int("N72_GLES_VERBOSE", 0);
 	m->opt_stats = env_int("N72_GLES_STATS", 0);
 	m->timeout_ms = (uint32_t)env_int("N72_GLES_TIMEOUT_MS", 0);
+	m->max_words = (uint32_t)env_int("N72_GLES_MAX_WORDS", TA_MAX_WORDS);
+	if (m->max_words < 4096)
+		m->max_words = 4096;
 	if (m->opt_block_tris < 1)
 		m->opt_block_tris = 1;
-	if (reserve(m, TA_INITIAL_WORDS)) {
+	if (reserve(m, 4096)) {
 		free(m);
 		return NULL;
 	}
