@@ -150,6 +150,21 @@ static void flip_finish(struct present *p)
 	pthread_mutex_unlock(&f->mx);
 }
 
+/* 2D-engine copy of one whole buffer into the boot framebuffer (GPU.md "2D copy"). */
+static void copy_to_fb(struct present *p, const struct mbx_fb_info *fb, uint32_t src_gpu)
+{
+	uint32_t w[16] = {
+		0xa0000000 | MBX_FMT_ARGB8888 | fb->stride, fb->gpu_addr,
+		0x94000000 | MBX_FMT_ARGB8888 | p->stride, src_gpu,
+		0x30000000, 0x60800200, 0x8000cccc, 0xffffffff,
+		0, fb->width << 16 | fb->height,
+		0x70000000, 0x70000000, 0x70000000, 0x70000000, 0x70000000, 0x70000000,
+	};
+	struct mbx_submit s = { .words = (uintptr_t)w, .count = 16 };
+
+	ioctl(p->fd, MBX_IOC_SUBMIT, &s);
+}
+
 static void flip_destroy(struct present *p)
 {
 	struct flip_priv *f = p->priv;
@@ -164,6 +179,9 @@ static void flip_destroy(struct present *p)
 	pthread_cond_broadcast(&f->cv);
 	pthread_mutex_unlock(&f->mx);
 	pthread_join(f->thread, NULL);
+	/* keep the last frame visible: copy it into the boot framebuffer, then show that */
+	if (f->front >= 0)
+		copy_to_fb(p, &f->fb, f->buf[f->front].gpu);
 	ioctl(p->fd, MBX_IOC_FLIP, &back);
 	for (i = 0; i < PRESENT_MAX_BUFS; i++)
 		mbx_free(p->fd, &f->buf[i]);
