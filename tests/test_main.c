@@ -1,4 +1,807 @@
 /* SPDX-License-Identifier: MIT */
-/* n72-gles host tests (placeholder, filled in below). */
+/*
+ * n72-gles host tests: the front end through the software backend (pixel
+ * checks of transforms, clipping, lighting, textures, blending, scissor)
+ * and the MBX backend's recorded TA word stream (state words, vertex
+ * layout, clears, terminate).
+ */
+#include <math.h>
 #include <stdio.h>
-int main(void) { printf("no tests yet\n"); return 0; }
+#include <stdlib.h>
+#include <string.h>
+#include <EGL/egl.h>
+#include <GLES/gl.h>
+#include <n72egl.h>
+#include "mbxmem_host.h"
+#include "gl_context.h"
+
+static int failures, checks;
+static EGLDisplay dpy;
+static EGLContext ctx;
+static EGLSurface surf;
+static int W = 64, H = 64;
+
+#define CHECK(cond, ...) do { checks++; if (!(cond)) { failures++; printf("  FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
+
+static uint32_t pixel(int x, int y)	/* GL window coords (y up), returns 0xAABBGGRR */
+{
+	uint8_t p[4];
+
+	glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p);
+	return (uint32_t)p[3] << 24 | (uint32_t)p[2] << 16 | (uint32_t)p[1] << 8 | p[0];
+}
+
+static int near_rgb(uint32_t v, int r, int g, int b, int tol)
+{
+	return abs((int)(v & 0xff) - r) <= tol && abs((int)(v >> 8 & 0xff) - g) <= tol &&
+	       abs((int)(v >> 16 & 0xff) - b) <= tol;
+}
+
+static void setup(int depth)
+{
+	EGLint n, attribs[] = { EGL_RED_SIZE, 8, EGL_DEPTH_SIZE, depth ? 16 : 0, EGL_NONE };
+	EGLint pb[] = { EGL_WIDTH, W, EGL_HEIGHT, H, EGL_NONE };
+	EGLConfig cfg;
+
+	dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+	eglInitialize(dpy, NULL, NULL);
+	eglChooseConfig(dpy, attribs, &cfg, 1, &n);
+	ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, NULL);
+	surf = eglCreatePbufferSurface(dpy, cfg, pb);
+	eglMakeCurrent(dpy, surf, surf, ctx);
+	glViewport(0, 0, W, H);
+	glMatrixMode(GL_PROJECTION);
+	glLoadIdentity();
+	glMatrixMode(GL_MODELVIEW);
+	glLoadIdentity();
+}
+
+static void teardown(void)
+{
+	eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+	eglDestroySurface(dpy, surf);
+	eglDestroyContext(dpy, ctx);
+	eglTerminate(dpy);
+}
+
+static void ortho_pixels(void)	/* 1 unit = 1 pixel, origin bottom-left */
+{
+	glMatrixMode(GL_PROJECTION);
+	glLoadIdentity();
+	glOrthof(0, W, 0, H, -1, 1);
+	glMatrixMode(GL_MODELVIEW);
+	glLoadIdentity();
+}
+
+static void draw_quad(float x0, float y0, float x1, float y1, float z)
+{
+	GLfloat v[] = { x0, y0, z, x1, y0, z, x1, y1, z, x0, y1, z };
+
+	glEnableClientState(GL_VERTEX_ARRAY);
+	glVertexPointer(3, GL_FLOAT, 0, v);
+	glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+}
+
+/* ------------------------------------------------------------- tests */
+
+static void test_matrix(void)
+{
+	GLfloat m[16], v[4];
+
+	printf("matrix\n");
+	setup(1);
+	glMatrixMode(GL_MODELVIEW);
+	glLoadIdentity();
+	glTranslatef(1, 2, 3);
+	glScalef(2, 2, 2);
+	glGetFloatv(GL_MODELVIEW_MATRIX, m);
+	CHECK(m[0] == 2 && m[12] == 1 && m[13] == 2 && m[14] == 3, "translate*scale: %g %g %g %g", m[0], m[12], m[13], m[14]);
+	glLoadIdentity();
+	glRotatef(90, 0, 0, 1);
+	glGetFloatv(GL_MODELVIEW_MATRIX, m);
+	CHECK(fabsf(m[0]) < 1e-6f && fabsf(m[1] - 1) < 1e-6f && fabsf(m[4] + 1) < 1e-6f, "rotate 90 about z: %g %g %g", m[0], m[1], m[4]);
+	glPushMatrix();
+	glLoadIdentity();
+	glPopMatrix();
+	glGetFloatv(GL_MODELVIEW_MATRIX, v);
+	CHECK(fabsf(v[1] - 1) < 1e-6f, "push/pop restores");
+	glMatrixMode(GL_PROJECTION);
+	glLoadIdentity();
+	glFrustumf(-1, 1, -1, 1, 1, 10);
+	glGetFloatv(GL_PROJECTION_MATRIX, m);
+	CHECK(m[0] == 1 && m[11] == -1 && fabsf(m[10] + 11.f / 9.f) < 1e-5f, "frustum: %g %g %g", m[0], m[10], m[11]);
+	glPushMatrix(); glPushMatrix();
+	CHECK(glGetError() == GL_STACK_OVERFLOW, "projection stack depth 2 overflows");
+	glPopMatrix(); glPopMatrix();
+	CHECK(glGetError() == GL_STACK_UNDERFLOW, "underflow");
+	{
+		GLint depth;
+
+		glGetIntegerv(GL_MAX_MODELVIEW_STACK_DEPTH, &depth);
+		CHECK(depth == 16, "mv stack %d", depth);
+	}
+	teardown();
+}
+
+static void test_clear_and_triangle(void)
+{
+	printf("clear + Gouraud triangle\n");
+	setup(1);
+	ortho_pixels();
+	glClearColor(0.125f, 0.125f, 0.125f, 1);
+	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+	CHECK(near_rgb(pixel(1, 1), 32, 32, 32, 1), "clear colour %08x", pixel(1, 1));
+	{
+		GLfloat v[] = { 32, 60, 4, 4, 60, 4 };
+		GLubyte c[] = { 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255 };
+
+		glEnableClientState(GL_VERTEX_ARRAY);
+		glEnableClientState(GL_COLOR_ARRAY);
+		glVertexPointer(2, GL_FLOAT, 0, v);
+		glColorPointer(4, GL_UNSIGNED_BYTE, 0, c);
+		glDrawArrays(GL_TRIANGLES, 0, 3);
+		CHECK(near_rgb(pixel(32, 56), 230, 12, 12, 30), "near red vertex %08x", pixel(32, 56));
+		CHECK(near_rgb(pixel(7, 6), 12, 230, 12, 30), "near green vertex %08x", pixel(7, 6));
+		CHECK(near_rgb(pixel(57, 6), 12, 12, 230, 30), "near blue vertex %08x", pixel(57, 6));
+		CHECK(near_rgb(pixel(32, 23), 85, 85, 85, 8), "centroid %08x", pixel(32, 23));
+		CHECK(near_rgb(pixel(2, 62), 32, 32, 32, 1), "outside untouched %08x", pixel(2, 62));
+		glDisableClientState(GL_COLOR_ARRAY);
+	}
+	CHECK(glGetError() == GL_NO_ERROR, "no GL error");
+	teardown();
+}
+
+static void test_depth(void)
+{
+	printf("depth test\n");
+	setup(1);
+	ortho_pixels();		/* eye looks down -z: larger z is nearer; window z = (1 - z) / 2 */
+	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+	glEnable(GL_DEPTH_TEST);
+	glColor4f(1, 0, 0, 1);
+	draw_quad(8, 8, 40, 40, 0.6f);		/* window z 0.2: near */
+	glColor4f(0, 0, 1, 1);
+	draw_quad(24, 24, 56, 56, 0.2f);	/* window z 0.4: behind the red one */
+	CHECK(near_rgb(pixel(30, 30), 255, 0, 0, 1), "LESS keeps the nearer red: %08x", pixel(30, 30));
+	CHECK(near_rgb(pixel(50, 50), 0, 0, 255, 1), "blue where alone: %08x", pixel(50, 50));
+	glDepthFunc(GL_ALWAYS);
+	draw_quad(24, 24, 56, 56, 0.2f);
+	CHECK(near_rgb(pixel(30, 30), 0, 0, 255, 1), "ALWAYS overwrites: %08x", pixel(30, 30));
+	glDepthFunc(GL_LESS);
+	glDepthMask(GL_FALSE);
+	glClear(GL_DEPTH_BUFFER_BIT);		/* masked: no effect */
+	glColor4f(0, 1, 0, 1);
+	draw_quad(8, 8, 40, 40, -0.5f);		/* window z 0.75: behind everything */
+	CHECK(near_rgb(pixel(30, 30), 0, 0, 255, 1), "depth clear honours the mask: %08x", pixel(30, 30));
+	glDepthMask(GL_TRUE);
+	glClear(GL_DEPTH_BUFFER_BIT);
+	draw_quad(8, 8, 40, 40, -0.5f);
+	CHECK(near_rgb(pixel(30, 30), 0, 255, 0, 1), "after a real depth clear: %08x", pixel(30, 30));
+	glDepthFunc(GL_GREATER);
+	glColor4f(1, 1, 0, 1);
+	draw_quad(8, 8, 40, 40, -0.2f);		/* window z 0.6 < 0.75: fails GREATER */
+	CHECK(near_rgb(pixel(30, 30), 0, 255, 0, 1), "GREATER rejects nearer: %08x", pixel(30, 30));
+	teardown();
+}
+
+static void test_clipping(void)
+{
+	GLfloat big[] = { -200, -200, 200, -200, 0, 400 };	/* far outside the window */
+
+	printf("clipping\n");
+	setup(1);
+	ortho_pixels();
+	glClear(GL_COLOR_BUFFER_BIT);
+	glColor4f(1, 1, 0, 1);
+	glEnableClientState(GL_VERTEX_ARRAY);
+	glVertexPointer(2, GL_FLOAT, 0, big);
+	glDrawArrays(GL_TRIANGLES, 0, 3);
+	CHECK(near_rgb(pixel(32, 32), 255, 255, 0, 1), "huge triangle fills the window (x/y clip): %08x", pixel(32, 32));
+	CHECK(near_rgb(pixel(1, 62), 255, 255, 0, 1) && near_rgb(pixel(62, 62), 255, 255, 0, 1), "corners");
+	/* near-plane clipping: a quad crossing z = -1 .. 1 of the ortho volume */
+	glClear(GL_COLOR_BUFFER_BIT);
+	{
+		GLfloat v[] = { 8, 8, -3, 56, 8, -3, 56, 56, 3, 8, 56, 3 };	/* z from -3 to 3: only |z|<=1 visible */
+
+		glColor4f(0, 1, 1, 1);
+		glVertexPointer(3, GL_FLOAT, 0, v);
+		glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+		/* z = -1 at y = 8 + 48 * (2/6) = 24, z = 1 at y = 40 */
+		CHECK(near_rgb(pixel(32, 32), 0, 255, 255, 1), "inside the near/far band: %08x", pixel(32, 32));
+		CHECK(near_rgb(pixel(32, 16), 0, 0, 0, 1), "clipped by near: %08x", pixel(32, 16));
+		CHECK(near_rgb(pixel(32, 48), 0, 0, 0, 1), "clipped by far: %08x", pixel(32, 48));
+		CHECK(near_rgb(pixel(32, 26), 0, 255, 255, 1) && near_rgb(pixel(32, 38), 0, 255, 255, 1), "band edges");
+	}
+	/* perspective: a triangle partly behind the eye must not blow up */
+	glMatrixMode(GL_PROJECTION);
+	glLoadIdentity();
+	glFrustumf(-1, 1, -1, 1, 1, 100);
+	glMatrixMode(GL_MODELVIEW);
+	glLoadIdentity();
+	glClear(GL_COLOR_BUFFER_BIT);
+	{
+		GLfloat v[] = { -1, -1, -2, 1, -1, -2, 0, 3, 2 };	/* apex behind the eye */
+
+		glColor4f(1, 0, 1, 1);
+		glVertexPointer(3, GL_FLOAT, 0, v);
+		glDrawArrays(GL_TRIANGLES, 0, 3);
+		/* base at z=-2 projects to y_ndc -0.5 (row 16); the near-plane cut at z=-1 to y_ndc 0 (row 32) */
+		CHECK(near_rgb(pixel(32, 24), 255, 0, 255, 1), "visible part drawn: %08x", pixel(32, 24));
+		CHECK(near_rgb(pixel(32, 40), 0, 0, 0, 1), "beyond the near plane cut: %08x", pixel(32, 40));
+		CHECK(near_rgb(pixel(32, 12), 0, 0, 0, 1), "below the base: %08x", pixel(32, 12));
+	}
+	CHECK(glGetError() == GL_NO_ERROR, "no error");
+	teardown();
+}
+
+static void test_scissor_and_viewport(void)
+{
+	printf("scissor and viewport\n");
+	setup(0);
+	ortho_pixels();
+	glClearColor(0, 0, 0, 1);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glEnable(GL_SCISSOR_TEST);
+	glScissor(16, 16, 16, 16);
+	glClearColor(1, 1, 1, 1);
+	glClear(GL_COLOR_BUFFER_BIT);
+	CHECK(near_rgb(pixel(20, 20), 255, 255, 255, 0), "scissored clear inside: %08x", pixel(20, 20));
+	CHECK(near_rgb(pixel(8, 8), 0, 0, 0, 0) && near_rgb(pixel(40, 40), 0, 0, 0, 0), "scissored clear outside");
+	glColor4f(1, 0, 0, 1);
+	draw_quad(0, 0, 64, 64, 0);
+	CHECK(near_rgb(pixel(20, 20), 255, 0, 0, 0), "scissored draw inside: %08x", pixel(20, 20));
+	CHECK(near_rgb(pixel(15, 20), 0, 0, 0, 0) && near_rgb(pixel(32, 20), 0, 0, 0, 0), "scissored draw outside: %08x %08x", pixel(15, 20), pixel(32, 20));
+	glDisable(GL_SCISSOR_TEST);
+	glClearColor(0, 0, 0, 1);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glViewport(32, 0, 32, 32);	/* bottom-right quarter */
+	glMatrixMode(GL_PROJECTION);
+	glLoadIdentity();
+	glMatrixMode(GL_MODELVIEW);
+	glLoadIdentity();
+	glColor4f(0, 1, 0, 1);
+	draw_quad(-2, -2, 2, 2, 0);	/* covers the whole clip volume: must be confined to the viewport */
+	CHECK(near_rgb(pixel(40, 8), 0, 255, 0, 0), "inside the viewport: %08x", pixel(40, 8));
+	CHECK(near_rgb(pixel(8, 8), 0, 0, 0, 0) && near_rgb(pixel(40, 40), 0, 0, 0, 0), "outside the viewport");
+	CHECK(near_rgb(pixel(32, 0), 0, 255, 0, 0) && near_rgb(pixel(63, 31), 0, 255, 0, 0), "viewport corners");
+	teardown();
+}
+
+static void test_cull(void)
+{
+	printf("culling\n");
+	setup(0);
+	ortho_pixels();
+	glClear(GL_COLOR_BUFFER_BIT);
+	glEnable(GL_CULL_FACE);
+	glColor4f(1, 1, 1, 1);
+	draw_quad(8, 8, 56, 56, 0);		/* CCW: front */
+	CHECK(near_rgb(pixel(32, 32), 255, 255, 255, 0), "CCW front face drawn");
+	glClear(GL_COLOR_BUFFER_BIT);
+	draw_quad(56, 8, 8, 56, 0);		/* CW */
+	CHECK(near_rgb(pixel(32, 32), 0, 0, 0, 0), "CW back face culled: %08x", pixel(32, 32));
+	glFrontFace(GL_CW);
+	draw_quad(56, 8, 8, 56, 0);
+	CHECK(near_rgb(pixel(32, 32), 255, 255, 255, 0), "CW is front with glFrontFace(GL_CW)");
+	glCullFace(GL_FRONT);
+	glClear(GL_COLOR_BUFFER_BIT);
+	draw_quad(56, 8, 8, 56, 0);
+	CHECK(near_rgb(pixel(32, 32), 0, 0, 0, 0), "cull front");
+	teardown();
+}
+
+static void test_lighting(void)
+{
+	static const GLfloat dir[] = { 0, 0, 1, 0 }, white[] = { 1, 1, 1, 1 }, black[] = { 0, 0, 0, 1 };
+	float v[4];
+
+	printf("lighting\n");
+	setup(0);
+	ortho_pixels();
+	glEnable(GL_LIGHTING);
+	glEnable(GL_LIGHT0);
+	glLightfv(GL_LIGHT0, GL_POSITION, dir);
+	glLightfv(GL_LIGHT0, GL_DIFFUSE, white);
+	glLightfv(GL_LIGHT0, GL_AMBIENT, black);
+	glLightModelfv(GL_LIGHT_MODEL_AMBIENT, black);
+	glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT, black);
+	{
+		static const GLfloat d[] = { 1, 0.5f, 0, 1 };
+
+		glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE, d);
+	}
+	glNormal3f(0, 0, 1);
+	glClear(GL_COLOR_BUFFER_BIT);
+	draw_quad(0, 0, 64, 64, 0);
+	CHECK(near_rgb(pixel(32, 32), 255, 128, 0, 1), "diffuse, normal towards the light: %08x", pixel(32, 32));
+	glNormal3f(0.f, 0.70710678f, 0.70710678f);
+	draw_quad(0, 0, 64, 64, 0);
+	CHECK(near_rgb(pixel(32, 32), 180, 90, 0, 2), "diffuse at 45 degrees: %08x", pixel(32, 32));
+	glNormal3f(0, 0, -1);
+	draw_quad(0, 0, 64, 64, 0);
+	CHECK(near_rgb(pixel(32, 32), 0, 0, 0, 1), "facing away: black: %08x", pixel(32, 32));
+	/* the modelview rotates normals: rotate 90 about x maps +y to +z */
+	glMatrixMode(GL_MODELVIEW);
+	glPushMatrix();
+	glRotatef(90, 1, 0, 0);
+	glNormal3f(0, 1, 0);
+	{
+		GLfloat q[] = { 0, 0, 0, 64, 0, 0, 64, 0, -64, 0, 0, -64 };	/* rotated into the xy plane */
+
+		glVertexPointer(3, GL_FLOAT, 0, q);
+		glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+	}
+	glPopMatrix();
+	CHECK(near_rgb(pixel(32, 32), 255, 128, 0, 1), "normal transformed by the modelview: %08x", pixel(32, 32));
+	/* GL_NORMALIZE with a scaled modelview */
+	glPushMatrix();
+	glScalef(0.1f, 0.1f, 0.1f);
+	glNormal3f(0, 0, 1);
+	glEnable(GL_NORMALIZE);
+	draw_quad(0, 0, 640, 640, 0);
+	glPopMatrix();
+	CHECK(near_rgb(pixel(32, 32), 255, 128, 0, 1), "GL_NORMALIZE under scale: %08x", pixel(32, 32));
+	glDisable(GL_NORMALIZE);
+	/* specular highlight: light along +z, normal +z, shininess: white added */
+	glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, white);
+	glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, 10.f);
+	glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE, black);
+	glNormal3f(0, 0, 1);
+	draw_quad(0, 0, 64, 64, 0);
+	CHECK(near_rgb(pixel(32, 32), 255, 255, 255, 1), "specular: %08x", pixel(32, 32));
+	/* colour material */
+	glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, black);
+	glEnable(GL_COLOR_MATERIAL);
+	glColor4f(0, 0, 1, 1);
+	draw_quad(0, 0, 64, 64, 0);
+	CHECK(near_rgb(pixel(32, 32), 0, 0, 255, 1), "colour material diffuse: %08x", pixel(32, 32));
+	glDisable(GL_COLOR_MATERIAL);
+	/* a point light with attenuation: half as bright at distance 1 with linear att 1 */
+	{
+		static const GLfloat p[] = { 32, 32, 1, 1 };
+		static const GLfloat d[] = { 1, 1, 1, 1 };
+
+		glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE, d);
+		glLightfv(GL_LIGHT0, GL_POSITION, p);
+		glLightf(GL_LIGHT0, GL_LINEAR_ATTENUATION, 1.f);
+		glClear(GL_COLOR_BUFFER_BIT);
+		{
+			GLfloat q[] = { 32, 32, 0 };	/* a point exactly below the light */
+
+			glVertexPointer(3, GL_FLOAT, 0, q);
+			glPointSize(4);
+			glDrawArrays(GL_POINTS, 0, 1);
+		}
+		CHECK(near_rgb(pixel(32, 32), 128, 128, 128, 2), "point light attenuation: %08x", pixel(32, 32));
+	}
+	glGetLightfv(GL_LIGHT0, GL_LINEAR_ATTENUATION, v);
+	CHECK(v[0] == 1.f, "glGetLight");
+	CHECK(glGetError() == GL_NO_ERROR, "no error");
+	teardown();
+}
+
+static void test_texture(void)
+{
+	static const GLfloat uv01[] = { 0, 0, 1, 0, 1, 1, 0, 1 }, uv02[] = { 0, 0, 2, 0, 2, 1, 0, 1 };
+	GLubyte img[4 * 4 * 4];
+	GLushort img565[16 * 16];
+	GLuint t[2];
+	int i;
+
+	printf("textures\n");
+	setup(0);
+	ortho_pixels();
+	for (i = 0; i < 16; i++) {	/* left half red, right half blue; 4x4 (replicated to 8x8 storage) */
+		int x = i % 4;
+
+		img[i * 4] = x < 2 ? 255 : 0; img[i * 4 + 1] = 0; img[i * 4 + 2] = x < 2 ? 0 : 255; img[i * 4 + 3] = 255;
+	}
+	glGenTextures(2, t);
+	glBindTexture(GL_TEXTURE_2D, t[0]);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, img);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glEnable(GL_TEXTURE_2D);
+	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+	glTexCoordPointer(2, GL_FLOAT, 0, uv01);	/* (client arrays must outlive the draw calls) */
+	glColor4f(1, 1, 1, 1);
+	glClear(GL_COLOR_BUFFER_BIT);
+	draw_quad(0, 0, 64, 64, 0);
+	CHECK(near_rgb(pixel(16, 32), 255, 0, 0, 0), "REPLACE-like modulate by white, left: %08x", pixel(16, 32));
+	CHECK(near_rgb(pixel(48, 32), 0, 0, 255, 0), "right: %08x", pixel(48, 32));
+	glColor4f(0.5f, 0.5f, 0.5f, 1);
+	draw_quad(0, 0, 64, 64, 0);
+	CHECK(near_rgb(pixel(16, 32), 128, 0, 0, 1), "MODULATE halves: %08x", pixel(16, 32));
+	glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+	draw_quad(0, 0, 64, 64, 0);
+	CHECK(near_rgb(pixel(16, 32), 255, 0, 0, 0), "REPLACE ignores the colour: %08x", pixel(16, 32));
+	glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+	glColor4f(1, 1, 1, 1);
+	/* repeat wrap: uv 0..2 tiles twice */
+	{
+		glTexCoordPointer(2, GL_FLOAT, 0, uv02);
+		draw_quad(0, 0, 64, 64, 0);
+		CHECK(near_rgb(pixel(8, 32), 255, 0, 0, 0) && near_rgb(pixel(24, 32), 0, 0, 255, 0) &&
+		      near_rgb(pixel(40, 32), 255, 0, 0, 0) && near_rgb(pixel(56, 32), 0, 0, 255, 0), "GL_REPEAT tiles");
+		/* clamp to edge: with an 8x8 image (a 4x4 one is replicated in its 8x8 storage, so clamping
+		 * beyond u = 1 would show the replica: a documented limitation) */
+		{
+			GLubyte img8[8 * 8 * 4];
+			int k;
+
+			for (k = 0; k < 64; k++) {
+				img8[k * 4] = (k % 8) < 4 ? 255 : 0; img8[k * 4 + 1] = 0;
+				img8[k * 4 + 2] = (k % 8) < 4 ? 0 : 255; img8[k * 4 + 3] = 255;
+			}
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, img8);
+		}
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		draw_quad(0, 0, 64, 64, 0);
+		CHECK(near_rgb(pixel(8, 32), 255, 0, 0, 0) && near_rgb(pixel(24, 32), 0, 0, 255, 0), "8x8 image");
+		CHECK(near_rgb(pixel(40, 32), 0, 0, 255, 0) && near_rgb(pixel(56, 32), 0, 0, 255, 0), "CLAMP_TO_EDGE holds the edge: %08x %08x", pixel(40, 32), pixel(56, 32));
+	}
+	/* RGB565 upload */
+	for (i = 0; i < 256; i++)
+		img565[i] = (i % 16) < 8 ? 0x07e0 : 0xf800;	/* green | red */
+	glBindTexture(GL_TEXTURE_2D, t[1]);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 16, 16, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, img565);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexCoordPointer(2, GL_FLOAT, 0, uv01);
+	draw_quad(0, 0, 64, 64, 0);
+	CHECK(near_rgb(pixel(16, 32), 0, 255, 0, 0) && near_rgb(pixel(48, 32), 255, 0, 0, 0), "RGB565: %08x %08x", pixel(16, 32), pixel(48, 32));
+	/* sub image */
+	{
+		GLushort blue[4] = { 0x001f, 0x001f, 0x001f, 0x001f };
+
+		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 2, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, blue);
+		draw_quad(0, 0, 64, 64, 0);
+		CHECK(near_rgb(pixel(2, 2), 0, 0, 255, 0) && near_rgb(pixel(16, 32), 0, 255, 0, 0), "TexSubImage: %08x", pixel(2, 2));
+	}
+	/* alpha texture + blending */
+	{
+		GLubyte a[64];
+		GLuint ta;
+
+		for (i = 0; i < 64; i++)
+			a[i] = (i % 8) < 4 ? 0 : 255;
+		glGenTextures(1, &ta);
+		glBindTexture(GL_TEXTURE_2D, ta);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_ALPHA, 8, 8, 0, GL_ALPHA, GL_UNSIGNED_BYTE, a);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glClearColor(0, 0, 0, 1);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glEnable(GL_BLEND);
+		glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+		glColor4f(1, 1, 1, 1);
+		draw_quad(0, 0, 64, 64, 0);
+		CHECK(near_rgb(pixel(16, 32), 0, 0, 0, 1) && near_rgb(pixel(48, 32), 255, 255, 255, 1), "A8 texture modulates alpha: %08x %08x", pixel(16, 32), pixel(48, 32));
+		glDisable(GL_BLEND);
+	}
+	CHECK(glGetError() == GL_NO_ERROR, "no error (%#x)", glGetError());
+	glDeleteTextures(2, t);
+	CHECK(!glIsTexture(t[0]), "deleted");
+	teardown();
+}
+
+static void test_blend_alpha_fog(void)
+{
+	printf("blending, alpha test, fog\n");
+	setup(0);
+	ortho_pixels();
+	glClearColor(0, 0, 1, 1);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glEnable(GL_BLEND);
+	glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+	glColor4f(1, 0, 0, 0.5f);
+	draw_quad(0, 0, 64, 64, 0);
+	CHECK(near_rgb(pixel(32, 32), 128, 0, 127, 2), "50%% red over blue: %08x", pixel(32, 32));
+	glBlendFunc(GL_ONE, GL_ONE);
+	glColor4f(0, 1, 0, 1);
+	draw_quad(0, 0, 64, 64, 0);
+	CHECK(near_rgb(pixel(32, 32), 128, 255, 127, 2), "additive: %08x", pixel(32, 32));
+	glDisable(GL_BLEND);
+	glEnable(GL_ALPHA_TEST);
+	glAlphaFunc(GL_GREATER, 0.6f);
+	glColor4f(1, 1, 1, 0.5f);
+	draw_quad(0, 0, 64, 64, 0);
+	CHECK(near_rgb(pixel(32, 32), 128, 255, 127, 2), "alpha test rejects 0.5: %08x", pixel(32, 32));
+	glColor4f(1, 1, 1, 0.7f);
+	draw_quad(0, 0, 64, 64, 0);
+	CHECK(near_rgb(pixel(32, 32), 255, 255, 255, 0), "alpha test passes 0.7");
+	glDisable(GL_ALPHA_TEST);
+	/* linear fog folded into the vertex colour: z = 0 (ortho eye z 0) -> fully in fog at start 0? use start -1 end 1 */
+	{
+		static const GLfloat fc[] = { 0, 1, 0, 1 };
+
+		glEnable(GL_FOG);
+		glFogf(GL_FOG_MODE, GL_LINEAR);
+		glFogf(GL_FOG_START, 0.f);
+		glFogf(GL_FOG_END, 1.f);
+		glFogfv(GL_FOG_COLOR, fc);
+		glColor4f(1, 0, 0, 1);
+		draw_quad(0, 0, 64, 64, -0.5f);	/* eye z = -0.5 -> f = 0.5 */
+		CHECK(near_rgb(pixel(32, 32), 128, 128, 0, 2), "fog 50%%: %08x", pixel(32, 32));
+		glDisable(GL_FOG);
+	}
+	teardown();
+}
+
+static void test_lines_points(void)
+{
+	printf("lines and points\n");
+	setup(0);
+	ortho_pixels();
+	glClear(GL_COLOR_BUFFER_BIT);
+	glColor4f(1, 1, 1, 1);
+	{
+		GLfloat v[] = { 8, 32, 56, 32 };
+
+		glEnableClientState(GL_VERTEX_ARRAY);
+		glVertexPointer(2, GL_FLOAT, 0, v);
+		glLineWidth(4);
+		glDrawArrays(GL_LINES, 0, 2);
+		CHECK(near_rgb(pixel(32, 32), 255, 255, 255, 0) && near_rgb(pixel(32, 30), 255, 255, 255, 0), "4 px line: %08x", pixel(32, 32));
+		CHECK(near_rgb(pixel(32, 36), 0, 0, 0, 0) && near_rgb(pixel(4, 32), 0, 0, 0, 0), "line extent");
+	}
+	{
+		GLfloat p[] = { 48, 48 };
+
+		glVertexPointer(2, GL_FLOAT, 0, p);
+		glPointSize(6);
+		glDrawArrays(GL_POINTS, 0, 1);
+		CHECK(near_rgb(pixel(48, 48), 255, 255, 255, 0) && near_rgb(pixel(46, 46), 255, 255, 255, 0), "point");
+		CHECK(near_rgb(pixel(52, 52), 0, 0, 0, 0), "point extent");
+	}
+	teardown();
+}
+
+static void test_vbo_elements(void)
+{
+	GLuint b[2];
+	GLfloat v[] = { 8, 8, 56, 8, 56, 56, 8, 56 };
+	GLushort idx[] = { 0, 1, 2, 0, 2, 3 };
+
+	printf("VBOs and DrawElements\n");
+	setup(0);
+	ortho_pixels();
+	glClear(GL_COLOR_BUFFER_BIT);
+	glGenBuffers(2, b);
+	glBindBuffer(GL_ARRAY_BUFFER, b[0]);
+	glBufferData(GL_ARRAY_BUFFER, sizeof(v), v, GL_STATIC_DRAW);
+	glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b[1]);
+	glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(idx), idx, GL_STATIC_DRAW);
+	glEnableClientState(GL_VERTEX_ARRAY);
+	glVertexPointer(2, GL_FLOAT, 0, (void *)0);
+	glColor4f(0, 1, 1, 1);
+	glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, (void *)0);
+	CHECK(near_rgb(pixel(32, 32), 0, 255, 255, 0), "drawn from VBOs: %08x", pixel(32, 32));
+	glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(float) * 2, (GLfloat[]){ 40, 40 });
+	glClear(GL_COLOR_BUFFER_BIT);
+	glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, (void *)0);
+	CHECK(near_rgb(pixel(12, 12), 0, 0, 0, 0), "BufferSubData moved the corner: %08x", pixel(12, 12));
+	{
+		GLint sz;
+
+		glGetBufferParameteriv(GL_ARRAY_BUFFER, GL_BUFFER_SIZE, &sz);
+		CHECK(sz == (GLint)sizeof(v), "buffer size %d", sz);
+	}
+	glBindBuffer(GL_ARRAY_BUFFER, 0);
+	glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+	glDeleteBuffers(2, b);
+	CHECK(!glIsBuffer(b[0]), "deleted");
+	/* byte indices from client memory, fixed-point vertices */
+	{
+		GLfixed fv[] = { 8 << 16, 8 << 16, 56 << 16, 8 << 16, 56 << 16, 56 << 16 };
+		GLubyte bi[] = { 0, 1, 2 };
+
+		glVertexPointer(2, GL_FIXED, 0, fv);
+		glColor4x(1 << 16, 0, 0, 1 << 16);
+		glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_BYTE, bi);
+		CHECK(near_rgb(pixel(40, 20), 255, 0, 0, 0), "fixed point + byte indices: %08x", pixel(40, 20));
+	}
+	CHECK(glGetError() == GL_NO_ERROR, "no error");
+	teardown();
+}
+
+static void test_errors_and_gets(void)
+{
+	GLint i[4];
+	GLboolean b;
+	GLfloat f[4];
+
+	printf("errors and queries\n");
+	setup(1);
+	glEnable(0x1234);
+	CHECK(glGetError() == GL_INVALID_ENUM, "bad enable");
+	CHECK(glGetError() == GL_NO_ERROR, "error cleared");
+	glDepthFunc(GL_LINEAR);
+	CHECK(glGetError() == GL_INVALID_ENUM, "bad depth func");
+	glBlendFunc(GL_SRC_COLOR, GL_ONE);
+	CHECK(glGetError() == GL_INVALID_ENUM, "SRC_COLOR as src factor");
+	glBlendFunc(GL_DST_COLOR, GL_SRC_COLOR);
+	CHECK(glGetError() == GL_NO_ERROR, "valid factors");
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 3, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+	CHECK(glGetError() == GL_INVALID_VALUE, "non power of two");
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+	CHECK(glGetError() == GL_INVALID_OPERATION, "internalformat != format");
+	glGetIntegerv(GL_MAX_TEXTURE_SIZE, i);
+	CHECK(i[0] == 1024, "max texture size %d", i[0]);
+	glGetIntegerv(GL_MAX_LIGHTS, i);
+	CHECK(i[0] == 8, "max lights");
+	glGetIntegerv(GL_VIEWPORT, i);
+	CHECK(i[2] == W && i[3] == H, "initial viewport %d %d", i[2], i[3]);
+	glGetIntegerv(GL_DEPTH_BITS, i);
+	CHECK(i[0] == 24, "depth bits %d", i[0]);
+	glGetBooleanv(GL_DEPTH_TEST, &b);
+	CHECK(!b, "depth test off by default");
+	glGetFloatv(GL_COLOR_CLEAR_VALUE, f);
+	CHECK(f[0] == 0 && f[3] == 0, "clear colour default");
+	CHECK(glIsEnabled(GL_DITHER), "dither on by default");
+	CHECK(!strcmp((const char *)glGetString(GL_VERSION), "OpenGL ES-CM 1.1"), "version string");
+	glGetIntegerv(GL_IMPLEMENTATION_COLOR_READ_FORMAT_OES, i);
+	CHECK(i[0] == GL_RGBA, "read format");
+	CHECK(glGetError() == GL_NO_ERROR, "no error");
+	teardown();
+}
+
+/* ------------------------------------------------------ TA stream tests */
+
+/* Build a frame through the real MBX backend (host stub) and inspect the words. */
+static uint32_t fb(float v) { uint32_t u; memcpy(&u, &v, 4); return u; }
+
+static int find_word(uint32_t w, uint32_t from)
+{
+	uint32_t i;
+
+	for (i = from; i < host_ta_count; i++)
+		if (host_ta_words[i] == w)
+			return (int)i;
+	return -1;
+}
+
+static void test_ta_stream(void)
+{
+	struct gl_context *c = gl_cur;
+	struct backend *be;
+	struct be_target t;
+	struct be_state s;
+	struct be_vertex v[3] = {
+		{ 160, 60, 0.5f, 0xff0000ff, 0, 0 }, { 40, 420, 0.5f, 0xff00ff00, 0, 0 }, { 280, 420, 0.5f, 0xffff0000, 0, 0 },
+	};
+	int i, k;
+
+	printf("MBX TA stream\n");
+	(void)c;
+	be = be_mbx_create(1000);
+	memset(&t, 0, sizeof(t));
+	t.width = 320; t.height = 480; t.stride = 1280; t.gpu = 0x400000;
+	t.cpu = calloc(1, 1280 * 480);
+	be->ops->begin(be, &t);
+	be->ops->clear(be, GL_COLOR_BUFFER_BIT, 0xff202020, 1.f, 0, 0, 320, 480);
+	memset(&s, 0, sizeof(s));
+	s.flags = BE_COLOR_WRITE | BE_SMOOTH;
+	s.depth_func = 7;
+	s.blend_src = 1;
+	be->ops->state(be, &s);
+	be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
+	be->ops->end(be);
+	CHECK(host_ta_submits == 1, "one submit");
+	CHECK(host_ta_last.width == 320 && host_ta_last.height == 480 && host_ta_last.stride == 1280 &&
+	      host_ta_last.dst_gpu == 0x400000 && host_ta_last.flags == 0, "frame geometry/flags %#x", host_ta_last.flags);
+	CHECK(host_ta_count > 20 && host_ta_words[host_ta_count - 1] == 0xf0000000, "terminated");
+	CHECK(host_ta_words[0] == 0x10000010 && host_ta_words[1] == 0, "region clip control first");
+	/* preamble: PRN739 triangle */
+	CHECK(host_ta_words[2] == 0x10000073 && host_ta_words[3] == 0x22200e00 && host_ta_words[8] == 0x78020000 &&
+	      host_ta_words[9] == 0xb00e4000, "PRN739 state + list header");
+	/* the clear: flat ISP 0x22200e80, full-screen strip (0,0) (640,0) (0,960) */
+	i = find_word(0x22200e80, 0);
+	CHECK(i > 0 && host_ta_words[i - 1] == 0x10000063 && host_ta_words[i + 1] == 0xe0000000 &&
+	      host_ta_words[i + 2] == 0x503 && host_ta_words[i + 3] == 0 && host_ta_words[i + 4] == 0x48000000 &&
+	      host_ta_words[i + 5] == 0xb00e4000, "clear state block + strip header (%d)", i);
+	CHECK(host_ta_words[i + 6] == 0 && host_ta_words[i + 7] == fb(0) && host_ta_words[i + 8] == fb(0) &&
+	      host_ta_words[i + 10] == 0xff202020 && host_ta_words[i + 12] == fb(640) && host_ta_words[i + 18] == fb(960) &&
+	      host_ta_words[i + 21] == 3, "clear triangle");
+	/* the triangle: Gouraud ISP 0x22600e80 (no depth buffer: always, no z write), list header, 3 vertices, 3 */
+	k = find_word(0x22600e80, i);
+	CHECK(k > 0 && host_ta_words[k - 1] == 0x10000063 && host_ta_words[k + 1] == 0xe0000000 &&
+	      host_ta_words[k + 2] == 0x503 && host_ta_words[k + 3] == 0, "triangle state block (%d)", k);
+	CHECK(host_ta_words[k + 4] == 0x78020000 && host_ta_words[k + 5] == 0xb00e4000, "list header %08x", host_ta_words[k + 4]);
+	CHECK(host_ta_words[k + 6] == 0 && host_ta_words[k + 7] == fb(160) && host_ta_words[k + 8] == fb(60) &&
+	      host_ta_words[k + 9] == fb(0.5f) && host_ta_words[k + 10] == 0xff0000ff, "vertex 0");
+	CHECK(host_ta_words[k + 16] == 0 && host_ta_words[k + 21] == 3 && host_ta_words[k + 22] == 0xf0000000,
+	      "three vertices, end block, terminate");
+	free(t.cpu);
+
+	/* with a depth buffer: depth clear object, depth func/mask in the ISP, DEPTH flag; blend + alpha + texture words */
+	{
+		struct gl_texture tex;
+
+		memset(&tex, 0, sizeof(tex));
+		tex.w = tex.h = tex.sw = tex.sh = 64; tex.lw = tex.lh = 6;
+		tex.fmt = BE_TEX_ARGB8888; tex.texclass = BE_TEXCLASS_RGBA;
+		tex.min_filter = GL_LINEAR; tex.mag_filter = GL_LINEAR;
+		tex.wrap_s = GL_CLAMP_TO_EDGE; tex.wrap_t = GL_REPEAT;
+		tex.levels = 1;
+		CHECK(be->ops->tex_alloc(be, &tex) == 0, "tex alloc");
+		memset(&t, 0, sizeof(t));
+		t.width = 320; t.height = 480; t.stride = 1280; t.gpu = 0x400000; t.depth_gpu = 0x900000; t.depth_cpu = (void *)1;
+		be->ops->begin(be, &t);
+		be->ops->clear(be, GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, 0xff000000, 1.f, 0, 0, 320, 480);
+		s.flags = BE_COLOR_WRITE | BE_SMOOTH | BE_DEPTH_TEST | BE_DEPTH_WRITE | BE_BLEND | BE_ALPHA_TEST | BE_TEXTURE;
+		s.depth_func = 1;	/* LESS */
+		s.blend_src = 4;	/* SRC_ALPHA */
+		s.blend_dst = 5;	/* ONE_MINUS_SRC_ALPHA */
+		s.alpha_func = 4;	/* GREATER */
+		s.alpha_ref = 128;
+		s.tex = &tex;
+		s.tex_env = 0;
+		be->ops->state(be, &s);
+		be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
+		be->ops->end(be);
+		CHECK(host_ta_last.flags == 0x40 && host_ta_last.depth_gpu == 0x900000, "MBX_TA_DEPTH, depth address (flags %#x)", host_ta_last.flags);
+		i = find_word(0x22200e00, 24);	/* (after the PRN739 preamble, which uses the same ISP word) */
+		CHECK(i > 0 && host_ta_words[i + 9] == fb(1.f), "colour+depth clear with z = 1.0 (%d)", i);
+		/* ISP: src 4<<29 | dst 5<<26 | 0x2000000 blend | 0x4000 punch-through (alpha test) | 0x600000 | 1 pass << 17 | LESS<<9 */
+		k = find_word(0x10000067, i);
+		CHECK(k > 0, "textured state block");
+		CHECK(host_ta_words[k + 1] == (4u << 29 | 5u << 26 | 0x2000000 | 0x600000 | 1u << 17 | 0x4000 | 1u << 9),
+		      "ISP %08x", host_ta_words[k + 1]);
+		CHECK(host_ta_words[k + 2] == (4u << 29 | 128u << 21), "TSP alpha test %08x", host_ta_words[k + 2]);
+		/* tex word 1: clamp S (2<<30), repeat T, 64x64 -> 3<<24 | 3<<20, ARGB8888 0x18000 */
+		CHECK(host_ta_words[k + 3] == (2u << 30 | 3u << 24 | 3u << 20 | 0x18000), "tex word 1 %08x", host_ta_words[k + 3]);
+		/* word 2: bilinear 0x80000000 | levels 7<<25 | stride 64/16 << 18 | addr >> 7 */
+		CHECK(host_ta_words[k + 4] == (0x80000000u | 7u << 25 | (64u & 0x7f0) << 14 | tex.gpu >> 7), "tex word 2 %08x", host_ta_words[k + 4]);
+		CHECK(host_ta_words[k + 5] == 0x86084610, "combine word (RGBA modulate) %08x", host_ta_words[k + 5]);
+		CHECK(host_ta_words[k + 6] == 0x2503, "format xyz+colour+uv");
+		CHECK(host_ta_words[k + 8] == 0x78020000 && host_ta_words[k + 16] == 0 && host_ta_words[k + 23] == 0,
+		      "7-word vertices");
+		be->ops->tex_free(be, &tex);
+	}
+	/* lines, points, scissor mask rects, culling bits */
+	{
+		memset(&t, 0, sizeof(t));
+		t.width = 320; t.height = 480; t.stride = 1280; t.gpu = 0x400000;
+		be->ops->begin(be, &t);
+		s.flags = BE_COLOR_WRITE | BE_SMOOTH | BE_CULL_CW;
+		s.depth_func = 7; s.blend_src = 1; s.blend_dst = 0; s.tex = NULL;
+		s.scissor_x = 10; s.scissor_y = 20; s.scissor_w = 100; s.scissor_h = 200;
+		be->ops->state(be, &s);
+		be->ops->draw(be, BE_LINES, v, 2, 4.f);
+		be->ops->draw(be, BE_POINTS, v, 1, 6.f);
+		be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
+		be->ops->end(be);
+		i = find_word(0x22206f80, 0);	/* mask clear rect (full screen) */
+		CHECK(i > 0 && host_ta_words[i + 3] == 3 && host_ta_words[i + 5] == 0x48000000, "mask clear rect (%d)", i);
+		k = find_word(0x22207f80, i);	/* mask enable rect */
+		CHECK(k > 0 && host_ta_words[k + 7] == 0 && host_ta_words[k + 8] == fb(10) && host_ta_words[k + 9] == fb(20) &&
+		      host_ta_words[k + 10] == fb(1.f) && host_ta_words[k + 20] == fb(110) && host_ta_words[k + 21] == fb(220), "mask enable rect (%d)", k);
+		i = find_word(0x68020000, k);
+		CHECK(i > 0 && host_ta_words[i + 1] == fb(2.f) && host_ta_words[i + 2] == 0xb00e4000 && host_ta_words[i + 13] == 3, "line block (%d)", i);
+		k = find_word(0xe8020000, i);
+		CHECK(k > 0 && host_ta_words[k + 1] == fb(3.f) && host_ta_words[k + 8] == 3, "point block (%d)", k);
+		i = find_word(0x780a0000, k);
+		CHECK(i > 0, "list header with the CW cull bit");
+	}
+	be->ops->destroy(be);
+}
+
+int main(void)
+{
+	test_matrix();
+	test_clear_and_triangle();
+	test_depth();
+	test_clipping();
+	test_scissor_and_viewport();
+	test_cull();
+	test_lighting();
+	test_texture();
+	test_blend_alpha_fog();
+	test_lines_points();
+	test_vbo_elements();
+	test_errors_and_gets();
+	test_ta_stream();
+	printf("%d checks, %d failures\n", checks, failures);
+	return failures != 0;
+}

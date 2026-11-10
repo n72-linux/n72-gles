@@ -135,13 +135,11 @@ int gl_begin_frame(struct gl_context *c)
 
 void gl_end_frame(struct gl_context *c, int wait)
 {
+	(void)wait;		/* MBX_IOC_TA_FRAME is synchronous: end() always waits */
 	if (!c->frame_open)
 		return;
 	gl_draw_flush_out(c);
-	if (wait)
-		c->be->ops->end(c->be);
-	else
-		c->be->ops->end(c->be);
+	c->be->ops->end(c->be);
 	c->frame_open = 0;
 }
 
@@ -499,7 +497,11 @@ GL_API void GL_APIENTRY glPointSize(GLfloat s)
 
 GL_API void GL_APIENTRY glPointParameterf(GLenum pname, GLfloat v)
 {
-	glPointParameterfv(pname, &v);
+	float f[3] = { v, 0.f, 0.f };
+
+	if (pname == GL_POINT_DISTANCE_ATTENUATION)
+		GL_ERR(GL_INVALID_ENUM);
+	glPointParameterfv(pname, f);
 }
 
 GL_API void GL_APIENTRY glPointParameterfv(GLenum pname, const GLfloat *v)

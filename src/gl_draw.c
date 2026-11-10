@@ -448,7 +448,10 @@ static inline float tri_area(const struct be_vertex *a, const struct be_vertex *
 	return (b->x - a->x) * (cc->y - a->y) - (cc->x - a->x) * (b->y - a->y);
 }
 
-/* area > 0 in y-down space means clockwise on screen = counter-clockwise in GL window space */
+/*
+ * tri_area is computed in the target's y-down space; flipping y negates it,
+ * so area < 0 here means counter-clockwise in GL window space (y up).
+ */
 static inline int cull_test(const struct draw_env *e, float area)
 {
 	int ccw_gl;
@@ -457,7 +460,7 @@ static inline int cull_test(const struct draw_env *e, float area)
 		return 0;
 	if (e->cull == GL_FRONT_AND_BACK)
 		return 1;
-	ccw_gl = area > 0.f;
+	ccw_gl = area < 0.f;
 	{
 		int is_front = e->front_ccw ? ccw_gl : !ccw_gl;
 

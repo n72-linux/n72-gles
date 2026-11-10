@@ -675,7 +675,7 @@ GL_API void GL_APIENTRY glTexParameterxv(GLenum target, GLenum pname, const GLfi
 
 GL_API void GL_APIENTRY glGetTexParameterfv(GLenum target, GLenum pname, GLfloat *v)
 {
-	GLint i;
+	GLint i = 0;
 
 	glGetTexParameteriv(target, pname, &i);
 	v[0] = (GLfloat)i;
@@ -700,7 +700,7 @@ GL_API void GL_APIENTRY glGetTexParameteriv(GLenum target, GLenum pname, GLint *
 
 GL_API void GL_APIENTRY glGetTexParameterxv(GLenum target, GLenum pname, GLfixed *v)
 {
-	GLint i;
+	GLint i = 0;
 
 	glGetTexParameteriv(target, pname, &i);
 	v[0] = i;
