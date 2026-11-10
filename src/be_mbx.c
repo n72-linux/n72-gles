@@ -87,7 +87,7 @@ struct mbx_backend {
 	int opt_preamble, opt_discard, opt_dither, opt_twiddle, opt_mipmap, opt_block_tris, opt_verbose;
 	int opt_blend_type, opt_xyzw, opt_clkgate;
 	int opt_blend_mode;	/* 0 translucent object (GL), 1 punch-through object, 2 destination as a texture (MBX2D style) */
-	int opt_blend_scene;	/* with a depth buffer: 0 same scene, 1 own scene (DEPTH_LOAD), 2 own scene without the depth buffer */
+	int opt_blend_scene;	/* with a depth buffer: 0 same scene (default), 1 own scene (DEPTH_LOAD), 2 own scene without the depth buffer */
 	int opt_depth_load, opt_no_depth_clear;
 	uint32_t opt_taflags;
 	int blend_scene;	/* the open scene holds blended objects only (opt_blend_scene 2: rendered without depth) */
@@ -861,7 +861,13 @@ struct backend *be_mbx_create(int fd)
 	{
 		const char *e = getenv("N72_GLES_BLEND_SCENE");
 
-		m->opt_blend_scene = !e || !strcmp(e, "nodepth") ? 2 : !strcmp(e, "load") ? 1 : 0;
+		/*
+		 * Default: blended draws share the scene and its depth buffer
+		 * (es1blendz: every depth function, depth writes on and off,
+		 * plain, RGBA- and A8-textured, matches GL). "nodepth" / "load"
+		 * keep the old workarounds for comparison.
+		 */
+		m->opt_blend_scene = e && !strcmp(e, "nodepth") ? 2 : e && !strcmp(e, "load") ? 1 : 0;
 	}
 	m->opt_depth_load = env_int("N72_GLES_DEPTH_LOAD", 0);
 	m->opt_no_depth_clear = env_int("N72_GLES_NO_DEPTH_CLEAR", 0);

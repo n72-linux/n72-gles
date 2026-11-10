@@ -32,7 +32,7 @@ EGL_SRCS   = src/egl.c
 ARM_SRCS   = $(GL_SRCS) $(BE_MBX) $(BE_SW) $(EGL_SRCS) src/egl_plat_mbx.c src/present_flip.c src/present_kms.c src/present_mem.c
 HOST_SRCS  = $(GL_SRCS) $(BE_SW) src/be_mbx.c host/mbxmem_host.c $(EGL_SRCS) src/egl_plat_host.c src/present_mem.c
 
-DEMOS      = es1tri es1cube es1gears es1pixmap
+DEMOS      = es1tri es1cube es1gears es1pixmap es1blendz
 ARM_OBJS   = $(patsubst src/%.c,build/arm/%.o,$(ARM_SRCS))
 HOST_OBJS  = $(patsubst %.c,build/host/%.o,$(HOST_SRCS))
 
