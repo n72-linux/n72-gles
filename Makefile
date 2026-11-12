@@ -1,6 +1,6 @@
 # n72-gles: OpenGL ES 1.1 + EGL for the iPod touch 2G's MBX Lite.
 #
-#   make            cross-build (armel) in the n72-build container: build/libGLESv1_CM.a,
+#   make            cross-build (Alpine armhf: ARMv6, VFP, hard float, musl) in the n72-alpine container: build/libGLESv1_CM.a,
 #                   build/libEGL.a, the shared build/libn72gles.so.1 (installed as
 #                   libEGL.so.1 and libGLESv1_CM.so.1) and the demos in bin/
 #   make install DESTDIR=dir PREFIX=/usr
@@ -12,19 +12,19 @@
 #
 # Cross flags follow n72-ui/build.sh. The kernel's uapi headers (apple-mbx.h,
 # drm/apple_mbx_drm.h) come from the kernel build's `make headers` output,
-# ../linux-build-n72/usr/include (KHDR), with ../linux-s5l87xx/include/uapi
+# ../linux-build-alpine/usr/include (KHDR), with ../linux-s5l87xx/include/uapi
 # as a fallback (-idirafter).
 
 WORK      ?= $(abspath ..)
 UAPI      ?= $(WORK)/linux-s5l87xx/include/uapi
-KHDR      ?= $(WORK)/linux-build-n72/usr/include
-CROSS     ?= arm-linux-gnueabi-
+KHDR      ?= $(WORK)/linux-build-alpine/usr/include
+CROSS     ?= armv6-alpine-linux-musleabihf-
 CC_ARM     = $(CROSS)gcc
 AR_ARM     = $(CROSS)ar
 STRIP_ARM  = $(CROSS)strip
 HOSTCC    ?= cc
 
-ARMFLAGS   = -O2 -mcpu=arm1176jzf-s -mfpu=vfp -mfloat-abi=softfp -ffunction-sections -fdata-sections \
+ARMFLAGS   = -O2 -mcpu=arm1176jzf-s -mfpu=vfpv2 -mfloat-abi=hard -ffunction-sections -fdata-sections \
              -Wall -Wextra -Wno-unused-parameter -std=gnu11 -Iinclude -Isrc -idirafter $(KHDR) -idirafter $(UAPI)
 HOSTFLAGS  = -O2 -g -Wall -Wextra -Wno-unused-parameter -std=gnu11 -Iinclude -Isrc -Ihost \
              -idirafter $(UAPI) -DN72_HOST
@@ -121,7 +121,7 @@ test: build/host/bin/n72gles_test
 	./build/host/bin/n72gles_test
 
 docker:
-	docker run --rm -v $(WORK):/work -w /work/n72-gles n72-build make
+	docker run --rm -v $(WORK):/work -w /work/n72-gles n72-alpine make
 
 clean:
 	rm -rf build bin
