@@ -1071,6 +1071,46 @@ static void test_fbo(void)
 	teardown();
 }
 
+/* EXT_texture_format_BGRA8888: B, G, R, A bytes sample as the right colour. */
+static void test_bgra(void)
+{
+	GLuint tex;
+	uint8_t img[8 * 8 * 4];
+	int i;
+
+	printf("BGRA textures\n");
+	setup(0);
+	for (i = 0; i < 64; i++) {
+		img[i * 4 + 0] = 200;	/* B */
+		img[i * 4 + 1] = 100;	/* G */
+		img[i * 4 + 2] = 10;	/* R */
+		img[i * 4 + 3] = 255;
+	}
+	glGenTextures(1, &tex);
+	glBindTexture(GL_TEXTURE_2D, tex);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_BGRA_EXT, 8, 8, 0, GL_BGRA_EXT, GL_UNSIGNED_BYTE, img);
+	CHECK(glGetError() == GL_NO_ERROR, "BGRA upload accepted");
+	ortho_pixels();
+	{
+		GLfloat vtx[] = { 0, 0, 64, 0, 64, 64, 0, 64 };
+		GLfloat tc[] = { 0, 0, 1, 0, 1, 1, 0, 1 };
+
+		glEnable(GL_TEXTURE_2D);
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+		glEnableClientState(GL_VERTEX_ARRAY);
+		glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+		glVertexPointer(2, GL_FLOAT, 0, vtx);
+		glTexCoordPointer(2, GL_FLOAT, 0, tc);
+		glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+		glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+		glDisable(GL_TEXTURE_2D);
+	}
+	CHECK(near_rgb(pixel(32, 32), 10, 100, 200, 1), "BGRA texel colour %08x", pixel(32, 32));
+	glDeleteTextures(1, &tex);
+	teardown();
+}
+
 int main(void)
 {
 	test_pixmap();
@@ -1087,6 +1127,7 @@ int main(void)
 	test_vbo_elements();
 	test_errors_and_gets();
 	test_fbo();
+	test_bgra();
 	test_ta_stream();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures != 0;

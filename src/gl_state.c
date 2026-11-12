@@ -301,7 +301,8 @@ GL_API const GLubyte *GL_APIENTRY glGetString(GLenum name)
 	case GL_RENDERER: return (const GLubyte *)(gl_cur->be ? gl_cur->be->ops->name : "none");
 	case GL_VERSION: return (const GLubyte *)"OpenGL ES-CM 1.1";
 	case GL_EXTENSIONS: return (const GLubyte *)"GL_OES_read_format GL_OES_point_size_array "
-						"GL_OES_framebuffer_object GL_OES_rgb8_rgba8 GL_OES_depth24";
+						"GL_OES_framebuffer_object GL_OES_rgb8_rgba8 GL_OES_depth24 "
+						"GL_EXT_texture_format_BGRA8888";
 	default: GL_ERR_RET(GL_INVALID_ENUM, NULL);
 	}
 }

@@ -211,6 +211,7 @@ static int format_of(GLenum format, GLenum type, enum be_texfmt *out)
 	case GL_UNSIGNED_BYTE:
 		switch (format) {
 		case GL_RGBA: case GL_RGB: *out = BE_TEX_ARGB8888; return 0;
+		case GL_BGRA_EXT: *out = BE_TEX_ARGB8888; return 0;	/* EXT_texture_format_BGRA8888 */
 		case GL_LUMINANCE: *out = BE_TEX_L8; return 0;
 		case GL_ALPHA: *out = BE_TEX_A8; return 0;
 		case GL_LUMINANCE_ALPHA: *out = BE_TEX_LA88; return 0;
@@ -235,7 +236,7 @@ static int gl_pixel_size(GLenum format, GLenum type)
 	if (type != GL_UNSIGNED_BYTE)
 		return 2;
 	switch (format) {
-	case GL_RGBA: return 4;
+	case GL_RGBA: case GL_BGRA_EXT: return 4;
 	case GL_RGB: return 3;
 	case GL_LUMINANCE_ALPHA: return 2;
 	default: return 1;
@@ -249,6 +250,7 @@ static inline uint32_t read_gl_pixel(GLenum format, GLenum type, const uint8_t *
 	case GL_UNSIGNED_BYTE:
 		switch (format) {
 		case GL_RGBA: return (uint32_t)p[3] << 24 | (uint32_t)p[2] << 16 | (uint32_t)p[1] << 8 | p[0];
+		case GL_BGRA_EXT: return (uint32_t)p[3] << 24 | (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2];
 		case GL_RGB: return 0xff000000u | (uint32_t)p[2] << 16 | (uint32_t)p[1] << 8 | p[0];
 		case GL_LUMINANCE: return 0xff000000u | (uint32_t)p[0] << 16 | (uint32_t)p[0] << 8 | p[0];
 		case GL_ALPHA: return (uint32_t)p[0] << 24 | 0xffffffu;
