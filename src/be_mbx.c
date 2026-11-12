@@ -308,7 +308,7 @@ static int mbx_tex_alloc(struct backend *b, struct gl_texture *t)
 {
 	struct mbx_backend *m = (struct mbx_backend *)b;
 	struct mbx_buf buf;
-	int twiddled = m->opt_twiddle, i, ww, hh;
+	int twiddled = m->opt_twiddle && !t->rt, i, ww, hh;
 	uint32_t off = 0, bpp = pixfmt_bpp(t->fmt);
 
 	if (t->levels > 1 && (!m->opt_mipmap || !twiddled))
@@ -320,7 +320,8 @@ static int mbx_tex_alloc(struct backend *b, struct gl_texture *t)
 		hh = hh > 1 ? hh / 2 : 1;
 	}
 	t->store_size = off;
-	if (mbx_alloc(m->fd, (off + 4095) & ~4095u, MBX_ALLOC_CACHED, &buf))
+	/* render targets (FBO attachments) uncached: the CPU reads what the GPU wrote */
+	if (mbx_alloc(m->fd, (off + 4095) & ~4095u, t->rt ? 0 : MBX_ALLOC_CACHED, &buf))
 		return -1;
 	t->store = buf.cpu;
 	t->gpu = buf.gpu;
@@ -334,7 +335,7 @@ static void mbx_tex_free(struct backend *b, struct gl_texture *t)
 {
 	struct mbx_backend *m = (struct mbx_backend *)b;
 	struct mbx_buf buf = { .cpu = t->store, .gpu = t->gpu, .handle = t->handle,
-			       .size = (t->store_size + 4095) & ~4095u, .cached = 1 };
+			       .size = (t->store_size + 4095) & ~4095u, .cached = !t->rt };
 
 	if (b->frame_open && t->used_frame == b->frame_id)
 		b->ops->flush(b);
@@ -346,7 +347,7 @@ static void mbx_tex_dirty(struct backend *b, struct gl_texture *t)
 {
 	struct mbx_backend *m = (struct mbx_backend *)b;
 	struct mbx_buf buf = { .cpu = t->store, .gpu = t->gpu, .handle = t->handle,
-			       .size = t->store_size, .cached = 1 };
+			       .size = t->store_size, .cached = !t->rt };
 
 	mbx_clean(m->fd, &buf, 0, t->store_size);
 }

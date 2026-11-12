@@ -12,6 +12,9 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#ifndef GL_GLEXT_PROTOTYPES
+#define GL_GLEXT_PROTOTYPES 1	/* the OES functions this library implements */
+#endif
 #include <GLES/gl.h>
 #include <GLES/glext.h>
 
@@ -22,6 +25,7 @@
 #define GLES_PROJ_STACK		2
 #define GLES_TEX_STACK		2
 #define GLES_MAX_TEX_SIZE	1024
+#define GLES_MAX_RB_SIZE	1024
 #define GLES_MAX_VIEWPORT	1024
 
 /* ------------------------------------------------------------- vectors */
@@ -99,6 +103,7 @@ struct be_target {
 	uint32_t width, height, stride;	/* stride in bytes */
 	void *depth_cpu;	/* NULL: no depth buffer */
 	uint32_t depth_gpu, depth_handle, depth_size;
+	int y_up;		/* framebuffer objects: row 0 is the bottom (GL order), not the top */
 };
 
 struct backend;
@@ -156,6 +161,7 @@ struct gl_texture {
 	uint32_t level_off[11];		/* byte offset of each level */
 	uint32_t gpu, handle;		/* MBX */
 	int twiddled;
+	int rt;				/* attached to a framebuffer object: linear ARGB8888, uncached */
 	uint32_t used_frame;		/* backend frame number that last referenced it */
 	int dirty;
 	struct gl_texture *next;	/* hash chain */
@@ -199,13 +205,50 @@ struct gl_material {
 	float shininess;
 };
 
+/* ------------------------------------------- framebuffer objects (OES) */
+
+/* Render target memory, provided by EGL (the display's platform layer). */
+struct gl_rt_ops {
+	int (*color_alloc)(void *opaque, struct be_target *t, uint32_t w, uint32_t h);
+	void (*color_free)(void *opaque, struct be_target *t);
+	int (*depth_alloc)(void *opaque, struct be_target *t);	/* for t->width x t->height */
+	void (*depth_free)(void *opaque, struct be_target *t);
+};
+
+struct gl_renderbuffer {
+	GLuint name;
+	GLenum format;			/* 0 until RenderbufferStorage */
+	int w, h;
+	struct be_target store;		/* colour: cpu/gpu/handle/stride; depth: depth_* */
+	struct gl_renderbuffer *next;
+};
+
+struct gl_framebuffer {
+	GLuint name;
+	GLuint color_rb, color_tex, depth_rb;	/* attachments (0 = none) */
+	int color_level;
+	struct be_target target;	/* composed from the attachments when complete */
+	GLenum status;			/* GL_FRAMEBUFFER_COMPLETE_OES or why not */
+	int dirty;			/* attachments changed: recompose */
+	struct gl_framebuffer *next;
+};
+
 /* ---------------------------------------------------------- the context */
 
 struct gl_context {
 	GLenum error;
 	struct backend *be;
-	struct be_target *target;	/* current draw surface's target (owned by EGL) */
+	struct be_target *target;	/* where drawing goes: the bound framebuffer object's or win_target */
+	struct be_target *win_target;	/* current draw surface's target (owned by EGL) */
 	int frame_open;
+
+	/* framebuffer objects */
+	const struct gl_rt_ops *rt_ops;
+	void *rt_opaque;
+	struct gl_renderbuffer *rb_hash[16];
+	struct gl_framebuffer *fb_hash[16];
+	GLuint next_rb_name, next_fb_name, bound_rb;
+	struct gl_framebuffer *bound_fb;	/* NULL: the window system's framebuffer */
 
 	/* matrices */
 	GLenum matrix_mode;
@@ -327,6 +370,15 @@ void gl_set_error(GLenum e);
 #define GL_ERR(e) do { gl_set_error(e); return; } while (0)
 #define GL_ERR_RET(e, v) do { gl_set_error(e); return (v); } while (0)
 void gl_context_init(struct gl_context *c);
+/* gl_fbo.c */
+void gl_set_window_target(struct gl_context *c, struct be_target *t);
+void gl_fbo_destroy_all(struct gl_context *c);
+void gl_fbo_texture_deleted(struct gl_context *c, struct gl_texture *t);
+void gl_fbo_texture_respecified(struct gl_context *c, struct gl_texture *t);	/* new storage */
+void gl_fbo_validate(struct gl_context *c);	/* recompose the bound FBO's target if needed */
+/* gl_texture.c */
+int gl_tex_make_rt(struct gl_context *c, struct gl_texture *t);
+void gl_tex_generate_mipmap(struct gl_context *c, struct gl_texture *t);
 void gl_context_destroy(struct gl_context *c);
 void gl_make_none_current(void);
 void gl_update_bstate(struct gl_context *c);

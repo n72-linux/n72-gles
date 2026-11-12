@@ -99,6 +99,7 @@ void gl_context_init(struct gl_context *c)
 
 void gl_context_destroy(struct gl_context *c)
 {
+	gl_fbo_destroy_all(c);
 	gl_tex_destroy_all(c);
 	gl_buffers_destroy_all(c);
 	free(c->xv);
@@ -107,15 +108,20 @@ void gl_context_destroy(struct gl_context *c)
 	c->out = NULL;
 }
 
-/* window transform: GL window y up -> target y down */
+/* window transform: GL window y up -> target y down (y up for framebuffer objects) */
 void gl_viewport_update(struct gl_context *c)
 {
 	float H = c->target ? (float)c->target->height : (float)c->vp_h;
 
 	c->vp_sx = c->vp_w * 0.5f;
 	c->vp_ox = c->vp_x + c->vp_w * 0.5f;
-	c->vp_sy = -c->vp_h * 0.5f;
-	c->vp_oy = H - (c->vp_y + c->vp_h * 0.5f);
+	if (c->target && c->target->y_up) {
+		c->vp_sy = c->vp_h * 0.5f;
+		c->vp_oy = c->vp_y + c->vp_h * 0.5f;
+	} else {
+		c->vp_sy = -c->vp_h * 0.5f;
+		c->vp_oy = H - (c->vp_y + c->vp_h * 0.5f);
+	}
 	c->vp_sz = (c->depth_far - c->depth_near) * 0.5f;
 	c->vp_oz = (c->depth_far + c->depth_near) * 0.5f;
 }
@@ -198,16 +204,18 @@ void gl_update_bstate(struct gl_context *c)
 		s->poly_offset = (int16_t)clampf(un, -32767.f, 32767.f);
 	}
 	if (c->opt_hw_cull && c->en_cull && c->cull_face != GL_FRONT_AND_BACK) {
-		/* GL front = CCW in GL window space = CW in the target's y-down space */
+		/* GL front = CCW in GL window space = CW in the target's y-down space
+		 * (and still CCW in a y-up framebuffer object) */
 		int cull_front = c->cull_face == GL_FRONT;
-		int front_is_cw_in_target = c->front_face == GL_CCW;
+		int y_up = c->target && c->target->y_up;
+		int front_is_cw_in_target = (c->front_face == GL_CCW) != y_up;
 		int cull_cw = cull_front ? front_is_cw_in_target : !front_is_cw_in_target;
 
 		s->flags |= cull_cw ? BE_CULL_CW : BE_CULL_CCW;
 	}
 	if (c->opt_hw_scissor && c->en_scissor && c->target) {
 		s->scissor_x = c->sc_x;
-		s->scissor_y = (int)c->target->height - (c->sc_y + c->sc_h);
+		s->scissor_y = c->target->y_up ? c->sc_y : (int)c->target->height - (c->sc_y + c->sc_h);
 		s->scissor_w = c->sc_w;
 		s->scissor_h = c->sc_h;
 	}
@@ -292,7 +300,8 @@ GL_API const GLubyte *GL_APIENTRY glGetString(GLenum name)
 	case GL_VENDOR: return (const GLubyte *)"n72-gles";
 	case GL_RENDERER: return (const GLubyte *)(gl_cur->be ? gl_cur->be->ops->name : "none");
 	case GL_VERSION: return (const GLubyte *)"OpenGL ES-CM 1.1";
-	case GL_EXTENSIONS: return (const GLubyte *)"GL_OES_read_format GL_OES_point_size_array";
+	case GL_EXTENSIONS: return (const GLubyte *)"GL_OES_read_format GL_OES_point_size_array "
+						"GL_OES_framebuffer_object GL_OES_rgb8_rgba8 GL_OES_depth24";
 	default: GL_ERR_RET(GL_INVALID_ENUM, NULL);
 	}
 }
@@ -336,7 +345,8 @@ GL_API void GL_APIENTRY glClear(GLbitfield mask)
 		if (x1 <= x0 || gy1 <= gy0)
 			return;
 		x = x0; w = x1 - x0;
-		y = h - gy1; h = gy1 - gy0;
+		y = c->target->y_up ? gy0 : h - gy1;
+		h = gy1 - gy0;
 	}
 	c->be->ops->clear(c->be, m, pack_abgr(c->clear_color[0], c->clear_color[1],
 					       c->clear_color[2], c->clear_color[3]),
@@ -701,6 +711,9 @@ static int get_float(struct gl_context *c, GLenum pname, float *v, int *is_int)
 	case GL_MAX_LIGHTS: v[0] = GLES_MAX_LIGHTS; return 1;
 	case GL_MAX_CLIP_PLANES: v[0] = GLES_MAX_CLIP_PLANES; return 1;
 	case GL_MAX_TEXTURE_SIZE: v[0] = GLES_MAX_TEX_SIZE; return 1;
+	case GL_MAX_RENDERBUFFER_SIZE_OES: v[0] = GLES_MAX_RB_SIZE; return 1;
+	case GL_FRAMEBUFFER_BINDING_OES: v[0] = c->bound_fb ? (GLint)c->bound_fb->name : 0; return 1;
+	case GL_RENDERBUFFER_BINDING_OES: v[0] = (GLint)c->bound_rb; return 1;
 	case GL_MAX_TEXTURE_UNITS: v[0] = GLES_MAX_TEX_UNITS; return 1;
 	case GL_MAX_VIEWPORT_DIMS: v[0] = GLES_MAX_VIEWPORT; v[1] = GLES_MAX_VIEWPORT; return 2;
 	case GL_SUBPIXEL_BITS: v[0] = 4; return 1;

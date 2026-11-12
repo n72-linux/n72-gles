@@ -673,7 +673,7 @@ int n72_egl_pixmap_retarget(void *surface, const struct n72_native_pixmap *p)
 		gl_end_frame(&s->ctx->gl, 1);
 	pixmap_target(s, p);
 	if (s->ctx) {
-		s->ctx->gl.target = &s->target;
+		gl_set_window_target(&s->ctx->gl, &s->target);
 		gl_viewport_update(&s->ctx->gl);
 		s->ctx->gl.state_dirty = 1;
 	}
@@ -770,6 +770,34 @@ EGLAPI EGLBoolean EGLAPIENTRY eglCopyBuffers(EGLDisplay d, EGLSurface s, EGLNati
 
 /* ------------------------------------------------------------ contexts */
 
+/* Render target memory for framebuffer objects (gl_fbo.c), from the platform. */
+static int rt_color_alloc(void *p, struct be_target *t, uint32_t w, uint32_t h)
+{
+	return egl_plat_target_alloc(p, t, w, h);
+}
+
+static void rt_color_free(void *p, struct be_target *t)
+{
+	egl_plat_target_free(p, t);
+}
+
+static int rt_depth_alloc(void *p, struct be_target *t)
+{
+	return egl_plat_depth_alloc(p, t);
+}
+
+static void rt_depth_free(void *p, struct be_target *t)
+{
+	egl_plat_depth_free(p, t);
+}
+
+static const struct gl_rt_ops egl_rt_ops = {
+	.color_alloc = rt_color_alloc,
+	.color_free = rt_color_free,
+	.depth_alloc = rt_depth_alloc,
+	.depth_free = rt_depth_free,
+};
+
 EGLAPI EGLContext EGLAPIENTRY eglCreateContext(EGLDisplay d, EGLConfig config, EGLContext share,
 					       const EGLint *attribs)
 {
@@ -804,6 +832,8 @@ EGLAPI EGLContext EGLAPIENTRY eglCreateContext(EGLDisplay d, EGLConfig config, E
 	c->dpy = dp;
 	c->cfg = cfg;
 	gl_context_init(&c->gl);
+	c->gl.rt_ops = &egl_rt_ops;	/* framebuffer object storage */
+	c->gl.rt_opaque = &dp->plat;
 	c->gl.be = dp->be;
 	return c;
 }
@@ -857,13 +887,13 @@ EGLAPI EGLBoolean EGLAPIENTRY eglMakeCurrent(EGLDisplay d, EGLSurface draw, EGLS
 			cur_ctx->draw->ctx = NULL;
 			cur_ctx->draw = NULL;
 		}
-		cur_ctx->gl.target = NULL;
+		gl_set_window_target(&cur_ctx->gl, NULL);
 	}
 	cur_ctx = c;
 	if (c) {
 		c->draw = s;
 		s->ctx = c;
-		c->gl.target = s->target.cpu ? &s->target : NULL;
+		gl_set_window_target(&c->gl, s->target.cpu ? &s->target : NULL);
 		gl_cur = &c->gl;
 		if (!c->ever_current) {
 			c->ever_current = 1;
@@ -975,6 +1005,15 @@ EGLAPI __eglMustCastToProperFunctionPointerType EGLAPIENTRY eglGetProcAddress(co
 		  (__eglMustCastToProperFunctionPointerType)eglCreatePlatformWindowSurface },
 		{ "eglCreatePlatformPixmapSurface",
 		  (__eglMustCastToProperFunctionPointerType)eglCreatePlatformPixmapSurface },
+		/* extension functions (also exported, for loaders that only ask EGL) */
+#define FN(f) { #f, (__eglMustCastToProperFunctionPointerType)f }
+		FN(glGenFramebuffersOES), FN(glDeleteFramebuffersOES), FN(glBindFramebufferOES),
+		FN(glIsFramebufferOES), FN(glCheckFramebufferStatusOES), FN(glFramebufferRenderbufferOES),
+		FN(glFramebufferTexture2DOES), FN(glGetFramebufferAttachmentParameterivOES),
+		FN(glGenRenderbuffersOES), FN(glDeleteRenderbuffersOES), FN(glBindRenderbufferOES),
+		FN(glIsRenderbufferOES), FN(glRenderbufferStorageOES), FN(glGetRenderbufferParameterivOES),
+		FN(glGenerateMipmapOES),
+#undef FN
 	};
 	unsigned int i;
 

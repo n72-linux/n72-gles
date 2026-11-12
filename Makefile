@@ -29,7 +29,7 @@ ARMFLAGS   = -O2 -mcpu=arm1176jzf-s -mfpu=vfpv2 -mfloat-abi=hard -ffunction-sect
 HOSTFLAGS  = -O2 -g -Wall -Wextra -Wno-unused-parameter -std=gnu11 -Iinclude -Isrc -Ihost \
              -idirafter $(UAPI) -DN72_HOST
 
-GL_SRCS    = src/gl_state.c src/gl_matrix.c src/gl_light.c src/gl_array.c src/gl_draw.c src/gl_texture.c
+GL_SRCS    = src/gl_state.c src/gl_matrix.c src/gl_light.c src/gl_array.c src/gl_draw.c src/gl_texture.c src/gl_fbo.c
 BE_MBX     = src/be_mbx.c src/mbxmem.c
 BE_SW      = src/be_sw.c
 EGL_SRCS   = src/egl.c

@@ -899,6 +899,178 @@ static void test_pixmap(void)
 	free(buf2);
 }
 
+/* GL_OES_framebuffer_object: renderbuffers, render-to-texture, orientation. */
+static void test_fbo(void)
+{
+	GLuint fb, rb[2], tex, tex2;
+	GLint v;
+	uint8_t px[4];
+
+	printf("framebuffer objects\n");
+	setup(1);
+	CHECK(strstr((const char *)glGetString(GL_EXTENSIONS), "GL_OES_framebuffer_object") != NULL,
+	      "extension advertised");
+	/* the window: grey */
+	glClearColor(0.25f, 0.25f, 0.25f, 1);
+	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+	/* colour + depth renderbuffers, 32 x 16 */
+	glGenFramebuffersOES(1, &fb);
+	glGenRenderbuffersOES(2, rb);
+	glBindFramebufferOES(GL_FRAMEBUFFER_OES, fb);
+	CHECK(glCheckFramebufferStatusOES(GL_FRAMEBUFFER_OES) == GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT_OES,
+	      "empty FBO is incomplete");
+	glBindRenderbufferOES(GL_RENDERBUFFER_OES, rb[0]);
+	glRenderbufferStorageOES(GL_RENDERBUFFER_OES, GL_RGBA8_OES, 32, 16);
+	glGetRenderbufferParameterivOES(GL_RENDERBUFFER_OES, GL_RENDERBUFFER_WIDTH_OES, &v);
+	CHECK(v == 32, "renderbuffer width %d", v);
+	glFramebufferRenderbufferOES(GL_FRAMEBUFFER_OES, GL_COLOR_ATTACHMENT0_OES, GL_RENDERBUFFER_OES, rb[0]);
+	glBindRenderbufferOES(GL_RENDERBUFFER_OES, rb[1]);
+	glRenderbufferStorageOES(GL_RENDERBUFFER_OES, GL_DEPTH_COMPONENT16_OES, 32, 8);
+	glFramebufferRenderbufferOES(GL_FRAMEBUFFER_OES, GL_DEPTH_ATTACHMENT_OES, GL_RENDERBUFFER_OES, rb[1]);
+	CHECK(glCheckFramebufferStatusOES(GL_FRAMEBUFFER_OES) == GL_FRAMEBUFFER_INCOMPLETE_DIMENSIONS_OES,
+	      "depth of another size: incomplete dimensions");
+	glRenderbufferStorageOES(GL_RENDERBUFFER_OES, GL_DEPTH_COMPONENT16_OES, 32, 16);
+	CHECK(glCheckFramebufferStatusOES(GL_FRAMEBUFFER_OES) == GL_FRAMEBUFFER_COMPLETE_OES, "complete");
+	glGetIntegerv(GL_FRAMEBUFFER_BINDING_OES, &v);
+	CHECK(v == (GLint)fb, "framebuffer binding %d", v);
+	glGetFramebufferAttachmentParameterivOES(GL_FRAMEBUFFER_OES, GL_COLOR_ATTACHMENT0_OES,
+						 GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE_OES, &v);
+	CHECK(v == GL_RENDERBUFFER_OES, "colour attachment type %#x", v);
+	glGetIntegerv(GL_DEPTH_BITS, &v);
+	CHECK(v > 0, "FBO has depth bits");
+
+	glViewport(0, 0, 32, 16);
+	glMatrixMode(GL_PROJECTION);
+	glLoadIdentity();
+	glOrthof(0, 32, 0, 16, -1, 1);
+	glMatrixMode(GL_MODELVIEW);
+	glLoadIdentity();
+	glClearColor(1, 0, 0, 1);
+	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+	glColor4f(0, 1, 0, 1);
+	draw_quad(0, 0, 8, 4, 0);		/* bottom-left in GL terms */
+	CHECK(near_rgb(pixel(2, 1), 0, 255, 0, 1), "FBO: drawn quad at the bottom-left %08x", pixel(2, 1));
+	CHECK(near_rgb(pixel(20, 12), 255, 0, 0, 1), "FBO: clear colour elsewhere %08x", pixel(20, 12));
+	/* row order: glReadPixels row 0 is the bottom */
+	glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+	CHECK(px[1] == 255 && px[0] == 0, "FBO bottom row is GL row 0");
+	/* depth works in the FBO: nearer red, farther blue drawn after */
+	glEnable(GL_DEPTH_TEST);
+	glDepthFunc(GL_LESS);
+	glColor4f(1, 0, 1, 1);
+	draw_quad(16, 0, 32, 16, 0.5f);		/* glOrthof(.., -1, 1): eye z +0.5 is nearer */
+	glColor4f(0, 0, 1, 1);
+	draw_quad(16, 0, 32, 16, -0.5f);
+	CHECK(near_rgb(pixel(24, 8), 255, 0, 255, 1), "FBO depth test keeps the nearer %08x", pixel(24, 8));
+	glDisable(GL_DEPTH_TEST);
+	/* culling: CCW in GL is front; cull back keeps it */
+	glEnable(GL_CULL_FACE);
+	glCullFace(GL_BACK);
+	glColor4f(1, 1, 0, 1);
+	draw_quad(8, 8, 16, 16, 0);		/* CCW */
+	CHECK(near_rgb(pixel(12, 12), 255, 255, 0, 1), "FBO: a front face survives back culling %08x",
+	      pixel(12, 12));
+	glDisable(GL_CULL_FACE);
+	/* scissored clear lands on GL rows */
+	glEnable(GL_SCISSOR_TEST);
+	glScissor(0, 12, 4, 4);
+	glClearColor(0, 1, 1, 1);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glDisable(GL_SCISSOR_TEST);
+	CHECK(near_rgb(pixel(1, 14), 0, 255, 255, 1) && near_rgb(pixel(1, 2), 0, 255, 0, 1),
+	      "FBO: scissored clear at the top-left only %08x %08x", pixel(1, 14), pixel(1, 2));
+
+	/* touchHLE's present: copy the FBO into a texture, draw it in the window */
+	glGenTextures(1, &tex);
+	glBindTexture(GL_TEXTURE_2D, tex);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 0, 0, 32, 16, 0);
+	CHECK(glGetError() == GL_NO_ERROR, "copy from the FBO");
+
+	/* back to the window: its contents are untouched */
+	glBindFramebufferOES(GL_FRAMEBUFFER_OES, 0);
+	glViewport(0, 0, W, H);
+	ortho_pixels();
+	CHECK(near_rgb(pixel(40, 40), 64, 64, 64, 1), "window untouched by FBO drawing %08x", pixel(40, 40));
+	{
+		GLfloat vtx[] = { 0, 0, 64, 0, 64, 32, 0, 32 };
+		GLfloat tc[] = { 0, 0, 1, 0, 1, 1, 0, 1 };
+
+		glEnable(GL_TEXTURE_2D);
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+		glEnableClientState(GL_VERTEX_ARRAY);
+		glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+		glVertexPointer(2, GL_FLOAT, 0, vtx);
+		glTexCoordPointer(2, GL_FLOAT, 0, tc);
+		glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+		glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+		glDisable(GL_TEXTURE_2D);
+	}
+	CHECK(near_rgb(pixel(4, 2), 0, 255, 0, 1), "copied FBO image upright: green bottom-left %08x", pixel(4, 2));
+	CHECK(near_rgb(pixel(2, 29), 0, 255, 255, 1), "copied FBO image upright: cyan top-left %08x", pixel(2, 29));
+	CHECK(near_rgb(pixel(40, 8), 255, 0, 0, 1) || near_rgb(pixel(40, 8), 255, 0, 255, 1),
+	      "copied FBO image: right half %08x", pixel(40, 8));
+
+	/* render to texture */
+	glGenTextures(1, &tex2);
+	glBindTexture(GL_TEXTURE_2D, tex2);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 16, 16, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, NULL);
+	glBindFramebufferOES(GL_FRAMEBUFFER_OES, fb);
+	glFramebufferTexture2DOES(GL_FRAMEBUFFER_OES, GL_COLOR_ATTACHMENT0_OES, GL_TEXTURE_2D, tex2, 0);
+	glFramebufferRenderbufferOES(GL_FRAMEBUFFER_OES, GL_DEPTH_ATTACHMENT_OES, GL_RENDERBUFFER_OES, 0);
+	CHECK(glCheckFramebufferStatusOES(GL_FRAMEBUFFER_OES) == GL_FRAMEBUFFER_COMPLETE_OES,
+	      "texture attachment complete (565 texture re-laid-out)");
+	glViewport(0, 0, 16, 16);
+	glMatrixMode(GL_PROJECTION);
+	glLoadIdentity();
+	glOrthof(0, 16, 0, 16, -1, 1);
+	glMatrixMode(GL_MODELVIEW);
+	glClearColor(0, 0, 1, 1);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glColor4f(1, 1, 1, 1);
+	draw_quad(0, 0, 8, 8, 0);		/* white bottom-left quarter */
+	glBindFramebufferOES(GL_FRAMEBUFFER_OES, 0);
+	glViewport(0, 0, W, H);
+	ortho_pixels();
+	glBindTexture(GL_TEXTURE_2D, tex2);
+	draw_quad(0, 0, 0, 0, 0);		/* (nothing) */
+	{
+		GLfloat vtx[] = { 0, 32, 64, 32, 64, 64, 0, 64 };
+		GLfloat tc[] = { 0, 0, 1, 0, 1, 1, 0, 1 };
+
+		glEnable(GL_TEXTURE_2D);
+		glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+		glVertexPointer(2, GL_FLOAT, 0, vtx);
+		glTexCoordPointer(2, GL_FLOAT, 0, tc);
+		glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+		glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+		glDisable(GL_TEXTURE_2D);
+	}
+	CHECK(near_rgb(pixel(8, 36), 255, 255, 255, 1), "render-to-texture: white at bottom-left %08x", pixel(8, 36));
+	CHECK(near_rgb(pixel(56, 60), 0, 0, 255, 1), "render-to-texture: blue at top-right %08x", pixel(56, 60));
+
+	/* deleting the attached texture detaches it */
+	glBindFramebufferOES(GL_FRAMEBUFFER_OES, fb);
+	glDeleteTextures(1, &tex2);
+	glGetFramebufferAttachmentParameterivOES(GL_FRAMEBUFFER_OES, GL_COLOR_ATTACHMENT0_OES,
+						 GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE_OES, &v);
+	CHECK(v == GL_NONE_OES && glCheckFramebufferStatusOES(GL_FRAMEBUFFER_OES) != GL_FRAMEBUFFER_COMPLETE_OES,
+	      "deleted texture detached (type %#x)", v);
+	glClear(GL_COLOR_BUFFER_BIT);		/* incomplete: ignored, no crash */
+	draw_quad(0, 0, 4, 4, 0);
+	glBindFramebufferOES(GL_FRAMEBUFFER_OES, 0);
+	glDeleteFramebuffersOES(1, &fb);
+	glDeleteRenderbuffersOES(2, rb);
+	glDeleteTextures(1, &tex);
+	CHECK(!glIsFramebufferOES(fb) && !glIsRenderbufferOES(rb[0]), "deleted names are gone");
+	CHECK(glGetError() == GL_NO_ERROR, "no GL error (%#x)", glGetError());
+	teardown();
+}
+
 int main(void)
 {
 	test_pixmap();
@@ -914,6 +1086,7 @@ int main(void)
 	test_lines_points();
 	test_vbo_elements();
 	test_errors_and_gets();
+	test_fbo();
 	test_ta_stream();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures != 0;

@@ -49,6 +49,7 @@ static void tex_release_store(struct gl_context *c, struct gl_texture *t)
 	t->store_size = 0;
 	t->levels = 0;
 	t->complete = 0;
+	t->rt = 0;		/* re-laid-out again if it is still attached (gl_tex_make_rt) */
 }
 
 static void tex_destroy(struct gl_context *c, struct gl_texture *t)
@@ -64,6 +65,7 @@ static void tex_destroy(struct gl_context *c, struct gl_texture *t)
 		if (c->bound[u] == t)
 			c->bound[u] = NULL;
 	tex_release_store(c, t);
+	gl_fbo_texture_deleted(c, t);
 	free(t);
 	c->state_dirty = 1;
 }
@@ -338,7 +340,7 @@ GL_API void GL_APIENTRY glTexImage2D(GLenum target, GLint level, GLint internalf
 	struct gl_context *c = gl_cur;
 	struct gl_texture *t = unit_tex(c, c->active_texture - GL_TEXTURE0);
 	enum be_texfmt fmt;
-	int maxlevels;
+	int maxlevels, realloced = 0;
 
 	if (target != GL_TEXTURE_2D)
 		GL_ERR(GL_INVALID_ENUM);
@@ -363,9 +365,10 @@ GL_API void GL_APIENTRY glTexImage2D(GLenum target, GLint level, GLint internalf
 		int sw = w < 8 ? 8 : w, sh = h < 8 ? 8 : h, i;
 
 		tex_before_modify(c, t);
-		if (t->store && (t->w != w || t->h != h || t->fmt != fmt))
+		if (t->store && (t->w != w || t->h != h || (t->fmt != fmt && !(t->rt && w && h))))
 			tex_release_store(c, t);
 		if (!t->store) {
+			realloced = 1;
 			t->w = w; t->h = h;
 			t->sw = sw; t->sh = sh;
 			t->lw = log2i(sw); t->lh = log2i(sh);
@@ -380,6 +383,8 @@ GL_API void GL_APIENTRY glTexImage2D(GLenum target, GLint level, GLint internalf
 				GL_ERR(GL_OUT_OF_MEMORY);
 		}
 		t->texclass = fmt == BE_TEX_ARGB8888 && format == GL_RGB ? BE_TEXCLASS_RGB : gl_tex_class_of(fmt);
+		if (t->rt)	/* a render target keeps its ARGB8888 storage; colours convert */
+			t->texclass = format == GL_RGB || format == GL_LUMINANCE ? BE_TEXCLASS_RGB : BE_TEXCLASS_RGBA;
 		if (pixels)
 			store_rect(c, t, 0, 0, 0, w, h, format, type, pixels);
 		if (t->generate_mipmap && pixels)
@@ -388,10 +393,12 @@ GL_API void GL_APIENTRY glTexImage2D(GLenum target, GLint level, GLint internalf
 		t->dirty = 1;
 		tex_check_complete(t);
 		c->state_dirty = 1;
+		if (realloced)
+			gl_fbo_texture_respecified(c, t);
 		return;
 	}
 	/* a mip level: must match level 0's chain */
-	if (!t->store || fmt != t->fmt || w != (t->w >> level ? t->w >> level : 1) ||
+	if (!t->store || (fmt != t->fmt && !t->rt) || w != (t->w >> level ? t->w >> level : 1) ||
 	    h != (t->h >> level ? t->h >> level : 1))
 		GL_ERR(GL_INVALID_OPERATION);
 	if (level >= t->levels)
@@ -450,6 +457,68 @@ GL_API void GL_APIENTRY glCompressedTexSubImage2D(GLenum target, GLint level, GL
 	gl_set_error(GL_INVALID_ENUM);
 }
 
+void gl_tex_generate_mipmap(struct gl_context *c, struct gl_texture *t)
+{
+	int i;
+
+	if (!t->store)
+		return;
+	tex_before_modify(c, t);
+	for (i = 0; i + 1 < t->levels; i++)
+		gen_mip_level(c, t, i);
+	t->dirty = 1;
+	c->state_dirty = 1;
+}
+
+/*
+ * Re-lay a texture out for rendering into it (framebuffer objects): level 0
+ * only, linear, ARGB8888, uncached (the CPU reads what the GPU wrote, for
+ * glReadPixels and glCopyTexImage2D). Its pixels are kept.
+ */
+int gl_tex_make_rt(struct gl_context *c, struct gl_texture *t)
+{
+	const struct be_ops *ops;
+	uint32_t *keep;
+	int x, y, bpp, oldclass = t->texclass;
+
+	if (!c->be || !t->store)
+		return -1;
+	if (t->rt)
+		return 0;
+	ops = c->be->ops;
+	tex_before_modify(c, t);
+	keep = malloc((size_t)t->sw * t->sh * 4);
+	if (!keep)
+		return -1;
+	bpp = pixfmt_bpp(t->fmt);
+	for (y = 0; y < t->sh; y++)
+		for (x = 0; x < t->sw; x++)
+			keep[(size_t)y * t->sw + x] = pixfmt_read(t->fmt, (const uint8_t *)t->store + t->level_off[0] +
+								  (size_t)ops->tex_index(t, 0, x, y) * bpp);
+	ops->tex_free(c->be, t);
+	t->store = NULL;
+	t->fmt = BE_TEX_ARGB8888;
+	t->levels = 1;
+	t->rt = 1;
+	if (ops->tex_alloc(c->be, t)) {
+		free(keep);
+		t->store = NULL;
+		t->rt = 0;
+		t->complete = 0;
+		return -1;
+	}
+	for (y = 0; y < t->sh; y++)
+		for (x = 0; x < t->sw; x++)
+			pixfmt_write(BE_TEX_ARGB8888, (uint8_t *)t->store + (size_t)ops->tex_index(t, 0, x, y) * 4,
+				     keep[(size_t)y * t->sw + x]);
+	free(keep);
+	t->texclass = oldclass == BE_TEXCLASS_RGB || oldclass == BE_TEXCLASS_L ? BE_TEXCLASS_RGB : BE_TEXCLASS_RGBA;
+	t->dirty = 1;
+	tex_check_complete(t);
+	c->state_dirty = 1;
+	return 0;
+}
+
 /* ---------------------------------------------------------- read back */
 
 /* Read the current target (after finishing the frame) into 0xAABBGGRR rows, y up. */
@@ -465,7 +534,7 @@ static int read_target(struct gl_context *c, int x, int y, int w, int h, uint32_
 		c->be->ops->finish(c->be);
 	}
 	for (j = 0; j < h; j++) {
-		int ty = (int)t->height - 1 - (y + j);
+		int ty = t->y_up ? y + j : (int)t->height - 1 - (y + j);
 		const uint32_t *row;
 
 		if (ty < 0 || ty >= (int)t->height) {

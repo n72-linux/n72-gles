@@ -992,7 +992,9 @@ static void draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 	e.textured = (c->bstate.flags & BE_TEXTURE) != 0;
 	e.fog_pass = c->en_fog && e.textured && c->opt_fog_pass;
 	e.cull = c->en_cull && !(c->bstate.flags & (BE_CULL_CW | BE_CULL_CCW)) ? (int)c->cull_face : 0;
-	e.front_ccw = c->front_face == GL_CCW;
+	/* the software cull test assumes the y-down flip; a y-up FBO target
+	 * mirrors the winding back */
+	e.front_ccw = (c->front_face == GL_CCW) != (c->target && c->target->y_up);
 	e.fog_out = c->out + OUT_CAP;
 	setup_planes(&e);
 	if (mode == GL_TRIANGLES && fast_tris(&e, first, count, idx8, idx16, lo, hi)) {

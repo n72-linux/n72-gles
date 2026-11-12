@@ -1,0 +1,603 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * n72-gles: GL_OES_framebuffer_object (with GL_OES_rgb8_rgba8, GL_OES_depth24).
+ *
+ * A framebuffer object's target is a be_target like a window surface's, so
+ * the backends draw into it unchanged:
+ *   - colour: a renderbuffer (render target memory from EGL's platform layer,
+ *     ARGB8888, like a pbuffer) or level 0 of a texture (re-laid-out linear,
+ *     ARGB8888 and uncached when attached: gl_tex_make_rt);
+ *   - depth: a depth renderbuffer (the MBX tile depth buffer, sized for the
+ *     colour attachment's dimensions).
+ * FBO targets have y_up set: row 0 is the bottom, as GL defines texture and
+ * renderbuffer contents, so a texture rendered to samples the right way up
+ * and glReadPixels/glCopyTexImage2D read GL rows directly.
+ *
+ * Stencil renderbuffers are accepted (STENCIL_INDEX8) but there is no stencil
+ * hardware path, as for window surfaces.
+ */
+#include <stdlib.h>
+#include <string.h>
+#include "gl_context.h"
+
+/* ---------------------------------------------------------- name tables */
+
+static struct gl_renderbuffer *rb_lookup(struct gl_context *c, GLuint name)
+{
+	struct gl_renderbuffer *r;
+
+	for (r = name ? c->rb_hash[name & 15] : NULL; r; r = r->next)
+		if (r->name == name)
+			return r;
+	return NULL;
+}
+
+static struct gl_framebuffer *fb_lookup(struct gl_context *c, GLuint name)
+{
+	struct gl_framebuffer *f;
+
+	for (f = name ? c->fb_hash[name & 15] : NULL; f; f = f->next)
+		if (f->name == name)
+			return f;
+	return NULL;
+}
+
+static struct gl_renderbuffer *rb_create(struct gl_context *c, GLuint name)
+{
+	struct gl_renderbuffer *r = calloc(1, sizeof(*r));
+
+	if (!r)
+		return NULL;
+	r->name = name;
+	r->next = c->rb_hash[name & 15];
+	c->rb_hash[name & 15] = r;
+	if (name >= c->next_rb_name)
+		c->next_rb_name = name + 1;
+	return r;
+}
+
+static struct gl_framebuffer *fb_create(struct gl_context *c, GLuint name)
+{
+	struct gl_framebuffer *f = calloc(1, sizeof(*f));
+
+	if (!f)
+		return NULL;
+	f->name = name;
+	f->dirty = 1;
+	f->next = c->fb_hash[name & 15];
+	c->fb_hash[name & 15] = f;
+	if (name >= c->next_fb_name)
+		c->next_fb_name = name + 1;
+	return f;
+}
+
+static int is_depth_format(GLenum f)
+{
+	return f == GL_DEPTH_COMPONENT16_OES || f == GL_DEPTH_COMPONENT24_OES;
+}
+
+static int is_color_format(GLenum f)
+{
+	return f == GL_RGBA4_OES || f == GL_RGB5_A1_OES || f == GL_RGB565_OES ||
+	       f == GL_RGBA8_OES || f == GL_RGB8_OES;
+}
+
+static void rb_release(struct gl_context *c, struct gl_renderbuffer *r)
+{
+	if (!c->rt_ops)
+		return;
+	if (r->store.cpu)
+		c->rt_ops->color_free(c->rt_opaque, &r->store);
+	if (r->store.depth_cpu)
+		c->rt_ops->depth_free(c->rt_opaque, &r->store);
+	memset(&r->store, 0, sizeof(r->store));
+	r->format = 0;
+	r->w = r->h = 0;
+}
+
+/* Everything that renders into or samples an attachment must see it settled:
+ * end the open frame before attachments or bindings change. */
+static void settle(struct gl_context *c)
+{
+	gl_end_frame(c, 1);
+}
+
+static void mark_fbs_using(struct gl_context *c, GLuint rb, GLuint tex)
+{
+	int i;
+	struct gl_framebuffer *f;
+
+	for (i = 0; i < 16; i++)
+		for (f = c->fb_hash[i]; f; f = f->next)
+			if ((rb && (f->color_rb == rb || f->depth_rb == rb)) || (tex && f->color_tex == tex))
+				f->dirty = 1;
+}
+
+/* Point drawing at the bound framebuffer (or the window). */
+static void retarget(struct gl_context *c)
+{
+	struct be_target *t = c->bound_fb ? (c->bound_fb->status == GL_FRAMEBUFFER_COMPLETE_OES ?
+					     &c->bound_fb->target : NULL) : c->win_target;
+
+	if (t != c->target) {
+		gl_end_frame(c, 1);
+		c->target = t;
+	}
+	gl_viewport_update(c);
+	c->state_dirty = 1;
+}
+
+/* Rebuild f->target from its attachments and decide completeness. */
+static void compose(struct gl_context *c, struct gl_framebuffer *f)
+{
+	struct gl_renderbuffer *crb = rb_lookup(c, f->color_rb), *drb = rb_lookup(c, f->depth_rb);
+	struct gl_texture *tex = f->color_tex ? gl_tex_lookup(c, f->color_tex) : NULL;
+	struct be_target *t = &f->target;
+	int w = 0, h = 0;
+
+	f->dirty = 0;
+	memset(t, 0, sizeof(*t));
+	t->y_up = 1;
+	if (!crb && !tex) {
+		f->status = GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT_OES;
+		return;
+	}
+	if (crb) {
+		if (!crb->format || !crb->store.cpu) {
+			f->status = GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT_OES;
+			return;
+		}
+		t->cpu = crb->store.cpu;
+		t->gpu = crb->store.gpu;
+		t->handle = crb->store.handle;
+		t->stride = crb->store.stride;
+		w = crb->w;
+		h = crb->h;
+	} else {
+		if (!tex->store || !tex->w || !tex->h || f->color_level != 0) {
+			f->status = GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT_OES;
+			return;
+		}
+		if (!tex->rt && gl_tex_make_rt(c, tex)) {
+			f->status = GL_FRAMEBUFFER_UNSUPPORTED_OES;
+			return;
+		}
+		t->cpu = tex->store;
+		t->gpu = tex->gpu;
+		t->handle = tex->handle;
+		t->stride = (uint32_t)(tex->sw < 16 ? 16 : tex->sw) * 4;
+		w = tex->w;
+		h = tex->h;
+	}
+	t->width = (uint32_t)w;
+	t->height = (uint32_t)h;
+	if (drb) {
+		if (!drb->format || !drb->store.depth_cpu) {
+			f->status = GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT_OES;
+			return;
+		}
+		if (drb->w != w || drb->h != h) {
+			f->status = GL_FRAMEBUFFER_INCOMPLETE_DIMENSIONS_OES;
+			return;
+		}
+		t->depth_cpu = drb->store.depth_cpu;
+		t->depth_gpu = drb->store.depth_gpu;
+		t->depth_handle = drb->store.depth_handle;
+		t->depth_size = drb->store.depth_size;
+	}
+	f->status = GL_FRAMEBUFFER_COMPLETE_OES;
+}
+
+void gl_fbo_validate(struct gl_context *c)
+{
+	if (c->bound_fb && c->bound_fb->dirty) {
+		settle(c);	/* the open frame must not see the target change under it */
+		compose(c, c->bound_fb);
+		retarget(c);
+	}
+}
+
+/* ------------------------------------------------------------ EGL side */
+
+void gl_set_window_target(struct gl_context *c, struct be_target *t)
+{
+	c->win_target = t;
+	if (!c->bound_fb)
+		c->target = t;
+}
+
+void gl_fbo_texture_deleted(struct gl_context *c, struct gl_texture *t)
+{
+	int i;
+	struct gl_framebuffer *f;
+
+	/* GL: deleting an attached texture detaches it from the bound FBO; we
+	 * detach it everywhere (its storage is gone). */
+	for (i = 0; i < 16; i++)
+		for (f = c->fb_hash[i]; f; f = f->next)
+			if (f->color_tex == t->name) {
+				if (f == c->bound_fb)
+					settle(c);
+				f->color_tex = 0;
+				f->dirty = 1;
+			}
+	gl_fbo_validate(c);
+}
+
+void gl_fbo_texture_respecified(struct gl_context *c, struct gl_texture *t)
+{
+	mark_fbs_using(c, 0, t->name);
+	gl_fbo_validate(c);
+}
+
+void gl_fbo_destroy_all(struct gl_context *c)
+{
+	int i;
+
+	for (i = 0; i < 16; i++) {
+		while (c->rb_hash[i]) {
+			struct gl_renderbuffer *r = c->rb_hash[i];
+
+			c->rb_hash[i] = r->next;
+			rb_release(c, r);
+			free(r);
+		}
+		while (c->fb_hash[i]) {
+			struct gl_framebuffer *f = c->fb_hash[i];
+
+			c->fb_hash[i] = f->next;
+			free(f);
+		}
+	}
+	c->bound_fb = NULL;
+	c->bound_rb = 0;
+	c->target = c->win_target;
+}
+
+/* -------------------------------------------------------- renderbuffers */
+
+GL_API void GL_APIENTRY glGenRenderbuffersOES(GLsizei n, GLuint *names)
+{
+	struct gl_context *c = gl_cur;
+	GLsizei i;
+
+	if (n < 0)
+		GL_ERR(GL_INVALID_VALUE);
+	for (i = 0; i < n; i++) {
+		GLuint name = c->next_rb_name ? c->next_rb_name : 1;
+
+		while (rb_lookup(c, name))
+			name++;
+		if (!rb_create(c, name))
+			GL_ERR(GL_OUT_OF_MEMORY);
+		names[i] = name;
+	}
+}
+
+GL_API GLboolean GL_APIENTRY glIsRenderbufferOES(GLuint name)
+{
+	return rb_lookup(gl_cur, name) ? GL_TRUE : GL_FALSE;
+}
+
+GL_API void GL_APIENTRY glBindRenderbufferOES(GLenum target, GLuint name)
+{
+	struct gl_context *c = gl_cur;
+
+	if (target != GL_RENDERBUFFER_OES)
+		GL_ERR(GL_INVALID_ENUM);
+	if (name && !rb_lookup(c, name) && !rb_create(c, name))
+		GL_ERR(GL_OUT_OF_MEMORY);
+	c->bound_rb = name;
+}
+
+GL_API void GL_APIENTRY glDeleteRenderbuffersOES(GLsizei n, const GLuint *names)
+{
+	struct gl_context *c = gl_cur;
+	GLsizei i;
+
+	if (n < 0)
+		GL_ERR(GL_INVALID_VALUE);
+	for (i = 0; i < n; i++) {
+		struct gl_renderbuffer **pp, *r = rb_lookup(c, names[i]);
+		struct gl_framebuffer *f;
+		int k;
+
+		if (!r)
+			continue;
+		if (c->bound_fb && (c->bound_fb->color_rb == r->name || c->bound_fb->depth_rb == r->name))
+			settle(c);
+		/* detach from the bound framebuffer (GL) and, since the storage goes,
+		 * from every other one too */
+		for (k = 0; k < 16; k++)
+			for (f = c->fb_hash[k]; f; f = f->next) {
+				if (f->color_rb == r->name)
+					f->color_rb = 0, f->dirty = 1;
+				if (f->depth_rb == r->name)
+					f->depth_rb = 0, f->dirty = 1;
+			}
+		if (c->bound_rb == r->name)
+			c->bound_rb = 0;
+		for (pp = &c->rb_hash[r->name & 15]; *pp != r; pp = &(*pp)->next)
+			;
+		*pp = r->next;
+		rb_release(c, r);
+		free(r);
+	}
+	gl_fbo_validate(c);
+}
+
+GL_API void GL_APIENTRY glRenderbufferStorageOES(GLenum target, GLenum format, GLsizei w, GLsizei h)
+{
+	struct gl_context *c = gl_cur;
+	struct gl_renderbuffer *r = rb_lookup(c, c->bound_rb);
+
+	if (target != GL_RENDERBUFFER_OES)
+		GL_ERR(GL_INVALID_ENUM);
+	if (!is_color_format(format) && !is_depth_format(format) && format != GL_STENCIL_INDEX8_OES)
+		GL_ERR(GL_INVALID_ENUM);
+	if (w < 0 || h < 0 || w > GLES_MAX_RB_SIZE || h > GLES_MAX_RB_SIZE)
+		GL_ERR(GL_INVALID_VALUE);
+	if (!r)
+		GL_ERR(GL_INVALID_OPERATION);
+	if (!c->rt_ops)
+		GL_ERR(GL_OUT_OF_MEMORY);
+	if (c->bound_fb && (c->bound_fb->color_rb == r->name || c->bound_fb->depth_rb == r->name))
+		settle(c);
+	rb_release(c, r);
+	if (w && h) {
+		int err;
+
+		if (is_color_format(format)) {
+			err = c->rt_ops->color_alloc(c->rt_opaque, &r->store, (uint32_t)w, (uint32_t)h);
+		} else if (is_depth_format(format)) {
+			memset(&r->store, 0, sizeof(r->store));
+			r->store.width = (uint32_t)w;
+			r->store.height = (uint32_t)h;
+			err = c->rt_ops->depth_alloc(c->rt_opaque, &r->store);
+		} else {
+			err = 0;	/* stencil: no storage, no hardware */
+		}
+		if (err) {
+			memset(&r->store, 0, sizeof(r->store));
+			mark_fbs_using(c, r->name, 0);
+			gl_fbo_validate(c);
+			GL_ERR(GL_OUT_OF_MEMORY);
+		}
+	}
+	r->format = format;
+	r->w = w;
+	r->h = h;
+	mark_fbs_using(c, r->name, 0);
+	gl_fbo_validate(c);
+}
+
+GL_API void GL_APIENTRY glGetRenderbufferParameterivOES(GLenum target, GLenum pname, GLint *v)
+{
+	struct gl_context *c = gl_cur;
+	struct gl_renderbuffer *r = rb_lookup(c, c->bound_rb);
+	int col = 0, d = 0, s = 0, rr = 0, g = 0, b = 0, a = 0;
+
+	if (target != GL_RENDERBUFFER_OES)
+		GL_ERR(GL_INVALID_ENUM);
+	if (!r)
+		GL_ERR(GL_INVALID_OPERATION);
+	switch (r->format) {
+	case GL_RGBA8_OES: rr = g = b = a = 8; col = 1; break;
+	case GL_RGB8_OES: rr = g = b = 8; col = 1; break;
+	/* stored as ARGB8888 whatever was asked; report what was asked */
+	case GL_RGB565_OES: rr = 5; g = 6; b = 5; col = 1; break;
+	case GL_RGBA4_OES: rr = g = b = a = 4; col = 1; break;
+	case GL_RGB5_A1_OES: rr = g = b = 5; a = 1; col = 1; break;
+	case GL_DEPTH_COMPONENT16_OES: d = 16; break;
+	case GL_DEPTH_COMPONENT24_OES: d = 24; break;
+	case GL_STENCIL_INDEX8_OES: s = 8; break;
+	}
+	(void)col;
+	switch (pname) {
+	case GL_RENDERBUFFER_WIDTH_OES: *v = r->w; break;
+	case GL_RENDERBUFFER_HEIGHT_OES: *v = r->h; break;
+	case GL_RENDERBUFFER_INTERNAL_FORMAT_OES: *v = r->format ? (GLint)r->format : GL_RGBA4_OES; break;
+	case GL_RENDERBUFFER_RED_SIZE_OES: *v = rr; break;
+	case GL_RENDERBUFFER_GREEN_SIZE_OES: *v = g; break;
+	case GL_RENDERBUFFER_BLUE_SIZE_OES: *v = b; break;
+	case GL_RENDERBUFFER_ALPHA_SIZE_OES: *v = a; break;
+	case GL_RENDERBUFFER_DEPTH_SIZE_OES: *v = d; break;
+	case GL_RENDERBUFFER_STENCIL_SIZE_OES: *v = s; break;
+	default: GL_ERR(GL_INVALID_ENUM);
+	}
+}
+
+/* --------------------------------------------------------- framebuffers */
+
+GL_API void GL_APIENTRY glGenFramebuffersOES(GLsizei n, GLuint *names)
+{
+	struct gl_context *c = gl_cur;
+	GLsizei i;
+
+	if (n < 0)
+		GL_ERR(GL_INVALID_VALUE);
+	for (i = 0; i < n; i++) {
+		GLuint name = c->next_fb_name ? c->next_fb_name : 1;
+
+		while (fb_lookup(c, name))
+			name++;
+		if (!fb_create(c, name))
+			GL_ERR(GL_OUT_OF_MEMORY);
+		names[i] = name;
+	}
+}
+
+GL_API GLboolean GL_APIENTRY glIsFramebufferOES(GLuint name)
+{
+	return fb_lookup(gl_cur, name) ? GL_TRUE : GL_FALSE;
+}
+
+GL_API void GL_APIENTRY glBindFramebufferOES(GLenum target, GLuint name)
+{
+	struct gl_context *c = gl_cur;
+	struct gl_framebuffer *f = NULL;
+
+	if (target != GL_FRAMEBUFFER_OES)
+		GL_ERR(GL_INVALID_ENUM);
+	if (name) {
+		f = fb_lookup(c, name);
+		if (!f && !(f = fb_create(c, name)))
+			GL_ERR(GL_OUT_OF_MEMORY);
+	}
+	if (f == c->bound_fb)
+		return;
+	settle(c);
+	c->bound_fb = f;
+	if (f && f->dirty)
+		compose(c, f);
+	retarget(c);
+}
+
+GL_API void GL_APIENTRY glDeleteFramebuffersOES(GLsizei n, const GLuint *names)
+{
+	struct gl_context *c = gl_cur;
+	GLsizei i;
+
+	if (n < 0)
+		GL_ERR(GL_INVALID_VALUE);
+	for (i = 0; i < n; i++) {
+		struct gl_framebuffer **pp, *f = fb_lookup(c, names[i]);
+
+		if (!f)
+			continue;
+		if (f == c->bound_fb) {
+			settle(c);
+			c->bound_fb = NULL;
+			retarget(c);
+		}
+		for (pp = &c->fb_hash[f->name & 15]; *pp != f; pp = &(*pp)->next)
+			;
+		*pp = f->next;
+		free(f);
+	}
+}
+
+GL_API GLenum GL_APIENTRY glCheckFramebufferStatusOES(GLenum target)
+{
+	struct gl_context *c = gl_cur;
+
+	if (target != GL_FRAMEBUFFER_OES)
+		GL_ERR_RET(GL_INVALID_ENUM, 0);
+	if (!c->bound_fb)
+		return GL_FRAMEBUFFER_COMPLETE_OES;
+	gl_fbo_validate(c);
+	return c->bound_fb->status;
+}
+
+GL_API void GL_APIENTRY glFramebufferRenderbufferOES(GLenum target, GLenum attachment, GLenum rbtarget,
+						     GLuint rb)
+{
+	struct gl_context *c = gl_cur;
+	struct gl_framebuffer *f = c->bound_fb;
+
+	if (target != GL_FRAMEBUFFER_OES || (rb && rbtarget != GL_RENDERBUFFER_OES))
+		GL_ERR(GL_INVALID_ENUM);
+	if (!f || (rb && !rb_lookup(c, rb)))
+		GL_ERR(GL_INVALID_OPERATION);
+	settle(c);
+	switch (attachment) {
+	case GL_COLOR_ATTACHMENT0_OES:
+		f->color_rb = rb;
+		f->color_tex = 0;
+		break;
+	case GL_DEPTH_ATTACHMENT_OES:
+		f->depth_rb = rb;
+		break;
+	case GL_STENCIL_ATTACHMENT_OES:
+		break;		/* no stencil */
+	default:
+		GL_ERR(GL_INVALID_ENUM);
+	}
+	f->dirty = 1;
+	gl_fbo_validate(c);
+}
+
+GL_API void GL_APIENTRY glFramebufferTexture2DOES(GLenum target, GLenum attachment, GLenum textarget,
+						  GLuint texture, GLint level)
+{
+	struct gl_context *c = gl_cur;
+	struct gl_framebuffer *f = c->bound_fb;
+
+	if (target != GL_FRAMEBUFFER_OES || (texture && textarget != GL_TEXTURE_2D))
+		GL_ERR(GL_INVALID_ENUM);
+	if (attachment != GL_COLOR_ATTACHMENT0_OES)
+		GL_ERR(attachment == GL_DEPTH_ATTACHMENT_OES || attachment == GL_STENCIL_ATTACHMENT_OES ?
+		       GL_INVALID_OPERATION : GL_INVALID_ENUM);	/* no depth textures */
+	if (!f || (texture && !gl_tex_lookup(c, texture)))
+		GL_ERR(GL_INVALID_OPERATION);
+	if (level != 0 && texture)
+		GL_ERR(GL_INVALID_VALUE);
+	settle(c);
+	f->color_tex = texture;
+	f->color_level = 0;
+	if (texture)
+		f->color_rb = 0;
+	f->dirty = 1;
+	gl_fbo_validate(c);
+}
+
+GL_API void GL_APIENTRY glGetFramebufferAttachmentParameterivOES(GLenum target, GLenum attachment,
+								 GLenum pname, GLint *v)
+{
+	struct gl_context *c = gl_cur;
+	struct gl_framebuffer *f = c->bound_fb;
+	GLenum type = GL_NONE_OES;
+	GLuint name = 0;
+
+	if (target != GL_FRAMEBUFFER_OES)
+		GL_ERR(GL_INVALID_ENUM);
+	if (!f)
+		GL_ERR(GL_INVALID_OPERATION);
+	switch (attachment) {
+	case GL_COLOR_ATTACHMENT0_OES:
+		if (f->color_rb)
+			type = GL_RENDERBUFFER_OES, name = f->color_rb;
+		else if (f->color_tex)
+			type = GL_TEXTURE, name = f->color_tex;
+		break;
+	case GL_DEPTH_ATTACHMENT_OES:
+		if (f->depth_rb)
+			type = GL_RENDERBUFFER_OES, name = f->depth_rb;
+		break;
+	case GL_STENCIL_ATTACHMENT_OES:
+		break;
+	default:
+		GL_ERR(GL_INVALID_ENUM);
+	}
+	switch (pname) {
+	case GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE_OES: *v = (GLint)type; break;
+	case GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME_OES:
+		if (type == GL_NONE_OES)
+			GL_ERR(GL_INVALID_ENUM);
+		*v = (GLint)name;
+		break;
+	case GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL_OES:
+		if (type != GL_TEXTURE)
+			GL_ERR(GL_INVALID_ENUM);
+		*v = f->color_level;
+		break;
+	default:
+		GL_ERR(GL_INVALID_ENUM);
+	}
+}
+
+GL_API void GL_APIENTRY glGenerateMipmapOES(GLenum target)
+{
+	struct gl_context *c = gl_cur;
+	struct gl_texture *t = c->bound[c->active_texture - GL_TEXTURE0];
+
+	if (target != GL_TEXTURE_2D)
+		GL_ERR(GL_INVALID_ENUM);
+	if (!t)
+		t = &c->default_tex[c->active_texture - GL_TEXTURE0];
+	if (!t->store)
+		GL_ERR(GL_INVALID_OPERATION);
+	if (c->bound_fb && c->bound_fb->color_tex == t->name)
+		settle(c);
+	gl_tex_generate_mipmap(c, t);
+}
