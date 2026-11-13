@@ -68,6 +68,7 @@ build/pic:
 build/libn72gles.so.$(SOVER): $(PIC_OBJS) src/exports.map
 	$(CC_ARM) -shared -Wl,-soname,libn72gles.so.$(SOVER) -Wl,--version-script=src/exports.map \
 		-Wl,--gc-sections -o $@ $(PIC_OBJS) -lm -lpthread
+	cp $@ $@.syms	# unstripped, for symbolizing device profiles
 	$(STRIP_ARM) --strip-unneeded $@
 
 install: build/libGLESv1_CM.a build/libEGL.a build/libn72gles.so.$(SOVER)

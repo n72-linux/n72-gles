@@ -25,7 +25,7 @@
 #include "gl_context.h"
 
 /*
- * N72_GLES_VGP_STATS=1: at exit, how many draws and vertices went to the
+ * N72_GLES_VGP_STATS=1: every 20000 draws and at exit, how many draws and vertices went to the
  * hardware and what kept the others on the CPU.
  */
 enum {
@@ -67,8 +67,14 @@ static int vgp_count(int reason, int count, int ret)
 			atexit(vgp_stats_print);
 	}
 	if (vgp_stats) {
+		static unsigned long n;
+
 		vgp_stat[reason].draws++;
 		vgp_stat[reason].verts += (unsigned long)count;
+		if (++n % 20000 == 0) {		/* also while running: apps are often killed */
+			vgp_stats_print();
+			memset(vgp_stat, 0, sizeof(vgp_stat));
+		}
 	}
 	return ret;
 }
