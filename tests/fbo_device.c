@@ -189,6 +189,37 @@ int main(void)
 	tex_quad(0, 0, 64, 64);
 	check(near(pixel(32, 32), 10, 100, 200), "BGRA texture", pixel(32, 32));
 
+	/* a non-uniform twiddled texture: every texel a function of (x, y) */
+	{
+		static unsigned char g[64 * 32 * 4];
+		int x, y, bad = 0;
+		GLuint gt;
+
+		for (y = 0; y < 32; y++)
+			for (x = 0; x < 64; x++) {
+				unsigned char *p = g + (y * 64 + x) * 4;
+
+				p[0] = (unsigned char)(x * 4); p[1] = (unsigned char)(y * 8); p[2] = (unsigned char)((x ^ y) * 3);
+				p[3] = 255;
+			}
+		glGenTextures(1, &gt);
+		glBindTexture(GL_TEXTURE_2D, gt);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 64, 32, 0, GL_RGBA, GL_UNSIGNED_BYTE, g);
+		tex_quad(0, 0, 64, 32);		/* 1:1 into the bottom 64x32 of the pbuffer */
+		for (y = 1; y < 32; y += 6)
+			for (x = 1; x < 64; x += 9) {
+				unsigned v = pixel(x, y);
+				const unsigned char *p = g + (y * 64 + x) * 4;
+
+				if (!near(v, p[0], p[1], p[2]))
+					bad++;
+			}
+		check(bad == 0, "non-uniform twiddled texture samples right (bad samples)", (unsigned)bad);
+		glDeleteTextures(1, &gt);
+	}
+
 	glDeleteFramebuffersOES(1, &fb);
 	glDeleteRenderbuffersOES(2, rb);
 	glDeleteTextures(1, &tex);

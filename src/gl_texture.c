@@ -329,6 +329,43 @@ static void store_rect(struct gl_context *c, struct gl_texture *t, int level, in
 		}
 		return;
 	}
+	/* Any layout (linear or twiddled) indexes a texel as an x part OR a y
+	 * part (the twiddle interleaves disjoint bits), so one column table and a
+	 * row offset per row replace the per-pixel tex_index call. */
+	if (repx == 1 && repy == 1 && w > 0) {
+		uint32_t *col = malloc((size_t)w * sizeof(*col));
+
+		if (col) {
+			uint32_t base0 = ops->tex_index(t, level, 0, 0);
+
+			for (x = 0; x < w; x++)
+				col[x] = ops->tex_index(t, level, x0 + x, 0) - base0;
+			for (y = 0; y < h; y++) {
+				const uint8_t *s = src + (size_t)y * row;
+				uint32_t rowi = ops->tex_index(t, level, 0, y0 + y);
+
+				if (t->fmt == BE_TEX_ARGB8888 && type == GL_UNSIGNED_BYTE &&
+				    (format == GL_RGBA || format == GL_BGRA_EXT)) {
+					uint32_t *d = (uint32_t *)base + rowi;
+
+					if (format == GL_RGBA)
+						for (x = 0; x < w; x++, s += 4)
+							d[col[x]] = (uint32_t)s[3] << 24 | (uint32_t)s[0] << 16 |
+								    (uint32_t)s[1] << 8 | s[2];
+					else
+						for (x = 0; x < w; x++, s += 4)
+							d[col[x]] = (uint32_t)s[3] << 24 | (uint32_t)s[2] << 16 |
+								    (uint32_t)s[1] << 8 | s[0];
+				} else {
+					for (x = 0; x < w; x++, s += ps)
+						pixfmt_write(t->fmt, base + (size_t)(rowi + col[x]) * bpp,
+							     read_gl_pixel(format, type, s));
+				}
+			}
+			free(col);
+			return;
+		}
+	}
 	for (y = 0; y < h; y++) {
 		const uint8_t *s = src + (size_t)y * row;
 
