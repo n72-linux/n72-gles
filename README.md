@@ -157,6 +157,43 @@ brackets):
 Polygon offset (header bits 16:0, `glPolygonOffset` units) is wired but has no
 demo.
 
+### Hardware transform & lighting (`N72_GLES_VGP=1`, off by default)
+
+With it, draws the MBX's vertex processor can take go to it untransformed:
+the client arrays are copied into the stream as they are, with a vertex
+program of ours, the matrices and light constants; the hardware transforms,
+lights, clips and culls (`../n72-ramboot/VGP.md` has the formats, what was
+measured and what it costs). Everything else keeps the CPU path, draw by draw.
+
+- **Goes to the VGP**: triangles, strips and fans; smooth shading or one
+  colour; float / fixed / short positions, normals and texture coordinates;
+  ubyte / float / fixed colours; an affine texture matrix on unit 0; up to
+  eight directional lights with ambient, diffuse and specular, colour
+  material, NORMALIZE and RESCALE_NORMAL; back face culling; depth range.
+- **Stays on the CPU**: points and lines, fog, the user clip plane, scissor
+  (unless `N72_GLES_HW_SCISSOR=1`), flat shading with varying colours,
+  positional and spot lights, byte arrays, projective texture coordinates, a
+  viewport smaller than the target.
+- Textures and colours are interpolated perspective-correct on this path
+  (the hardware gets w); the CPU path's passthrough vertices are affine.
+
+| Variable | Effect |
+| --- | --- |
+| `N72_GLES_VGP=1` | use the vertex processor where the state allows |
+| `N72_GLES_VGP_STATS=1` | at exit: draws and vertices per path, and what kept draws on the CPU |
+| `N72_GLES_VGP_STRIPS=0` | indexed lists as lists (default: triangles sharing an edge are chained into strips, fewer words) |
+| `N72_GLES_VGP_SPLIT=1` | let T&L draws start new scenes and go in pieces when the stream is full (default: such draws take the CPU path, and a frame that overflowed lowers the words T&L draws may use in the next ones) |
+
+`tests/vgp_device.c` (static, offscreen pbuffers) renders twelve scenes with
+both paths, compares the pictures and prints CPU, TA and render times:
+
+    N72_GLES_QUAD_STRIPS=0 ./vgp_device [-n frames] [-R rings -S segments] [-x copies] [-s scene] [-o prefix]
+
+(`N72_GLES_QUAD_STRIPS=0` because the CPU path's quad strips change the
+diagonal of quads, see "Known problems".) Result on the device: all scenes
+match; for a 768-triangle mesh the draw calls take 0.4 to 0.6 ms instead of
+2.0 to 3.3 ms and the TA phase 0.35 to 0.85 ms longer (more words).
+
 ### Pixmap surfaces (GL into the caller's buffers, for n72-ui's GPU text)
 
 `eglCreatePixmapSurface(dpy, config, &n72_native_pixmap, NULL)` renders into
@@ -412,6 +449,19 @@ The depth buffer stays an MBX allocation (it is never scanned out).
 - Colour and depth targets are uncached GPU buffers (no sync needed; the
   scan-out buffers are `MBX_ALLOC_CONTIG`).
 
+## Known problems
+
+- **Quad strips change geometry** (`N72_GLES_QUAD_STRIPS=1`, the default):
+  `mbx_draw` turns two triangles (a b c)(a c d) into the strip a b d c, i.e.
+  the triangles (a b d)(b d c): the other diagonal. For text and images
+  (planar, one colour) that is the same picture; for Gouraud-shaded or
+  non-planar meshes, fans and strips it is not (seen on the device: a fan's
+  per-vertex colours smeared, a thin ring drawn thick). The strip b c a d
+  keeps the triangles.
+- **Scenes over 65536 words** were refused by the driver (EINVAL, the frame
+  lost) while `N72_GLES_MAX_WORDS` defaulted to 1 M; it now defaults to the
+  driver's limit and such frames are split into scenes.
+
 ## Kernel changes that would help
 
 1. **Asynchronous TA frames**: a `MBX_TA_NOWAIT` flag returning a sequence
@@ -423,6 +473,10 @@ The depth buffer stays an MBX allocation (it is never scanned out).
    water mark in `mbx_ta_frame` so `N72_GLES_BLOCK_TRIS` and the per-frame
    triangle budget can be tuned (large scenes will otherwise fail whole).
 3. **dma-buf import/export** on `/dev/mbx` for the KMS present path above.
+5. **A higher `MBX_TA_MAX_WORDS`** (65536 now) and a stream the driver does
+   not have to copy: untransformed vertices for the VGP are more words than
+   culled, clipped triangles, the TA phase costs about 80 ns a word, and a
+   frame that does not fit one scene pays a whole extra render.
 4. **A vblank wait without a flip** that returns the timestamp (exists as
    `MBX_FLIP_NONE | MBX_FLIP_VSYNC`), plus flip completion events on a pollable
    fd so the flip thread could be dropped.
