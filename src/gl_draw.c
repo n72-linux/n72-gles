@@ -1016,6 +1016,14 @@ static void draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 	c->be->ops->state(c->be, &c->bstate);
 	if (dt_on)
 		dt[3] = dt_now();
+	/* hardware transform & lighting, when the backend has it and the state allows */
+	if (gl_vgp_draw(c, mode, first, count, idx8, idx16)) {
+		if (dt_on)
+			fprintf(stderr, "draw %d (vgp): begin %u, tex %u, state %u, rest %u us\n", count,
+				(unsigned)(dt[1] - dt[0]), (unsigned)(dt[2] - dt[1]), (unsigned)(dt[3] - dt[2]),
+				(unsigned)(dt_now() - dt[3]));
+		return;
+	}
 
 	memset(&e, 0, sizeof(e));
 	e.c = c;

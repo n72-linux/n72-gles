@@ -24,8 +24,6 @@
 #include <string.h>
 #include "gl_context.h"
 
-static int vgp_opt = -1;
-
 static int attr(struct be_tl_attr *a, struct gl_context *c, const struct gl_array *arr, int w_one)
 {
 	const uint8_t *p = gl_array_ptr(c, arr);
@@ -64,12 +62,7 @@ int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 	const struct gl_array *ca = &c->va_color, *na = &c->va_normal, *ta = &c->va_tex[0];
 	int textured = (c->bstate.flags & BE_TEXTURE) != 0, lit = c->en_lighting, i;
 
-	if (vgp_opt < 0) {
-		const char *e = getenv("N72_GLES_VGP");
-
-		vgp_opt = e ? atoi(e) : 0;
-	}
-	if (!vgp_opt || !c->be->ops->draw_tl || !c->target)
+	if (!c->opt_vgp || !c->be->ops->draw_tl || !c->target)
 		return 0;
 	if (mode != GL_TRIANGLES && mode != GL_TRIANGLE_STRIP && mode != GL_TRIANGLE_FAN)
 		return 0;

@@ -14,6 +14,7 @@
 #include <n72egl.h>
 #include "mbxmem_host.h"
 #include "gl_context.h"
+#include "vgp_emu.h"
 
 static int failures, checks;
 static EGLDisplay dpy;
@@ -1397,6 +1398,559 @@ static void test_window_backed(void)
 	teardown();
 }
 
+/* ------------------------------------------- hardware T&L (VGP) streams */
+
+/*
+ * The same scene twice through the MBX word emitter: once with the CPU
+ * transforming and lighting (screen-space vertices for the passthrough
+ * program), once with N72_GLES_VGP=1 (object-space vertices, our vertex
+ * program, constants). The second stream is run through the model of the
+ * vertex processor (vgp_emu.h) plus the divide and window transform the
+ * hardware does, and must give the triangles of the first.
+ */
+struct ta_vert { float x, y, z, u, v; uint32_t abgr; };
+struct ta_scene {
+	struct ta_vert v[4096];
+	int nv;			/* vertices of triangles, three each */
+	int vgp_prims, pass_prims, vgp_verts, prog_loads, const_loads, vp_blocks, max_exec;
+	int bad, two_consts, parse_error;
+	uint32_t last_fmt, last_enables, last_hdr;
+};
+
+/* the hardware's float -> 8 bit: 8.8 truncation, then * 255 / 256 rounded (measured, VGP.md) */
+static uint32_t hw_col8(float c)
+{
+	int f = c <= 0.f ? 0 : c >= 1.f ? 256 : (int)(c * 256.f);
+
+	return (uint32_t)((f * 255 + 128) >> 8);
+}
+
+static void ta_walk(struct ta_scene *s)
+{
+	static struct vgp_emu emu;
+	const uint32_t *w = host_ta_words;
+	uint32_t n = host_ta_count, i = 0, fmt = 0;
+	float vp[6] = { 0 };
+
+	memset(s, 0, sizeof(*s));
+	memset(&emu, 0, sizeof(emu));
+	/* the firmware's passthrough constant, as the kernel loads it */
+	emu.c[0x29][0] = 7.f; emu.c[0x29][1] = 256.f / 255.f; emu.c[0x29][2] = 7.f; emu.c[0x29][3] = 7.f;
+	while (i < n) {
+		uint32_t h = w[i], top = h >> 28;
+
+		if (h == 0xf0000000)
+			break;
+		if (top == 1) {
+			static const int words[9] = { 1, 1, 3, 3, 1, 1, 1, 6, 1 };
+			int b, k;
+
+			i++;
+			for (b = 0; b < 9; b++) {
+				if (!(h >> b & 1))
+					continue;
+				if (b == 5)
+					fmt = w[i];
+				if (b == 7) {
+					for (k = 0; k < 6; k++)
+						memcpy(&vp[k], &w[i + k], 4);
+					s->vp_blocks++;
+				}
+				i += words[b];
+			}
+			s->last_fmt = fmt;
+		} else if (top == 8 || top == 9 || top == 0xa) {
+			int used = vgp_emu_load(&emu, &w[i]);
+
+			if (top == 9)
+				s->prog_loads++;
+			if (top == 0xa)
+				s->const_loads++;
+			i += used;
+		} else if (top == 4 || top == 5 || top == 7 || top == 6 || top == 0xe) {
+			uint32_t en, type = top;
+			int vgp;
+
+			i++;
+			if (type == 6 || type == 0xe)
+				i++;	/* width / size */
+			en = w[i++];
+			vgp = en >> 28 == 0xf;
+			s->last_enables = en;
+			s->last_hdr = h;
+			if (vgp)
+				s->vgp_prims++;
+			else
+				s->pass_prims++;
+			for (;;) {	/* primitives until the block ends */
+				struct ta_vert pv[2048];
+				int np = 0, k;
+
+				while (w[i] == 0 && i < n) {
+					float in[8][4], out[8][4];
+					struct ta_vert *o = &pv[np];
+
+					memset(in, 0, sizeof(in));
+					i++;
+					i += vgp_emu_fetch(fmt, &w[i], in);
+					if (vgp) {
+						float iw;
+
+						vgp_emu_vertex(&emu, en & 0xffff, in, out);
+						if (emu.nexec > s->max_exec)
+							s->max_exec = emu.nexec;
+						iw = 1.f / out[0][3];
+						o->x = vp[0] + vp[1] * out[0][0] * iw;
+						o->y = vp[2] + vp[3] * out[0][1] * iw;
+						o->z = vp[4] + vp[5] * out[0][2] * iw;
+						o->abgr = hw_col8(out[1][3]) << 24 | hw_col8(out[1][0]) << 16 |
+							  hw_col8(out[1][1]) << 8 | hw_col8(out[1][2]);
+						o->u = out[3][0]; o->v = out[3][1];
+						s->vgp_verts++;
+					} else {
+						o->x = in[0][0]; o->y = in[0][1]; o->z = in[0][2];
+						o->abgr = (uint32_t)(in[2][3] * 255.f + .5f) << 24 | (uint32_t)(in[2][2] * 255.f + .5f) << 16 |
+							  (uint32_t)(in[2][1] * 255.f + .5f) << 8 | (uint32_t)(in[2][0] * 255.f + .5f);
+						o->u = in[3][0]; o->v = in[3][1];
+					}
+					if (np < 2047)
+						np++;
+				}
+#define EMIT(a, b, c) do { if (s->nv + 3 <= 4096) { s->v[s->nv++] = pv[a]; s->v[s->nv++] = pv[b]; s->v[s->nv++] = pv[c]; } } while (0)
+				if (type == 7)
+					for (k = 0; k + 2 < np; k += 3)
+						EMIT(k, k + 1, k + 2);
+				else if (type == 4)
+					for (k = 0; k + 2 < np; k++) {
+						if (k & 1)
+							EMIT(k + 1, k, k + 2);
+						else
+							EMIT(k, k + 1, k + 2);
+					}
+				else if (type == 5)
+					for (k = 1; k + 1 < np; k++)
+						EMIT(0, k, k + 1);
+#undef EMIT
+				if (w[i] == 2) {
+					i++;
+					continue;
+				}
+				if (w[i] != 3)
+					s->parse_error++;
+				i++;
+				break;
+			}
+		} else {
+			s->parse_error++;
+			break;
+		}
+	}
+	s->bad = emu.bad;
+	s->two_consts = emu.two_consts;
+}
+
+static const char *vgp_scene_name;
+
+/* Draw `scene` on the CPU path and on the VGP path; returns the VGP stream's summary in *vs and the largest differences. */
+static void vgp_compare(void (*scene)(void), struct ta_scene *vs, int expect_vgp)
+{
+	static struct ta_scene cs;
+	int pass, i, col = 0;
+	float dpos = 0, dz = 0, duv = 0;
+
+	for (pass = 0; pass < 2; pass++) {
+		setenv("N72_GLES_VGP", pass ? "1" : "0", 1);
+		setup(1);
+		glClearColor(0, 0, 0, 1);
+		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+		scene();
+		glFinish();
+		ta_walk(pass ? vs : &cs);
+		glDisableClientState(GL_VERTEX_ARRAY);
+		teardown();
+	}
+	setenv("N72_GLES_VGP", "0", 1);
+	CHECK(!cs.parse_error && !vs->parse_error, "%s: streams parse (%d %d)", vgp_scene_name, cs.parse_error, vs->parse_error);
+	CHECK(cs.vgp_prims == 0, "%s: the CPU path sends passthrough vertices only", vgp_scene_name);
+	if (!expect_vgp) {
+		CHECK(vs->vgp_prims == 0 && vs->prog_loads == 0, "%s: stays on the CPU (%d VGP primitives)", vgp_scene_name, vs->vgp_prims);
+		return;
+	}
+	CHECK(vs->vgp_prims > 0 && vs->prog_loads > 0, "%s: goes to the VGP (%d primitives, %d program loads)",
+	      vgp_scene_name, vs->vgp_prims, vs->prog_loads);
+	CHECK(vs->bad == 0 && vs->two_consts == 0, "%s: program within the measured instruction set (%d unknown, %d two-constant)",
+	      vgp_scene_name, vs->bad, vs->two_consts);
+	CHECK(cs.nv == vs->nv && cs.nv >= 6, "%s: same triangles (%d CPU, %d VGP vertices)", vgp_scene_name, cs.nv, vs->nv);
+	if (cs.nv != vs->nv)
+		return;
+	/* (both start with the PRN739 dummy triangle and the clear: identical anyway) */
+	for (i = 0; i < cs.nv; i++) {
+		const struct ta_vert *a = &cs.v[i], *b = &vs->v[i];
+		int k;
+
+		if (fabsf(a->x - b->x) > dpos) dpos = fabsf(a->x - b->x);
+		if (fabsf(a->y - b->y) > dpos) dpos = fabsf(a->y - b->y);
+		if (fabsf(a->z - b->z) > dz) dz = fabsf(a->z - b->z);
+		if (fabsf(a->u - b->u) > duv) duv = fabsf(a->u - b->u);
+		if (fabsf(a->v - b->v) > duv) duv = fabsf(a->v - b->v);
+		for (k = 0; k < 32; k += 8) {
+			int d = abs((int)(a->abgr >> k & 255) - (int)(b->abgr >> k & 255));
+
+			if (d > col) col = d;
+		}
+	}
+	CHECK(dpos < 0.01f && dz < 1e-4f, "%s: positions match (%.4f px, z %.6f)", vgp_scene_name, dpos, dz);
+	CHECK(col <= 1, "%s: colours match (largest difference %d/255)", vgp_scene_name, col);
+	CHECK(duv < 1e-4f, "%s: texture coordinates match (%.6f)", vgp_scene_name, duv);
+}
+
+#define GRID 6
+static GLfloat vg_pos[GRID * GRID * 3], vg_nrm[GRID * GRID * 3], vg_tex[GRID * GRID * 2], vg_colf[GRID * GRID * 4];
+static GLfixed vg_posx[GRID * GRID * 3], vg_nrmx[GRID * GRID * 3], vg_texx[GRID * GRID * 2];
+static GLshort vg_poss[GRID * GRID * 3], vg_texs[GRID * GRID * 2];
+static GLubyte vg_col[GRID * GRID * 4];
+static GLushort vg_idx[(GRID - 1) * (GRID - 1) * 6];
+static GLubyte vg_idx8[(GRID - 1) * (GRID - 1) * 6];
+static int vg_nidx;
+
+static void vgp_mesh(void)	/* a bumpy patch around the origin, about 2 x 2 x 0.6 */
+{
+	int x, y, k = 0;
+
+	for (y = 0; y < GRID; y++)
+		for (x = 0; x < GRID; x++) {
+			int i = y * GRID + x;
+			float fx = x / (float)(GRID - 1), fy = y / (float)(GRID - 1);
+			float nx = 0.4f * sinf(5.f * fx), ny = 0.3f * cosf(4.f * fy), nz = 1.f;
+			float l = sqrtf(nx * nx + ny * ny + nz * nz);
+
+			vg_pos[i * 3] = 2 * fx - 1; vg_pos[i * 3 + 1] = 2 * fy - 1; vg_pos[i * 3 + 2] = 0.3f * sinf(3 * fx + 2 * fy);
+			vg_nrm[i * 3] = nx / l; vg_nrm[i * 3 + 1] = ny / l; vg_nrm[i * 3 + 2] = nz / l;
+			vg_tex[i * 2] = fx * 1.5f; vg_tex[i * 2 + 1] = fy * 0.75f + 0.1f;
+			vg_col[i * 4] = (GLubyte)(40 + 37 * x); vg_col[i * 4 + 1] = (GLubyte)(250 - 41 * y);
+			vg_col[i * 4 + 2] = (GLubyte)(17 * (x + y)); vg_col[i * 4 + 3] = (GLubyte)(255 - 20 * x);
+			for (l = 0; l < 4; l++)
+				vg_colf[i * 4 + (int)l] = vg_col[i * 4 + (int)l] / 255.f;
+			for (l = 0; l < 3; l++) {
+				vg_posx[i * 3 + (int)l] = (GLfixed)(vg_pos[i * 3 + (int)l] * 65536.f);
+				vg_nrmx[i * 3 + (int)l] = (GLfixed)(vg_nrm[i * 3 + (int)l] * 65536.f);
+				vg_poss[i * 3 + (int)l] = (GLshort)(vg_pos[i * 3 + (int)l] * 100.f);
+			}
+			vg_texx[i * 2] = (GLfixed)(vg_tex[i * 2] * 65536.f); vg_texx[i * 2 + 1] = (GLfixed)(vg_tex[i * 2 + 1] * 65536.f);
+			vg_texs[i * 2] = (GLshort)(x * 51); vg_texs[i * 2 + 1] = (GLshort)(y * 40);
+		}
+	for (y = 0; y < GRID - 1; y++)
+		for (x = 0; x < GRID - 1; x++) {
+			int a = y * GRID + x, b = a + GRID;
+
+			vg_idx[k++] = (GLushort)a; vg_idx[k++] = (GLushort)(a + 1); vg_idx[k++] = (GLushort)b;
+			vg_idx[k++] = (GLushort)(a + 1); vg_idx[k++] = (GLushort)(b + 1); vg_idx[k++] = (GLushort)b;
+		}
+	vg_nidx = k;
+	for (k = 0; k < vg_nidx; k++)
+		vg_idx8[k] = (GLubyte)vg_idx[k];
+}
+
+static void vgp_camera(void)
+{
+	glMatrixMode(GL_PROJECTION);
+	glLoadIdentity();
+	glFrustumf(-0.5f, 0.5f, -0.5f, 0.5f, 1.f, 20.f);
+	glMatrixMode(GL_MODELVIEW);
+	glLoadIdentity();
+	glTranslatef(0.1f, -0.05f, -4.f);
+	glRotatef(33.f, 0.3f, 1.f, 0.2f);
+	glDisable(GL_CULL_FACE);
+	glEnableClientState(GL_VERTEX_ARRAY);
+	glVertexPointer(3, GL_FLOAT, 0, vg_pos);
+}
+
+static void vgp_texture(void)
+{
+	static uint8_t img[16 * 8 * 4];
+	GLuint tex;
+
+	memset(img, 0xc0, sizeof(img));
+	glGenTextures(1, &tex);
+	glBindTexture(GL_TEXTURE_2D, tex);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 16, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, img);
+	glEnable(GL_TEXTURE_2D);
+	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+	glTexCoordPointer(2, GL_FLOAT, 0, vg_tex);
+}
+
+static void vgp_light0(void)
+{
+	static const GLfloat dir[] = { 0.3f, 0.5f, 0.8f, 0 }, amb[] = { 0.1f, 0.15f, 0.05f, 1 }, dif[] = { 0.9f, 0.8f, 0.7f, 1 };
+	static const GLfloat mamb[] = { 0.4f, 0.5f, 0.6f, 1 }, mdif[] = { 0.7f, 0.6f, 0.9f, 0.8f }, memi[] = { 0.05f, 0.02f, 0, 1 };
+
+	glEnable(GL_LIGHTING);
+	glEnable(GL_LIGHT0);
+	glLightfv(GL_LIGHT0, GL_POSITION, dir);
+	glLightfv(GL_LIGHT0, GL_AMBIENT, amb);
+	glLightfv(GL_LIGHT0, GL_DIFFUSE, dif);
+	glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT, mamb);
+	glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE, mdif);
+	glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, memi);
+	glEnableClientState(GL_NORMAL_ARRAY);
+	glNormalPointer(GL_FLOAT, 0, vg_nrm);
+}
+
+static void vgp_light1_specular(void)
+{
+	static const GLfloat dir[] = { -0.6f, 0.2f, 0.5f, 0 }, dif[] = { 0.2f, 0.3f, 0.5f, 1 }, spec[] = { 0.9f, 0.9f, 0.6f, 1 };
+	static const GLfloat mspec[] = { 0.8f, 0.7f, 0.9f, 1 };
+
+	glEnable(GL_LIGHT1);
+	glLightfv(GL_LIGHT1, GL_POSITION, dir);
+	glLightfv(GL_LIGHT1, GL_DIFFUSE, dif);
+	glLightfv(GL_LIGHT1, GL_SPECULAR, spec);
+	glLightfv(GL_LIGHT0, GL_SPECULAR, spec);
+	glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, mspec);
+	glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, 12.f);
+}
+
+static void sc_unlit_color(void)
+{
+	vgp_camera();
+	glEnableClientState(GL_COLOR_ARRAY);
+	glColorPointer(4, GL_UNSIGNED_BYTE, 0, vg_col);
+	glDrawElements(GL_TRIANGLES, vg_nidx, GL_UNSIGNED_SHORT, vg_idx);
+}
+static void sc_unlit_const_strip(void)
+{
+	vgp_camera();
+	glColor4f(0.25f, 0.5f, 0.75f, 0.6f);
+	glDrawArrays(GL_TRIANGLE_STRIP, 3, 2 * GRID);
+}
+static void sc_fan_colorf(void)
+{
+	vgp_camera();
+	glEnableClientState(GL_COLOR_ARRAY);
+	glColorPointer(4, GL_FLOAT, 0, vg_colf);
+	glDrawElements(GL_TRIANGLE_FAN, 7, GL_UNSIGNED_BYTE, vg_idx8);
+}
+static void sc_textured(void)
+{
+	vgp_camera();
+	vgp_texture();
+	glColor4f(1, 0.9f, 0.8f, 1);
+	glDrawElements(GL_TRIANGLES, vg_nidx, GL_UNSIGNED_BYTE, vg_idx8);
+}
+static void sc_texmatrix_fixed(void)
+{
+	vgp_camera();
+	vgp_texture();
+	glVertexPointer(3, GL_FIXED, 0, vg_posx);
+	glTexCoordPointer(2, GL_FIXED, 0, vg_texx);
+	glMatrixMode(GL_TEXTURE);
+	glTranslatef(0.25f, 0.5f, 0);
+	glScalef(0.5f, 2.f, 1);
+	glRotatef(30, 0, 0, 1);
+	glMatrixMode(GL_MODELVIEW);
+	glEnableClientState(GL_COLOR_ARRAY);
+	glColorPointer(4, GL_UNSIGNED_BYTE, 0, vg_col);
+	glDrawElements(GL_TRIANGLES, vg_nidx, GL_UNSIGNED_SHORT, vg_idx);
+}
+static void sc_shorts(void)
+{
+	vgp_camera();
+	vgp_texture();
+	glScalef(0.01f, 0.01f, 0.01f);
+	glVertexPointer(3, GL_SHORT, 0, vg_poss);
+	glTexCoordPointer(2, GL_SHORT, 0, vg_texs);
+	glMatrixMode(GL_TEXTURE);
+	glScalef(1 / 255.f, 1 / 200.f, 1);
+	glMatrixMode(GL_MODELVIEW);
+	glDrawElements(GL_TRIANGLES, vg_nidx, GL_UNSIGNED_SHORT, vg_idx);
+}
+static void sc_lit(void)
+{
+	vgp_camera();
+	vgp_light0();
+	glDrawElements(GL_TRIANGLES, vg_nidx, GL_UNSIGNED_SHORT, vg_idx);
+}
+static void sc_lit_textured_strip(void)
+{
+	vgp_camera();
+	vgp_light0();
+	vgp_texture();
+	glDrawArrays(GL_TRIANGLE_STRIP, 0, GRID * 2);
+}
+static void sc_lit_specular_2(void)
+{
+	vgp_camera();
+	vgp_light0();
+	vgp_light1_specular();
+	glNormalPointer(GL_FIXED, 0, vg_nrmx);
+	glDrawElements(GL_TRIANGLES, vg_nidx, GL_UNSIGNED_SHORT, vg_idx);
+}
+static void sc_lit_colormat_normalize(void)
+{
+	vgp_camera();
+	glScalef(1.3f, 0.8f, 1.1f);
+	vgp_light0();
+	vgp_light1_specular();
+	glEnable(GL_NORMALIZE);
+	glEnable(GL_COLOR_MATERIAL);
+	glEnableClientState(GL_COLOR_ARRAY);
+	glColorPointer(4, GL_UNSIGNED_BYTE, 0, vg_col);
+	glDrawElements(GL_TRIANGLES, vg_nidx, GL_UNSIGNED_SHORT, vg_idx);
+}
+static void sc_lit_colormat_current_rescale(void)
+{
+	vgp_camera();
+	glScalef(0.5f, 0.5f, 0.5f);
+	vgp_light0();
+	glEnable(GL_RESCALE_NORMAL);
+	glEnable(GL_COLOR_MATERIAL);
+	glColor4f(0.9f, 0.4f, 0.2f, 0.7f);
+	glDrawElements(GL_TRIANGLES, vg_nidx, GL_UNSIGNED_SHORT, vg_idx);
+}
+static void sc_two_draws(void)	/* a second draw with other matrices and state: new constants, the same program */
+{
+	sc_unlit_color();
+	glTranslatef(0.3f, 0.2f, -1.f);
+	glDrawElements(GL_TRIANGLES, vg_nidx, GL_UNSIGNED_SHORT, vg_idx);
+	glDisableClientState(GL_COLOR_ARRAY);
+	glColor4f(0.2f, 0.9f, 0.4f, 1);
+	glDrawArrays(GL_TRIANGLES, 0, 6);
+}
+static void sc_fog(void)
+{
+	static const GLfloat fc[] = { 0.5f, 0.5f, 0.5f, 1 };
+
+	sc_unlit_color();
+	glEnable(GL_FOG);
+	glFogfv(GL_FOG_COLOR, fc);
+	glDrawElements(GL_TRIANGLES, vg_nidx, GL_UNSIGNED_SHORT, vg_idx);
+}
+static void sc_point_light(void)
+{
+	static const GLfloat pos[] = { 1, 2, 3, 1 };
+
+	vgp_camera();
+	vgp_light0();
+	glLightfv(GL_LIGHT0, GL_POSITION, pos);
+	glDrawElements(GL_TRIANGLES, vg_nidx, GL_UNSIGNED_SHORT, vg_idx);
+}
+static void sc_lines(void)
+{
+	vgp_camera();
+	glDrawArrays(GL_LINE_STRIP, 0, 8);
+}
+static void sc_flat(void)
+{
+	vgp_camera();
+	glShadeModel(GL_FLAT);
+	glEnableClientState(GL_COLOR_ARRAY);
+	glColorPointer(4, GL_UNSIGNED_BYTE, 0, vg_col);
+	glDrawElements(GL_TRIANGLES, vg_nidx, GL_UNSIGNED_SHORT, vg_idx);
+}
+static void sc_small_viewport(void)
+{
+	vgp_camera();
+	glViewport(8, 8, 32, 32);
+	glDrawElements(GL_TRIANGLES, vg_nidx, GL_UNSIGNED_SHORT, vg_idx);
+}
+
+static void test_vgp(void)
+{
+	static struct ta_scene vs;
+	static const struct { const char *name; void (*fn)(void); int vgp; int ins; uint32_t fmt; } scenes[] = {
+		{ "unlit colour array", sc_unlit_color, 1, 7, 0x503 },
+		{ "unlit constant colour strip", sc_unlit_const_strip, 1, 7, 0x3 },
+		{ "fan, float colours", sc_fan_colorf, 1, 7, 0x403 },
+		{ "textured", sc_textured, 1, 8, 0x2003 },
+		{ "texture matrix, fixed point", sc_texmatrix_fixed, 1, 9, 0xa50b },
+		{ "short positions and texcoords", sc_shorts, 1, 9, 0x7008 },
+		{ "one directional light", sc_lit, 1, 14, 0x33 },
+		{ "lit textured strip", sc_lit_textured_strip, 1, 15, 0x2033 },
+		{ "two lights, specular, fixed normals", sc_lit_specular_2, 1, 22, 0xb3 },
+		{ "colour material, normalize, specular", sc_lit_colormat_normalize, 1, 28, 0x533 },
+		{ "colour material from the current colour, rescale", sc_lit_colormat_current_rescale, 1, 14, 0x33 },
+		{ "several draws", sc_two_draws, 1, 7, 0x3 },
+		{ "fog", sc_fog, -1, 0, 0 },
+		{ "positional light", sc_point_light, 0, 0, 0 },
+		{ "lines", sc_lines, 0, 0, 0 },
+		{ "flat shading with a colour array", sc_flat, 0, 0, 0 },
+		{ "viewport smaller than the target", sc_small_viewport, 0, 0, 0 },
+	};
+	unsigned i;
+
+	printf("hardware T&L (VGP) streams\n");
+	vgp_mesh();
+	setenv("N72_HOST_MBX", "1", 1);
+	setenv("N72_GLES_QUAD_STRIPS", "0", 1);
+	setenv("N72_GLES_GUARD_PCT", "400", 1);
+	for (i = 0; i < sizeof(scenes) / sizeof(scenes[0]); i++) {
+		vgp_scene_name = scenes[i].name;
+		if (scenes[i].vgp < 0) {	/* mixed: the first draw on the VGP, the fogged one on the CPU */
+			vgp_compare(scenes[i].fn, &vs, 1);
+			CHECK(vs.vgp_prims == 1 && vs.pass_prims >= 3, "%s: only the plain draw on the VGP (%d, %d passthrough)",
+			      vgp_scene_name, vs.vgp_prims, vs.pass_prims);
+			continue;
+		}
+		vgp_compare(scenes[i].fn, &vs, scenes[i].vgp);
+		if (!scenes[i].vgp)
+			continue;
+		CHECK(vs.max_exec == scenes[i].ins, "%s: %d instructions per vertex (expected %d)", vgp_scene_name,
+		      vs.max_exec, scenes[i].ins);
+		CHECK(vs.last_fmt == scenes[i].fmt, "%s: input format %#x (expected %#x)", vgp_scene_name, vs.last_fmt,
+		      scenes[i].fmt);
+		CHECK(vs.last_enables == 0xf0020004, "%s: enables word %08x", vgp_scene_name, vs.last_enables);
+		CHECK(vs.vp_blocks == 1, "%s: the window transform is sent once (%d)", vgp_scene_name, vs.vp_blocks);
+	}
+	/* word-level checks on one stream: section definition, code load, state block with the window transform */
+	{
+		int k;
+
+		vgp_scene_name = "words";
+		setenv("N72_GLES_VGP", "1", 1);
+		setup(1);
+		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+		sc_unlit_color();
+		glFinish();
+		k = find_word(0x80000004, 0);
+		CHECK(k > 0 && host_ta_words[k + 1] == 0x00001610 && host_ta_words[k + 2] == 0x90100016,
+		      "section 2 = instructions 16..22, page hint 0; code load (%d: %08x %08x)", k,
+		      k > 0 ? host_ta_words[k + 1] : 0, k > 0 ? host_ta_words[k + 2] : 0);
+		/* DP4 oPos.x, v0, c[0]  and  MUL oD0, v2.zyxw, c[0x0f].yyyy */
+		CHECK(k > 0 && host_ta_words[k + 3] == 0xe4e4e408 && host_ta_words[k + 4] == 0x00440000,
+		      "first instruction %08x %08x", host_ta_words[k + 3], host_ta_words[k + 4]);
+		CHECK(k > 0 && host_ta_words[k + 15] == 0xe455c604 && host_ta_words[k + 16] == 0x07c400f2,
+		      "colour instruction %08x %08x", host_ta_words[k + 15], host_ta_words[k + 16]);
+		k = find_word(0x100001e3, 0);
+		CHECK(k > 0 && host_ta_words[k + 3] == 0x503 && host_ta_words[k + 4] == 0 &&
+		      host_ta_words[k + 5] == fb(W / 2) && host_ta_words[k + 6] == fb(W / 2) &&
+		      host_ta_words[k + 7] == fb(H / 2) && host_ta_words[k + 8] == fb(-H / 2) &&
+		      host_ta_words[k + 9] == fb(0.5f) && host_ta_words[k + 10] == fb(0.5f) &&
+		      host_ta_words[k + 11] == 0x3727c5ac, "state block: format, window transform, epsilon (%d)", k);
+		k = find_word(0xa0000005, 0);
+		CHECK(k > 0, "MVP rows and clip rows in constants 0..5");
+		k = find_word(0xf0020004, 0);
+		CHECK(k > 0 && host_ta_words[k - 1] == 0x78020000 && host_ta_words[k + 1] == 0 &&
+		      host_ta_words[k + 2] == fb(vg_pos[0]) && host_ta_words[k + 5] == 0xff00fa28 &&
+		      host_ta_words[k + 6] == 0, "list header, enables, raw vertex 0, x y z colour (%d)", k);
+		CHECK(host_ta_words[k + 1 + 5 * vg_nidx] == 3, "one block for the whole draw, ended by 3");
+		/* hardware culling: GL back faces (clockwise in GL, counter-clockwise in the y-down target) */
+		glEnable(GL_CULL_FACE);
+		glDrawElements(GL_TRIANGLES, vg_nidx, GL_UNSIGNED_SHORT, vg_idx);
+		glFrontFace(GL_CW);
+		glDrawElements(GL_TRIANGLES, vg_nidx, GL_UNSIGNED_SHORT, vg_idx);
+		glFinish();
+		CHECK(find_word(0x78060000, 0) > 0 && find_word(0x780a0000, 0) > find_word(0x78060000, 0),
+		      "cull bits in the list header: 0x40000 then 0x80000");
+		glDisableClientState(GL_VERTEX_ARRAY);
+		teardown();
+		setenv("N72_GLES_VGP", "0", 1);
+	}
+	unsetenv("N72_HOST_MBX");
+	unsetenv("N72_GLES_QUAD_STRIPS");
+	unsetenv("N72_GLES_GUARD_PCT");
+}
+
 int main(void)
 {
 	test_pixmap();
@@ -1420,6 +1974,7 @@ int main(void)
 	test_share_group();
 	test_window_backed();
 	test_ta_stream();
+	test_vgp();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures != 0;
 }

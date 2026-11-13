@@ -23,6 +23,19 @@
  *                 (lines/points) float half width/size, then the VGP enables
  *                 word 0xb00e4000; vertices 0, x, y, z, colour[, u, v]; 2
  *                 ends a primitive inside a block, 3 ends the block
+ *
+ * Hardware transform & lighting (draw_tl, N72_GLES_VGP=1; n72-ramboot/VGP.md):
+ * object-space vertices straight from the client arrays, transformed, lit
+ * and clipped by the vertex processor running one program of ours:
+ *   0x80000004, def              section slot 2: start/end address, constant page hint
+ *   0x90000000 | first << 16 | last, 2 words per instruction
+ *   0xa0000000 | first << 16 | last, 4 floats per constant register
+ *   state block   bit 5 word = input format (a nibble per input register:
+ *                 v0 position, v1 normal, v2 colour, v3 texture coordinates),
+ *                 bit 7 the six window transform words, bit 8 1e-5f
+ *   primitive     header (4 strip, 5 fan, 7 list) | cull bits, then
+ *                 0xf0020004 (clipping on, first section 2, sections 0x4);
+ *                 vertices 0, then the words of v0, v1, v2, v3 as declared
  */
 #include <errno.h>
 #include <stdio.h>
@@ -33,6 +46,7 @@
 #include "gl_context.h"
 #include "mbxmem.h"
 #include "pixfmt.h"
+#include "vgp_asm.h"
 
 #ifndef MBX_TA_ASYNC
 #define MBX_TA_ASYNC		(1 << 8)	/* apple-mbx: return once the render phase starts; seq in render_us */
@@ -56,6 +70,27 @@
 #define ISP_CLEAR_DEPTH	0x22200f00u	/* always, depth write, no colour write */
 #define ISP_CLEAR_BOTH	0x22200e00u
 #define ISP_MASK_RECT	0x22206f80u	/* draw-mask object; | 0x1000 enables drawing inside */
+
+/*
+ * Hardware T&L: our section and constant registers. The firmware's
+ * passthrough program (section 14, instructions 125-128, constant 0x29) is
+ * what every other vertex goes through: stay clear of it.
+ */
+#define TL_SLOT		2
+#define TL_ADDR		16
+#define TL_MAX_INS	104		/* 16 .. 119 */
+#define TL_NCONST	0x50
+#define TL_C_MVP	0x00		/* 4 rows */
+#define TL_C_NEAR	0x04		/* MVP row 2 + row 3: distance to the near plane */
+#define TL_C_FAR	0x05		/* row 3 - row 2 */
+#define TL_C_TEX	0x06		/* 2 rows: u, v */
+#define TL_C_COLOR	0x08		/* constant colour, B G R A, times 256/255 */
+#define TL_C_NMAT	0x09		/* 3 rows */
+#define TL_C_BASE	0x0c		/* lit colour before the lights */
+#define TL_C_EMIS	0x0d		/* colour material: emission */
+#define TL_C_SHIN	0x0e		/* x = shininess */
+#define TL_C_K		0x0f		/* (0, 256/255, 0, 1) */
+#define TL_C_LIGHT	0x30		/* 4 per light: direction, half vector, diffuse, specular */
 
 /* texture combine words [unit 0][class][env] (MBXGLEngine _aui32LayerBlendWord) */
 static const uint32_t combine_tab[5][5] = {
@@ -86,6 +121,14 @@ struct mbx_backend {
 	uint32_t last_isp, last_tsp, last_fmt, last_tex[6], last_hdr;
 	int have_state;
 	struct be_state cur_state;	/* as set by the front end (re-applied after a mid-draw flush) */
+	uint32_t cur_isp, cur_tsp, cur_tex[6];	/* its words (draw_tl re-emits them with its own vertex format) */
+	/* hardware T&L: what the vertex processor holds in this scene */
+	uint32_t tl_key;		/* program loaded into our section (0: none) */
+	float tl_const[TL_NCONST][4];
+	uint8_t tl_const_ok[TL_NCONST];
+	float tl_vp[6];
+	int tl_vp_ok;
+	int opt_tl_fans, opt_tl_block;
 	int sc_x, sc_y, sc_w, sc_h, sc_sent;
 	/* options */
 	int opt_quad_strips, block_strip;
@@ -188,6 +231,10 @@ static void preamble(struct mbx_backend *m)
 	m->sc_sent = 0;
 	m->full_clear_first = 0;
 	m->vp_sent = 0;
+	/* nothing is known about the vertex processor's program and constants in a new scene */
+	m->tl_key = 0;
+	m->tl_vp_ok = 0;
+	memset(m->tl_const_ok, 0, sizeof(m->tl_const_ok));
 }
 
 static void emit_state(struct mbx_backend *m, uint32_t isp, uint32_t tsp, const uint32_t *tex, uint32_t fmt)
@@ -579,7 +626,7 @@ static void build_words(struct mbx_backend *m, const struct be_state *s, uint32_
 static void mbx_state(struct backend *b, const struct be_state *s)
 {
 	struct mbx_backend *m = (struct mbx_backend *)b;
-	uint32_t isp, tsp, tex[6], fmt, hdr;
+	uint32_t isp, tsp, tex[6] = { 0 }, fmt, hdr;
 
 	m->cur_state = *s;
 	if ((s->flags & BE_BLEND) && m->opt_blend_mode == 2 && m->drew) {
@@ -603,6 +650,9 @@ static void mbx_state(struct backend *b, const struct be_state *s)
 		m->blend_scene = want;
 	}
 	build_words(m, s, &isp, &tsp, tex, &fmt, &hdr);
+	m->cur_isp = isp;
+	m->cur_tsp = tsp;
+	memcpy(m->cur_tex, tex, sizeof(m->cur_tex));
 	apply_scissor(m, s);
 	emit_state(m, isp, tsp, ((s->flags & BE_TEXTURE) || m->dest_unit >= 0) ? tex : NULL, fmt);
 	if (hdr != m->last_hdr) {
@@ -732,6 +782,324 @@ full:
 		mbx_state(b, &m->cur_state);
 		mbx_draw(b, prim, v, n, size);
 	}
+}
+
+/* ------------------------------------------- hardware transform & lighting */
+
+struct tl_prog {
+	uint32_t code[2 * TL_MAX_INS];
+	int n, page, err;
+};
+
+static void tl_ins(struct tl_prog *p, int op, int dst, int mask, vgp_src a, vgp_src b, vgp_src c)
+{
+	vgp_src s[3] = { a, b, c };
+	int i;
+
+	if (p->n >= TL_MAX_INS || vgp_ins(&p->code[2 * p->n], 0, op, dst, mask, a, b, c)) {
+		p->err = 1;
+		return;
+	}
+	for (i = 0; i < 3; i++)
+		if (s[i] && (s[i] >> 8 & 3) == 1 && (int)(s[i] & 0x7f) >> 4 > p->page)
+			p->page = (int)(s[i] & 0x7f) >> 4;
+	p->n++;
+}
+
+/* What selects the program: the flags, the light count and which inputs exist. */
+static uint32_t tl_prog_key(const struct be_tl *tl, int tex_plain)
+{
+	return 0x80000000u |
+	       (tl->flags & (BE_TL_LIT | BE_TL_COLOR_MATERIAL | BE_TL_NORMALIZE | BE_TL_SPECULAR | BE_TL_TEX)) |
+	       (tl->col.ptr ? 1u << 8 : 0) | (tex_plain ? 1u << 9 : 0) | (uint32_t)tl->nlights << 12;
+}
+
+/*
+ * The program: clip-space position and the distances to the near and far
+ * planes (the hardware clips; x and y it clips to the target itself),
+ * texture coordinates, and either the colour as it comes or the lit colour:
+ * base + sum over the directional lights of max(N.L, 0) * diffuse
+ * [+ (N.H)^shininess * specular]. Temporaries start at zero for every vertex;
+ * an instruction can read one constant register only.
+ */
+static void tl_build(struct tl_prog *p, const struct be_tl *tl, int tex_plain)
+{
+	const vgp_src pos = VGP_V(0), nrm = VGP_V(1), col = VGP_V(2), tc = VGP_V(3);
+	const vgp_src n = VGP_R(1), acc = VGP_R(2), t5 = VGP_R(5), t6 = VGP_R(6), t7 = VGP_R(7);
+	const vgp_src k_zero = VGP_SWZ(VGP_C(TL_C_K), VGP_XXXX), k_adj = VGP_SWZ(VGP_C(TL_C_K), VGP_YYYY);
+	int lit = (tl->flags & BE_TL_LIT) != 0, cm = (tl->flags & BE_TL_COLOR_MATERIAL) != 0;
+	int spec = (tl->flags & BE_TL_SPECULAR) != 0, i;
+
+	p->n = p->page = p->err = 0;
+	for (i = 0; i < 4; i++)
+		tl_ins(p, VGP_DP4, VGP_OPOS, 1 << i, pos, VGP_C(TL_C_MVP + i), 0);
+	tl_ins(p, VGP_DP4, VGP_OCLIP, VGP_MX, pos, VGP_C(TL_C_NEAR), 0);
+	tl_ins(p, VGP_DP4, VGP_OCLIP, VGP_MY, pos, VGP_C(TL_C_FAR), 0);
+	if (tl->flags & BE_TL_TEX) {
+		if (tex_plain) {
+			tl_ins(p, VGP_MOV, VGP_OT0, VGP_MALL, tc, 0, 0);
+		} else {
+			tl_ins(p, VGP_DP4, VGP_OT0, VGP_MX, tc, VGP_C(TL_C_TEX), 0);
+			tl_ins(p, VGP_DP4, VGP_OT0, VGP_MY, tc, VGP_C(TL_C_TEX + 1), 0);
+		}
+	}
+	if (!lit) {
+		if (tl->col.ptr)
+			tl_ins(p, VGP_MUL, VGP_OD0, VGP_MALL, VGP_SWZ(col, VGP_ZYXW), k_adj, 0);
+		else
+			tl_ins(p, VGP_MOV, VGP_OD0, VGP_MALL, VGP_C(TL_C_COLOR), 0, 0);
+		return;
+	}
+	for (i = 0; i < 3; i++)
+		tl_ins(p, VGP_DP3, VGP_TMP(1), 1 << i, nrm, VGP_C(TL_C_NMAT + i), 0);
+	if (tl->flags & BE_TL_NORMALIZE) {
+		tl_ins(p, VGP_DP3, VGP_TMP(5), VGP_MALL, n, n, 0);
+		tl_ins(p, VGP_RSQ, VGP_TMP(5), VGP_MALL, t5, 0, 0);
+		tl_ins(p, VGP_MUL, VGP_TMP(1), VGP_MX | VGP_MY | VGP_MZ, n, t5, 0);
+	}
+	if (cm) {	/* colour * (scene + light ambient) + emission; alpha = the colour's */
+		tl_ins(p, VGP_MOV, VGP_TMP(5), VGP_MALL, VGP_C(TL_C_EMIS), 0, 0);
+		tl_ins(p, VGP_MAD, VGP_TMP(2), VGP_MALL, col, VGP_C(TL_C_BASE), t5);
+	} else {
+		tl_ins(p, VGP_MOV, VGP_TMP(2), VGP_MALL, VGP_C(TL_C_BASE), 0, 0);
+	}
+	if (spec)
+		tl_ins(p, VGP_MOV, VGP_TMP(6), VGP_MW, VGP_SWZ(VGP_C(TL_C_SHIN), VGP_XXXX), 0, 0);
+	for (i = 0; i < tl->nlights; i++) {
+		int l = TL_C_LIGHT + 4 * i;
+		vgp_src dif = VGP_C(l + 2), d;
+
+		if (cm) {	/* colour * light diffuse (w = 0) */
+			tl_ins(p, VGP_MUL, VGP_TMP(5), VGP_MALL, col, VGP_C(l + 2), 0);
+			dif = t5;
+		}
+		if (spec) {	/* LIT: (1, max(x, 0), x > 0 ? max(y, 0)^w : 0, 1) */
+			tl_ins(p, VGP_DP3, VGP_TMP(6), VGP_MX, n, VGP_C(l), 0);
+			tl_ins(p, VGP_DP3, VGP_TMP(6), VGP_MY, n, VGP_C(l + 1), 0);
+			tl_ins(p, VGP_LIT, VGP_TMP(7), VGP_MALL, t6, 0, 0);
+			d = VGP_SWZ(t7, VGP_YYYY);
+		} else {
+			tl_ins(p, VGP_DP3, VGP_TMP(6), VGP_MALL, n, VGP_C(l), 0);
+			tl_ins(p, VGP_MAX, VGP_TMP(6), VGP_MALL, t6, k_zero, 0);
+			d = t6;
+		}
+		tl_ins(p, VGP_MAD, VGP_TMP(2), VGP_MALL, d, dif, acc);
+		if (spec)
+			tl_ins(p, VGP_MAD, VGP_TMP(2), VGP_MALL, VGP_SWZ(t7, VGP_ZZZZ), VGP_C(l + 3), acc);
+	}
+	tl_ins(p, VGP_MUL, VGP_OD0, VGP_MALL, VGP_SWZ(acc, VGP_ZYXW), k_adj, 0);
+}
+
+/* Constant registers first .. first + n - 1, sent only if the vertex processor does not hold them already. */
+static void tl_consts(struct mbx_backend *m, int first, const float *v, int n)
+{
+	int i;
+
+	for (i = 0; i < n; i++)
+		if (!m->tl_const_ok[first + i] || memcmp(m->tl_const[first + i], v + 4 * i, 16))
+			break;
+	if (i == n)
+		return;
+	put(m, VGP_CONST_WORD(first, first + n - 1));
+	memcpy(&m->words[m->nwords], v, (size_t)n * 16);
+	m->nwords += (uint32_t)n * 4;
+	memcpy(m->tl_const[first], v, (size_t)n * 16);
+	memset(&m->tl_const_ok[first], 1, (size_t)n);
+}
+
+/* state block with our input format (and the window transform when it changed) */
+static void tl_state(struct mbx_backend *m, uint32_t fmt, const float *vp)
+{
+	int textured = (m->cur_state.flags & BE_TEXTURE) != 0, send_vp = !m->tl_vp_ok || memcmp(m->tl_vp, vp, sizeof(m->tl_vp));
+	int i;
+
+	if (!send_vp && m->have_state && m->cur_isp == m->last_isp && m->cur_tsp == m->last_tsp && fmt == m->last_fmt &&
+	    (!textured || !memcmp(m->cur_tex, m->last_tex, 12)))
+		return;
+	put(m, 0x10000063 | (textured ? 0x4 : 0) | (send_vp ? 0x180 : 0));
+	put(m, m->cur_isp);
+	put(m, m->cur_tsp);
+	if (textured) {
+		for (i = 0; i < 3; i++)
+			put(m, m->cur_tex[i]);
+		memcpy(m->last_tex, m->cur_tex, 12);
+	}
+	put(m, fmt);
+	put(m, 0);
+	if (send_vp) {
+		for (i = 0; i < 6; i++)
+			put(m, fbits(vp[i]));
+		put(m, 0x3727c5ac);	/* 1e-5f, as MBXGLEngine sends it */
+		memcpy(m->tl_vp, vp, sizeof(m->tl_vp));
+		m->tl_vp_ok = 1;
+	}
+	m->last_isp = m->cur_isp;
+	m->last_tsp = m->cur_tsp;
+	m->last_fmt = fmt;
+	m->have_state = 1;
+}
+
+static inline uint32_t *tl_copy(uint32_t *w, const struct be_tl_attr *a, unsigned idx)
+{
+	const uint8_t *p = a->ptr + (size_t)idx * (size_t)a->stride;
+
+	if (a->bytes == a->words * 4) {
+		uint32_t t;
+		int i;
+
+		for (i = 0; i < a->words; i++) {
+			memcpy(&t, p + 4 * i, 4);
+			w[i] = t;
+		}
+	} else {
+		w[a->words - 1] = a->fill;
+		memcpy(w, p, a->bytes);
+	}
+	return w + a->words;
+}
+
+static int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
+{
+	struct mbx_backend *m = (struct mbx_backend *)b;
+	const struct be_tl_attr *attr[4];
+	const float *mm = tl->mvp;
+	float c[4 * 8];
+	int lit = (tl->flags & BE_TL_LIT) != 0, textured = (tl->flags & BE_TL_TEX) != 0;
+	int tex_plain, nattr = 0, vw = 1, i, k, count = tl->count, retried = 0, fan_list, block;
+	uint32_t fmt, key, hdr, need, nout, *w;
+
+	if (!b->frame_open || m->dest_unit >= 0 || !tl->pos.ptr)
+		return -1;
+	if (textured != ((m->cur_state.flags & BE_TEXTURE) != 0) || (lit && !tl->nrm.ptr) || (textured && !tl->tex.ptr))
+		return -1;
+	if (tl->mode == GL_TRIANGLES)
+		count -= count % 3;
+	if (count < 3)
+		return 0;
+	fmt = tl->pos.type;
+	attr[nattr++] = &tl->pos;
+	if (lit) {
+		fmt |= (uint32_t)tl->nrm.type << 4;
+		attr[nattr++] = &tl->nrm;
+	}
+	if (tl->col.ptr) {
+		fmt |= (uint32_t)tl->col.type << 8;
+		attr[nattr++] = &tl->col;
+	}
+	if (textured) {
+		fmt |= (uint32_t)tl->tex.type << 12;
+		attr[nattr++] = &tl->tex;
+	}
+	for (i = 0; i < nattr; i++)
+		vw += attr[i]->words;
+	tex_plain = textured && tl->tex_rows[0] == 1.f && tl->tex_rows[1] == 0.f && tl->tex_rows[2] == 0.f &&
+		    tl->tex_rows[3] == 0.f && tl->tex_rows[4] == 0.f && tl->tex_rows[5] == 1.f &&
+		    tl->tex_rows[6] == 0.f && tl->tex_rows[7] == 0.f;
+	key = tl_prog_key(tl, tex_plain);
+
+	fan_list = tl->mode == GL_TRIANGLE_FAN && !m->opt_tl_fans;	/* a fan as a list */
+	block = tl->mode == GL_TRIANGLES || fan_list ? m->opt_tl_block * 3 : 0;	/* vertices per list block */
+	nout = fan_list ? (uint32_t)(count - 2) * 3 : (uint32_t)count;
+	/* program, state, constants, headers, the vertices, end of block */
+	need = 3 + 2 * TL_MAX_INS + 16 + 5 * TL_NCONST + 8 + nout * (uint32_t)vw + (block ? (nout / block + 1) * 3 : 0) + 8;
+again:
+	end_block(m);
+	if (reserve(m, need)) {
+		/* stream full: render what we have and continue in a new scene */
+		if (retried || !m->drew)
+			return -1;
+		retried = 1;
+		b->ops->flush(b);
+		mbx_state(b, &m->cur_state);
+		goto again;
+	}
+	if (key != m->tl_key) {
+		struct tl_prog p;
+
+		tl_build(&p, tl, tex_plain);
+		if (p.err)
+			return -1;
+		put(m, VGP_SECTION_WORD(TL_SLOT));
+		put(m, VGP_SECTION_DEF(TL_ADDR, TL_ADDR + p.n - 1, 0, 1, p.page));
+		put(m, VGP_CODE_WORD(TL_ADDR, TL_ADDR + p.n - 1));
+		memcpy(&m->words[m->nwords], p.code, (size_t)p.n * 8);
+		m->nwords += (uint32_t)p.n * 2;
+		m->tl_key = key;
+	}
+	tl_state(m, fmt, tl->vp);
+
+	/* matrices: GL keeps columns, a constant register holds a row */
+	for (i = 0; i < 4; i++)
+		for (k = 0; k < 4; k++)
+			c[i * 4 + k] = mm[k * 4 + i];
+	for (k = 0; k < 4; k++) {
+		c[16 + k] = mm[k * 4 + 3] + mm[k * 4 + 2];
+		c[20 + k] = mm[k * 4 + 3] - mm[k * 4 + 2];
+	}
+	tl_consts(m, TL_C_MVP, c, 6);
+	if (textured && !tex_plain)
+		tl_consts(m, TL_C_TEX, tl->tex_rows, 2);
+	c[0] = 0.f; c[1] = 256.f / 255.f; c[2] = 0.f; c[3] = 1.f;
+	tl_consts(m, TL_C_K, c, 1);
+	if (!lit) {
+		if (!tl->col.ptr) {
+			c[0] = tl->color[2] * (256.f / 255.f); c[1] = tl->color[1] * (256.f / 255.f);
+			c[2] = tl->color[0] * (256.f / 255.f); c[3] = tl->color[3] * (256.f / 255.f);
+			tl_consts(m, TL_C_COLOR, c, 1);
+		}
+	} else {
+		for (i = 0; i < 3; i++) {
+			c[i * 4] = tl->nmat[i * 3]; c[i * 4 + 1] = tl->nmat[i * 3 + 1];
+			c[i * 4 + 2] = tl->nmat[i * 3 + 2]; c[i * 4 + 3] = 0.f;
+		}
+		tl_consts(m, TL_C_NMAT, c, 3);
+		tl_consts(m, TL_C_BASE, tl->base, 1);
+		if (tl->flags & BE_TL_COLOR_MATERIAL)
+			tl_consts(m, TL_C_EMIS, tl->emission, 1);
+		if (tl->flags & BE_TL_SPECULAR) {
+			c[0] = tl->shininess; c[1] = c[2] = c[3] = 0.f;
+			tl_consts(m, TL_C_SHIN, c, 1);
+		}
+		for (i = 0; i < tl->nlights; i++)
+			tl_consts(m, TL_C_LIGHT + 4 * i, tl->light[i].dir, 4);
+	}
+
+	hdr = (m->last_hdr & 0x0803ffffu) |
+	      (tl->flags & BE_TL_CULL_CCW ? 0x40000u : 0) | (tl->flags & BE_TL_CULL_CW ? 0x80000u : 0);
+	m->drew = 1;
+#define TL_VERTEX(e) do { \
+		unsigned e_ = (unsigned)(e); \
+		*w++ = 0; \
+		for (k = 0; k < nattr; k++) \
+			w = tl_copy(w, attr[k], e_); \
+	} while (0)
+#define TL_INDEX(j) (tl->idx16 ? tl->idx16[j] : tl->idx8 ? tl->idx8[j] : (unsigned)(tl->first + (j)))
+	put(m, hdr | (tl->mode == GL_TRIANGLES || fan_list ? 0x70000000u :
+		      tl->mode == GL_TRIANGLE_STRIP ? 0x40000000u : 0x50000000u));
+	put(m, vgp_enables(1u << TL_SLOT, 0));
+	w = &m->words[m->nwords];
+	for (i = 0; i < (int)nout; i++) {
+		if (block && i && i % block == 0) {	/* a new list block */
+			*w++ = 3;
+			*w++ = hdr | 0x70000000u;
+			*w++ = vgp_enables(1u << TL_SLOT, 0);
+		}
+		if (fan_list) {
+			int r = i % 3;
+
+			TL_VERTEX(TL_INDEX(r ? i / 3 + r : 0));
+		} else {
+			TL_VERTEX(TL_INDEX(i));
+		}
+	}
+	b->stat_tris += tl->mode == GL_TRIANGLES ? count / 3 : count - 2;
+#undef TL_VERTEX
+#undef TL_INDEX
+	*w++ = 3;
+	m->nwords = (uint32_t)(w - m->words);
+	m->block_tris = 0;
+	m->block_strip = 0;
+	return 0;
 }
 
 static void mbx_clear(struct backend *b, uint32_t mask, uint32_t abgr, float depth, int x, int y, int w, int h)
@@ -932,6 +1300,7 @@ static const struct be_ops mbx_ops = {
 	.clear = mbx_clear,
 	.state = mbx_state,
 	.draw = mbx_draw,
+	.draw_tl = mbx_draw_tl,
 	.flush = mbx_be_flush,
 	.finish = mbx_finish,
 	.end = mbx_end,
@@ -955,6 +1324,8 @@ struct backend *be_mbx_create(int fd)
 	m->opt_mipmap = env_int("N72_GLES_MIPMAP", 0);
 	m->opt_block_tris = env_int("N72_GLES_BLOCK_TRIS", 32);
 	m->opt_quad_strips = env_int("N72_GLES_QUAD_STRIPS", 1);
+	m->opt_tl_fans = env_int("N72_GLES_VGP_FANS", 1);	/* hardware fan primitives (else as lists) */
+	m->opt_tl_block = env_int("N72_GLES_VGP_BLOCK_TRIS", 0);	/* triangles per list block; 0: one block per draw, as iOS */
 	m->opt_blend_type = env_int("N72_GLES_BLEND_TYPE", 1);
 	{
 		const char *e = getenv("N72_GLES_BLEND_MODE");
