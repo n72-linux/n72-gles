@@ -19,9 +19,60 @@
  * lights, byte arrays, projective texture coordinates, points and lines.
  */
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "gl_context.h"
+
+/*
+ * N72_GLES_VGP_STATS=1: at exit, how many draws and vertices went to the
+ * hardware and what kept the others on the CPU.
+ */
+enum {
+	R_DRAWN, R_PRIM, R_FOG, R_CLIP_PLANE, R_SCISSOR, R_FLAT, R_VIEWPORT, R_POS_TYPE, R_TEX_PROJ, R_TEX_TYPE,
+	R_COL_TYPE, R_NRM_TYPE, R_LOCAL_LIGHT, R_SHININESS, R_BACKEND, R_COUNT
+};
+static const char *const reason_name[R_COUNT] = {
+	"hardware T&L", "points or lines", "fog", "user clip plane", "scissor (without N72_GLES_HW_SCISSOR)",
+	"flat shading", "viewport smaller than the target", "position array type", "projective texture coordinates",
+	"texture coordinate array type", "colour array type", "normal array type", "positional or spot light",
+	"specular with shininess 0", "backend (no room in the scene, word budget, blend mode)",
+};
+static struct { unsigned long draws, verts; } vgp_stat[R_COUNT];
+static int vgp_stats = -1;
+
+static void vgp_stats_print(void)
+{
+	unsigned long draws = 0, verts = 0;
+	int i;
+
+	for (i = 0; i < R_COUNT; i++) {
+		draws += vgp_stat[i].draws;
+		verts += vgp_stat[i].verts;
+	}
+	if (!draws)
+		return;
+	fprintf(stderr, "n72-gles VGP: %lu draws, %lu vertices\n", draws, verts);
+	for (i = 0; i < R_COUNT; i++)
+		if (vgp_stat[i].draws)
+			fprintf(stderr, "  %8lu draws %9lu vertices (%5.1f%%)  %s%s\n", vgp_stat[i].draws, vgp_stat[i].verts,
+				100.0 * (double)vgp_stat[i].verts / (double)(verts ? verts : 1), i ? "CPU: " : "", reason_name[i]);
+}
+
+static int vgp_count(int reason, int count, int ret)
+{
+	if (vgp_stats < 0) {
+		vgp_stats = getenv("N72_GLES_VGP_STATS") != NULL;
+		if (vgp_stats)
+			atexit(vgp_stats_print);
+	}
+	if (vgp_stats) {
+		vgp_stat[reason].draws++;
+		vgp_stat[reason].verts += (unsigned long)count;
+	}
+	return ret;
+}
+#define CPU(reason) return vgp_count(reason, count, 0)
 
 static int attr(struct be_tl_attr *a, struct gl_context *c, const struct gl_array *arr, int w_one)
 {
@@ -64,21 +115,25 @@ int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 	if (!c->opt_vgp || !c->be->ops->draw_tl || !c->target)
 		return 0;
 	if (mode != GL_TRIANGLES && mode != GL_TRIANGLE_STRIP && mode != GL_TRIANGLE_FAN)
-		return 0;
-	if (c->en_fog || c->en_clip[0] || (c->en_scissor && !c->opt_hw_scissor))
-		return 0;
+		CPU(R_PRIM);
+	if (c->en_fog)
+		CPU(R_FOG);
+	if (c->en_clip[0])
+		CPU(R_CLIP_PLANE);
+	if (c->en_scissor && !c->opt_hw_scissor)
+		CPU(R_SCISSOR);
 	if (c->shade_model != GL_SMOOTH && (lit || ca->enabled))
-		return 0;
+		CPU(R_FLAT);
 	/* the hardware clips to the target, GL to the viewport */
 	if (c->vp_x > 0 || c->vp_y > 0 || c->vp_x + c->vp_w < (int)c->target->width ||
 	    c->vp_y + c->vp_h < (int)c->target->height)
-		return 0;
+		CPU(R_VIEWPORT);
 	if (c->en_cull && c->cull_face == GL_FRONT_AND_BACK)
 		return 1;	/* nothing to draw */
 
 	memset(&tl, 0, sizeof(tl));
 	if (attr(&tl.pos, c, &c->va_vertex, 1))
-		return 0;
+		CPU(R_POS_TYPE);
 	tl.mvp = c->mvp;
 	tl.vp[0] = c->vp_ox; tl.vp[1] = c->vp_sx; tl.vp[2] = c->vp_oy; tl.vp[3] = c->vp_sy;
 	tl.vp[4] = c->vp_oz; tl.vp[5] = c->vp_sz;
@@ -98,13 +153,15 @@ int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 		float us = c->bound[0]->u_scale, vs = c->bound[0]->v_scale;
 
 		if (m[3] != 0.f || m[7] != 0.f || m[11] != 0.f || m[15] != 1.f)
-			return 0;	/* projective */
+			CPU(R_TEX_PROJ);
 		if (ta->enabled) {
-			if (ta->size > 3 || attr(&tl.tex, c, ta, 1))
-				return 0;
+			if (ta->size > 3)
+				CPU(R_TEX_PROJ);
+			if (attr(&tl.tex, c, ta, 1))
+				CPU(R_TEX_TYPE);
 		} else {
 			if (c->texcoord[0][3] != 1.f)
-				return 0;
+				CPU(R_TEX_PROJ);
 			tl.tex.ptr = (const uint8_t *)c->texcoord[0];
 			tl.tex.stride = 0; tl.tex.type = 3; tl.tex.bytes = 12; tl.tex.words = 3;
 		}
@@ -117,13 +174,13 @@ int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 		const uint8_t *p = gl_array_ptr(c, ca);
 
 		if (!p || ca->size != 4)
-			return 0;
+			CPU(R_COL_TYPE);
 		tl.col.ptr = p; tl.col.stride = ca->real_stride; tl.col.bytes = 16; tl.col.words = 4;
 		switch (ca->type) {
 		case GL_UNSIGNED_BYTE: tl.col.type = 5; tl.col.bytes = 4; tl.col.words = 1; break;
 		case GL_FLOAT: tl.col.type = 4; break;
 		case GL_FIXED: tl.col.type = 12; break;
-		default: return 0;
+		default: CPU(R_COL_TYPE);
 		}
 	}
 	memcpy(tl.color, c->color, 16);
@@ -141,7 +198,7 @@ int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 			const uint8_t *p = gl_array_ptr(c, na);
 
 			if (!p)
-				return 0;
+				CPU(R_NRM_TYPE);
 			tl.nrm.ptr = p; tl.nrm.stride = na->real_stride; tl.nrm.bytes = 12; tl.nrm.words = 3;
 			switch (na->type) {
 			case GL_FLOAT: tl.nrm.type = 3; break;
@@ -155,7 +212,7 @@ int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 				tl.nrm.type = 8; tl.nrm.bytes = 6; tl.nrm.words = 2; tl.nrm.fill = 0x00010000;
 				s = 2.f / 65535.f; bias = 0.5f;
 				break;
-			default: return 0;
+			default: CPU(R_NRM_TYPE);
 			}
 		} else {
 			tl.nrm.ptr = (const uint8_t *)c->normal;
@@ -180,7 +237,7 @@ int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 			if (!c->light_on[i])
 				continue;
 			if (l->position[3] != 0.f)
-				return 0;	/* positional / spot: CPU */
+				CPU(R_LOCAL_LIGHT);
 			o = &tl.light[tl.nlights++];
 			o->dir[0] = l->position[0]; o->dir[1] = l->position[1]; o->dir[2] = l->position[2];
 			hx = o->dir[0]; hy = o->dir[1]; hz = o->dir[2] + 1.f;
@@ -196,7 +253,7 @@ int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 		}
 		if (spec_any != 0.f) {
 			if (c->mat.shininess <= 0.f)
-				return 0;	/* pow(0, 0): keep the CPU's answer */
+				CPU(R_SHININESS);	/* pow(0, 0): keep the CPU's answer */
 			tl.flags |= BE_TL_SPECULAR;
 			tl.shininess = c->mat.shininess;
 		}
@@ -213,5 +270,7 @@ int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 		}
 		tl.flags |= BE_TL_LIT;
 	}
-	return c->be->ops->draw_tl(c->be, &tl) == 0;
+	if (c->be->ops->draw_tl(c->be, &tl))
+		CPU(R_BACKEND);
+	return vgp_count(R_DRAWN, count, 1);
 }
