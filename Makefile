@@ -29,6 +29,23 @@ ARMFLAGS   = -O2 -mcpu=arm1176jzf-s -mfpu=vfpv2 -mfloat-abi=hard -ffunction-sect
 HOSTFLAGS  = -O2 -g -Wall -Wextra -Wno-unused-parameter -std=gnu11 -Iinclude -Isrc -Ihost \
              -idirafter $(UAPI) -DN72_HOST
 
+# Profile-guided build of the shared library (see pgo/README). The ARM1176
+# has 16 KiB of instruction cache and a line fill costs it a few hundred
+# cycles while the GPU is busy on the same bus; a profile lets the compiler
+# move what a frame never runs out of the hot functions (hot/cold splitting)
+# and lets the linker put the hot ones together.
+#   make PGO_GEN=1 PGO_RT=/path/libclang_rt.profile-armhf.a   instrumented build
+#   make                                                     uses $(PGO_USE) if it exists
+PGO_USE   ?= pgo/n72gles.profdata
+ifdef PGO_GEN
+PICFLAGS   = -fprofile-generate -DN72_PGO_GEN
+PGO_LINK   = -Wl,-u,__llvm_profile_runtime $(PGO_RT)
+else ifneq ($(wildcard $(PGO_USE)),)
+PICFLAGS   = -fprofile-use=$(PGO_USE) -mllvm -hot-cold-split=true \
+             -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-backend-plugin
+PGO_LINK   = -Wl,-z,keep-text-section-prefix
+endif
+
 GL_SRCS    = src/gl_state.c src/gl_matrix.c src/gl_light.c src/gl_array.c src/gl_draw.c src/gl_vgp.c src/gl_texture.c src/gl_fbo.c
 BE_MBX     = src/be_mbx.c src/mbxmem.c
 BE_SW      = src/be_sw.c
@@ -60,14 +77,14 @@ build/libEGL.a: build/libGLESv1_CM.a
 
 # shared: one library, two standard names (EGL and GL share the context state)
 build/pic/%.o: src/%.c | build/pic
-	$(CC_ARM) $(ARMFLAGS) -fPIC -MMD -MP -c $< -o $@
+	$(CC_ARM) $(ARMFLAGS) $(PICFLAGS) -fPIC -MMD -MP -c $< -o $@
 
 build/pic:
 	mkdir -p $@
 
 build/libn72gles.so.$(SOVER): $(PIC_OBJS) src/exports.map
 	$(CC_ARM) -shared -Wl,-soname,libn72gles.so.$(SOVER) -Wl,--version-script=src/exports.map \
-		-Wl,--gc-sections -o $@ $(PIC_OBJS) -lm -lpthread
+		-Wl,--gc-sections $(PGO_LINK) -o $@ $(PIC_OBJS) -lm -lpthread
 	cp $@ $@.syms	# unstripped, for symbolizing device profiles
 	$(STRIP_ARM) --strip-unneeded $@
 

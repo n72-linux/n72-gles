@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "gl_context.h"
 
 struct gl_context *gl_cur;
@@ -746,6 +747,35 @@ GL_API void GL_APIENTRY glGetClipPlanef(GLenum plane, GLfloat *eq)
 	memcpy(eq, gl_cur->clip_plane[0], sizeof(vec4));
 }
 
+#ifdef N72_PGO_GEN
+/*
+ * The profile-generating build (make PGO_GEN=1): the counters go to
+ * LLVM_PROFILE_FILE every 64 frames or glFinish calls, since the programs
+ * profiled are usually killed rather than left to exit.
+ */
+int __llvm_profile_write_file(void);
+void __llvm_profile_reset_counters(void);
+
+void gl_pgo_tick(void)
+{
+	static unsigned ticks;
+	static time_t reset_at;
+
+	if (!ticks) {
+		/* N72_GLES_PGO_SKIP=seconds: count from then on only (a game without its loading) */
+		const char *e = getenv("N72_GLES_PGO_SKIP");
+
+		reset_at = e ? time(NULL) + atoi(e) : 0;
+	}
+	if (reset_at && time(NULL) >= reset_at) {
+		__llvm_profile_reset_counters();
+		reset_at = 0;
+	}
+	if (!(++ticks & 63))
+		__llvm_profile_write_file();
+}
+#endif
+
 GL_API void GL_APIENTRY glFlush(void)
 {
 	struct gl_context *c = gl_cur;
@@ -760,6 +790,7 @@ GL_API void GL_APIENTRY glFinish(void)
 {
 	struct gl_context *c = gl_cur;
 
+	gl_pgo_tick();
 	if (c->frame_open) {
 		gl_draw_flush_out(c);
 		c->be->ops->finish(c->be);

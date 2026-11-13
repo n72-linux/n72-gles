@@ -1,0 +1,40 @@
+Profile-guided build of libn72gles.so
+=====================================
+
+n72gles.profdata is an execution profile of the library (clang's IR-level
+instrumentation, -fprofile-generate) from the iPod touch 2G: Spore Origins
+in the n72 touchHLE fork, from start through loading and menus into about a
+minute of play. `make` uses it when it is there (PGO_USE in the Makefile):
+the compiler lays the code out by it, moves the blocks a frame never runs
+out of the hot functions (-hot-cold-split) and the linker keeps the hot
+functions together (.text.hot).
+
+Why: the ARM1176 has 16 KiB of instruction cache, a game's draw loop goes
+through its own code, the GL entry points and the whole draw path a hundred
+times a frame, and a cache line fill costs a few hundred cycles while the GPU
+is busy on the same bus. Measured with the PMU (cycles, instructions, I-cache
+misses per frame, same scene): about 7 % fewer cycles per frame on the game's
+main thread, the same instructions.
+
+A function whose source changed since the profile was made is built as
+without one (clang checks a hash per function), so the profile ages slowly;
+make a new one after larger changes to the draw path:
+
+  1. The profiling runtime for the target (not in the n72-alpine image):
+     Alpine's armhf compiler-rt package has
+     usr/lib/llvm22/lib/clang/22/lib/armv6-alpine-linux-musleabihf/libclang_rt.profile-armhf.a
+     (apk --root <empty root with etc/apk/repositories> --arch armhf
+      --keys-dir /usr/share/apk/keys/armhf fetch compiler-rt).
+  2. make clean; make PGO_GEN=1 PGO_RT=/path/libclang_rt.profile-armhf.a build/libn72gles.so.1
+  3. On the device, with that library first in LD_LIBRARY_PATH (and its
+     libEGL.so.1, libGLESv1_CM.so.1, libgbm.so.1 links next to it):
+       LLVM_PROFILE_FILE=/root/x.profraw <program>
+     The counters are written every 64 frames or glFinish calls (programs
+     under test are usually killed). N72_GLES_PGO_SKIP=<seconds> starts
+     counting that long after the first frame.
+  4. llvm-profdata merge -o pgo/n72gles.profdata x.profraw [more.profraw ...]
+  5. make clean; make
+
+The same instrumented library built with
+-fprofile-instr-generate -fcoverage-mapping instead of -fprofile-generate
+gives llvm-cov's execution count for every source line.

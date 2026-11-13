@@ -1033,6 +1033,7 @@ EGLAPI EGLBoolean EGLAPIENTRY eglQueryContext(EGLDisplay d, EGLContext context, 
 
 EGLAPI EGLBoolean EGLAPIENTRY eglSwapBuffers(EGLDisplay d, EGLSurface surface)
 {
+	gl_pgo_tick();
 	struct egl_surface *s;
 
 	if (!dpy_of(d, 1) || !(s = surf_of(surface)))

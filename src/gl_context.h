@@ -462,6 +462,11 @@ GL_API void GL_APIENTRY glRenderbufferWindowBackedN72(GLuint name, GLboolean on)
 extern unsigned gl_window_gen;		/* bumped whenever a window surface moves to a new buffer */
 void gl_fbo_window_check(struct gl_context *c);
 void gl_gpu_sync(struct gl_context *c);
+#ifdef N72_PGO_GEN
+void gl_pgo_tick(void);	/* profile-generating build: a frame or a glFinish went by */
+#else
+static inline void gl_pgo_tick(void) {}
+#endif
 void gl_state_stats(struct gl_context *c, int count);	/* N72_GLES_STATE_STATS */	/* CPU access to GPU memory follows */	/* a window-backed bound FBO follows the window's buffer */
 void gl_fbo_validate(struct gl_context *c);	/* recompose the bound FBO's target if needed */
 /* gl_texture.c */
