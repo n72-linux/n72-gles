@@ -671,6 +671,14 @@ GL_API void GL_APIENTRY glFinish(void)
 		gl_draw_flush_out(c);
 		c->be->ops->finish(c->be);
 	}
+	gl_gpu_sync(c);
+}
+
+/* Wait for a frame the GPU may still be rendering (asynchronous TA frames). */
+void gl_gpu_sync(struct gl_context *c)
+{
+	if (c && c->be && c->be->ops->sync)
+		c->be->ops->sync(c->be);
 }
 
 /* ------------------------------------------------------------- queries */

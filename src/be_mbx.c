@@ -34,6 +34,10 @@
 #include "mbxmem.h"
 #include "pixfmt.h"
 
+#ifndef MBX_TA_ASYNC
+#define MBX_TA_ASYNC		(1 << 8)	/* apple-mbx: return once the render phase starts; seq in render_us */
+#endif
+
 #define TA_INITIAL_WORDS	(64 * 1024)
 #define TA_MAX_WORDS		(1024 * 1024)	/* 4 MiB; the driver copies the stream (N72_GLES_MAX_WORDS) */
 
@@ -85,6 +89,7 @@ struct mbx_backend {
 	int sc_x, sc_y, sc_w, sc_h, sc_sent;
 	/* options */
 	int opt_quad_strips, block_strip;
+	int opt_async;
 	int opt_preamble, opt_discard, opt_dither, opt_twiddle, opt_mipmap, opt_block_tris, opt_verbose;
 	int opt_blend_type, opt_xyzw, opt_clkgate;
 	int opt_blend_mode;	/* 0 translucent object (GL), 1 punch-through object, 2 destination as a texture (MBX2D style) */
@@ -344,14 +349,42 @@ static void mbx_tex_free(struct backend *b, struct gl_texture *t)
 	t->store = NULL;
 }
 
+/*
+ * Asynchronous frames (MBX_TA_ASYNC, N72_GLES_ASYNC=1, the default): the
+ * ioctl returns after the TA phase and the GPU renders while the CPU goes
+ * on. The kernel runs one job at a time and makes the next GPU operation
+ * wait, so only CPU access to GPU memory has to wait here: texture writes,
+ * target reads, glFinish and presenting (mbx_gpu_sync). One render runs at
+ * a time for the whole process (one GPU), hence process-wide state.
+ */
+static int async_fd = -1;
+static uint32_t async_seq;	/* the job still rendering, 0: none */
+static int async_off;		/* the kernel has no MBX_TA_ASYNC */
+
+static void mbx_gpu_sync(void)
+{
+	struct mbx_wait w = { 0 };
+
+	if (!async_seq)
+		return;
+	w.wait_seq = async_seq;
+	w.timeout_ms = 1000;
+	if (mbx_wait_jobs(async_fd, &w))
+		fprintf(stderr, "be_mbx: waiting for frame %u failed: %s\n", async_seq, strerror(errno));
+	async_seq = 0;
+}
+
 static void mbx_target_cpu_read(struct backend *b, struct be_target *t)
 {
+	mbx_gpu_sync();
+	{
 	struct mbx_backend *m = (struct mbx_backend *)b;
 	struct mbx_buf buf = { .cpu = t->cpu, .gpu = t->gpu, .handle = t->handle,
 			       .size = t->stride * t->height, .cached = 1 };
 
 	if (t->cached)
 		mbx_flush(m->fd, &buf, 0, t->stride * t->height);
+	}
 }
 
 /* 2D engine copy (GPU.md "2D copy"): the target into a render-target texture */
@@ -811,8 +844,15 @@ static int mbx_be_flush(struct backend *b)
 			for (i = 0; i < m->nwords; i++)
 				fprintf(stderr, "  ta[%4u] = %08x\n", i, m->words[i]);
 	}
+	if (m->opt_async && !async_off)
+		fr.flags |= MBX_TA_ASYNC;
 	t_sub = m->opt_stats ? now_us() : 0;
 	ret = mbx_ta_submit(m->fd, &fr);
+	if (ret && errno == EINVAL && (fr.flags & MBX_TA_ASYNC)) {
+		async_off = 1;		/* an older kernel: synchronous frames */
+		fr.flags &= ~MBX_TA_ASYNC;
+		ret = mbx_ta_submit(m->fd, &fr);
+	}
 	/*
 	 * Kernels before vmemdup copy the stream with kmalloc: a large scene
 	 * (order 5 for ~100 KB) can fail when memory is fragmented. Reclaim
@@ -829,24 +869,38 @@ static int mbx_be_flush(struct backend *b)
 	b->stat_submits++;
 	b->stat_words += m->nwords;
 	b->stat_ta_us += fr.ta_us;
-	b->stat_render_us += fr.render_us;
+	if (!(fr.flags & MBX_TA_ASYNC))
+		b->stat_render_us += fr.render_us;
 	if (ret)
 		fprintf(stderr, "be_mbx: MBX_IOC_TA_FRAME failed: %s, stage %u status %08x (%u words)\n",
 			strerror(errno), fr.stage, fr.status, m->nwords);
 	else if (m->opt_stats)
 		fprintf(stderr, "be_mbx: %u words, TA %u us, render %u us, ioctl %u us, since scene start %u us\n",
-			m->nwords, fr.ta_us, fr.render_us, (unsigned)(now_us() - t_sub),
+			m->nwords, fr.ta_us, fr.flags & MBX_TA_ASYNC ? 0 : fr.render_us, (unsigned)(now_us() - t_sub),
 			(unsigned)(t_sub - m->t_scene));
 	if (!ret)
 		t->undefined = 0;
+	if (!ret && (fr.flags & MBX_TA_ASYNC)) {
+		async_fd = m->fd;
+		async_seq = fr.render_us;	/* seq */
+	}
 	m->submitted++;
 	preamble(m);
 	return ret;
 }
 
+static void mbx_be_sync(struct backend *b)
+{
+	(void)b;
+	mbx_gpu_sync();
+}
+
 static int mbx_finish(struct backend *b)
 {
-	return mbx_be_flush(b);		/* the ioctl is synchronous */
+	int ret = mbx_be_flush(b);
+
+	mbx_gpu_sync();
+	return ret;
 }
 
 static void mbx_end(struct backend *b)
@@ -871,6 +925,7 @@ static const struct be_ops mbx_ops = {
 	.tex_free = mbx_tex_free,
 	.tex_dirty = mbx_tex_dirty,
 	.target_cpu_read = mbx_target_cpu_read,
+	.sync = mbx_be_sync,
 	.copy_to_tex = mbx_copy_to_tex,
 	.tex_index = mbx_tex_index,
 	.begin = mbx_begin,
@@ -892,6 +947,7 @@ struct backend *be_mbx_create(int fd)
 	m->b.ops = &mbx_ops;
 	m->b.frame_id = 1;
 	m->fd = fd;
+	m->opt_async = env_int("N72_GLES_ASYNC", 1);
 	m->opt_preamble = env_int("N72_GLES_PREAMBLE", 1);
 	m->opt_discard = env_int("N72_GLES_DISCARD", 1);	/* a frame opening with a full colour clear skips the background load */
 	m->opt_dither = env_int("N72_GLES_DITHER", 0);

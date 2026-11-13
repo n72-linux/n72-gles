@@ -733,6 +733,29 @@ static void test_ta_stream(void)
 		be->ops->end(be);
 		host_ta_last = keep;
 	}
+	/* asynchronous frames: submitted with MBX_TA_ASYNC, waited for on sync */
+	{
+		int a0 = host_ta_async, w0 = host_waits;
+
+		be->ops->begin(be, &t);
+		be->ops->state(be, &s);
+		be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
+		be->ops->end(be);
+		CHECK(host_ta_async == a0 + 1, "frame submitted asynchronously (%d)", host_ta_async - a0);
+		be->ops->sync(be);
+		CHECK(host_waits == w0 + 1 && host_seq_waited == host_seq_sub, "sync waits for its sequence number");
+		be->ops->sync(be);
+		CHECK(host_waits == w0 + 1, "nothing left to wait for");
+		be->ops->target_cpu_read(be, &t);
+		CHECK(host_waits == w0 + 1, "a CPU read after sync does not wait again");
+		/* the word checks below look at a full-clear frame */
+		be->ops->begin(be, &t);
+		be->ops->clear(be, GL_COLOR_BUFFER_BIT, 0xff202020, 1.f, 0, 0, 320, 480);
+		be->ops->state(be, &s);
+		be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
+		be->ops->end(be);
+		be->ops->sync(be);
+	}
 	CHECK(host_ta_words[0] == 0x10000010 && host_ta_words[1] == 0, "region clip control first");
 	/* preamble: PRN739 triangle */
 	CHECK(host_ta_words[2] == 0x10000073 && host_ta_words[3] == 0x22200e00 && host_ta_words[8] == 0x78020000 &&

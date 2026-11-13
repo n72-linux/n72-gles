@@ -14,6 +14,8 @@ uint32_t *host_ta_words;
 uint32_t host_ta_count;
 struct mbx_ta_frame host_ta_last;
 int host_ta_submits;
+int host_ta_async, host_waits;
+uint32_t host_seq_sub, host_seq_waited;
 
 int mbx_open(void) { return 1000; }
 
@@ -54,9 +56,24 @@ int mbx_ta_submit(int fd, struct mbx_ta_frame *f)
 		host_ta_count = f->count;
 	}
 	host_ta_last = *f;
+	host_ta_last.flags &= ~(1u << 8);	/* MBX_TA_ASYNC: counted, not compared */
 	host_ta_submits++;
 	f->ta_us = 100;
-	f->render_us = 3000;
+	if (f->flags & (1u << 8)) {
+		host_ta_async++;
+		f->render_us = ++host_seq_sub;	/* seq */
+	} else {
+		f->render_us = 3000;
+	}
+	return 0;
+}
+
+int mbx_wait_jobs(int fd, struct mbx_wait *w)
+{
+	(void)fd;
+	host_waits++;
+	host_seq_waited = w->wait_seq;
+	w->seq_submitted = w->seq_done = host_seq_sub;
 	return 0;
 }
 

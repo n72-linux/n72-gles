@@ -129,6 +129,8 @@ struct be_ops {
 	void (*end)(struct backend *);		/* finish + unbind */
 	/* the CPU is about to read t's colour buffer (after finish): make it coherent; may be NULL */
 	void (*target_cpu_read)(struct backend *, struct be_target *);
+	/* wait until no frame is rendering any more (asynchronous backends); may be NULL */
+	void (*sync)(struct backend *);
 	/* copy w x h pixels at (sx, sy) of an ARGB8888 target into level 0 of a
 	 * linear ARGB8888 texture (t->rt), rows as stored; 0 done, -1 not here */
 	int (*copy_to_tex)(struct backend *, const struct be_target *src, int sx, int sy, int w, int h,
@@ -403,7 +405,8 @@ void gl_fbo_texture_deleted(struct gl_context *c, struct gl_texture *t);
 void gl_fbo_texture_respecified(struct gl_context *c, struct gl_texture *t);	/* new storage */
 GL_API void GL_APIENTRY glRenderbufferWindowBackedN72(GLuint name, GLboolean on);
 extern unsigned gl_window_gen;		/* bumped whenever a window surface moves to a new buffer */
-void gl_fbo_window_check(struct gl_context *c);	/* a window-backed bound FBO follows the window's buffer */
+void gl_fbo_window_check(struct gl_context *c);
+void gl_gpu_sync(struct gl_context *c);	/* CPU access to GPU memory follows */	/* a window-backed bound FBO follows the window's buffer */
 void gl_fbo_validate(struct gl_context *c);	/* recompose the bound FBO's target if needed */
 /* gl_texture.c */
 int gl_tex_make_rt(struct gl_context *c, struct gl_texture *t);

@@ -52,8 +52,10 @@ static struct gl_texture *tex_create(struct gl_context *c, GLuint name)
 
 static void tex_release_store(struct gl_context *c, struct gl_texture *t)
 {
-	if (t->store && c->be)
+	if (t->store && c->be) {
+		gl_gpu_sync(c);
 		c->be->ops->tex_free(c->be, t);
+	}
 	t->store = NULL;
 	t->store_size = 0;
 	t->levels = 0;
@@ -140,6 +142,7 @@ static void tex_before_modify(struct gl_context *c, struct gl_texture *t)
 		gl_draw_flush_out(c);
 		c->be->ops->flush(c->be);
 	}
+	gl_gpu_sync(c);		/* a frame still rendering may sample it */
 }
 
 /* The texture of unit 0 is about to be used: push pending CPU writes. */
