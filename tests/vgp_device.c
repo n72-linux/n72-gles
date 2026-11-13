@@ -245,6 +245,49 @@ static void draw_strip_fan(void)
 	glDrawArrays(GL_TRIANGLE_STRIP, (rings / 3) * (segs + 1), segs + 1);
 }
 
+/*
+ * Six kinds of draw, the first two alternating: each kind's program sits in
+ * a section of its own (four of them), the fifth starts the sections over.
+ */
+static void draw_kinds(void)
+{
+	static const struct { float x, y; } at[] = {
+		{ -0.9f, 1.3f }, { 0.9f, 1.3f }, { -0.9f, 0.45f }, { 0.9f, 0.45f },
+		{ -0.9f, -0.4f }, { 0.9f, -0.4f }, { -0.9f, -1.25f }, { 0.9f, -1.25f },
+	};
+	int i;
+
+	for (i = 0; i < 8; i++) {
+		glPushMatrix();
+		glTranslatef(at[i].x, at[i].y, 0);
+		glScalef(0.4f, 0.4f, 0.4f);
+		glDisable(GL_LIGHTING);
+		glDisable(GL_NORMALIZE);
+		glDisable(GL_TEXTURE_2D);
+		glDisableClientState(GL_COLOR_ARRAY);
+		glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+		glColor4f(0.3f, 0.8f, 0.5f, 1);
+		switch (i) {
+		case 0: case 2: colors(); break;		/* colour array */
+		case 1: case 3: case 7: break;			/* constant colour (7: loaded again after the wrap) */
+		case 4: light0(); break;			/* one light */
+		case 5: light0(); glEnable(GL_NORMALIZE); break;
+		case 6: texture(); glColor4f(1, 1, 1, 1); break;	/* no section left: they start over */
+		}
+		glDrawElements(GL_TRIANGLES, nidx, GL_UNSIGNED_SHORT, idx);
+		glPopMatrix();
+	}
+}
+
+/* a viewport inside the target, the sphere larger than it: clipped by the scissor mask on the VGP path */
+static void su_viewport(void)
+{
+	camera(3.2f);
+	colors();
+	glViewport(W / 4, H / 5, W / 2, H / 2);
+	glScalef(1.7f, 1.7f, 1.7f);
+}
+
 static const struct scene {
 	const char *name;
 	void (*setup)(void);
@@ -263,6 +306,8 @@ static const struct scene {
 	{ "ring_cull", su_unlit, draw_rings, 600 },
 	{ "ring_front", su_front_cull, draw_rings, 600 },
 	{ "mixed", su_unlit, draw_mixed, 1500 },
+	{ "kinds", su_unlit, draw_kinds, 3000 },
+	{ "viewport", su_viewport, draw_mesh, 1500 },
 };
 
 struct result {
@@ -283,6 +328,7 @@ static int run(const struct scene *sc, int vgp, struct result *r)
 	int f;
 
 	setenv("N72_GLES_VGP", vgp ? "1" : "0", 1);
+	setenv("N72_GLES_VP_SCISSOR", vgp ? "1" : "0", 1);	/* (only the "viewport" scene has one smaller than the target) */
 	dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
 	if (!eglInitialize(dpy, NULL, NULL) || !eglChooseConfig(dpy, attribs, &cfg, 1, &n) || n < 1)
 		return -1;

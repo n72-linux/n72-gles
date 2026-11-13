@@ -78,14 +78,47 @@ static void mv_normal_matrix(struct gl_context *c)
 	}
 }
 
+void gl_update_mv_derived(struct gl_context *c)
+{
+	mv_normal_matrix(c);
+	c->mv_identity = mat4_is_identity(c->mv[c->mv_sp]);
+	c->mv_derived_dirty = 0;
+}
+
+/*
+ * A 2D game changes the modelview for nearly every draw (a hundred times a
+ * frame) under a projection from glOrthof: a scale and a translation, for
+ * which the product takes 24 multiplications instead of 64 (the terms left
+ * out are products with the matrix's zeros). What only lighting, fog and
+ * clip planes need of the modelview is left for them to ask for
+ * (gl_mv_derived).
+ */
 void gl_update_matrices(struct gl_context *c)
 {
 	if (c->mv_dirty || c->proj_dirty) {
-		mat4_mul(c->mvp, c->proj[c->proj_sp], c->mv[c->mv_sp]);
-		if (c->mv_dirty) {
-			mv_normal_matrix(c);
-			c->mv_identity = mat4_is_identity(c->mv[c->mv_sp]);
+		const float *p = c->proj[c->proj_sp], *m = c->mv[c->mv_sp];
+
+		if (c->proj_dirty)
+			c->proj_scale_only = p[1] == 0.f && p[2] == 0.f && p[3] == 0.f && p[4] == 0.f &&
+					     p[6] == 0.f && p[7] == 0.f && p[8] == 0.f && p[9] == 0.f &&
+					     p[11] == 0.f && p[15] == 1.f;
+		if (c->proj_scale_only) {
+			float *o = c->mvp;
+			int i;
+
+			for (i = 0; i < 16; i += 4) {
+				float w = m[i + 3];
+
+				o[i] = p[0] * m[i] + p[12] * w;
+				o[i + 1] = p[5] * m[i + 1] + p[13] * w;
+				o[i + 2] = p[10] * m[i + 2] + p[14] * w;
+				o[i + 3] = w;
+			}
+		} else {
+			mat4_mul(c->mvp, p, m);
 		}
+		if (c->mv_dirty)
+			c->mv_derived_dirty = 1;
 		c->mv_dirty = c->proj_dirty = 0;
 	}
 	if (c->tex_identity[0] < 0)
@@ -204,17 +237,34 @@ GL_API void GL_APIENTRY glRotatef(GLfloat angle, GLfloat x, GLfloat y, GLfloat z
 {
 	float len = sqrtf(x * x + y * y + z * z);
 	float a = angle * (3.14159265358979f / 180.f), s = sinf(a), cc = cosf(a), t;
-	mat4 r;
+	float r[11];
 
 	if (len == 0.f)
 		return;
 	x /= len; y /= len; z /= len;
 	t = 1.f - cc;
-	r[0] = x * x * t + cc;	r[4] = x * y * t - z * s;	r[8] = x * z * t + y * s;	r[12] = 0;
-	r[1] = y * x * t + z * s;	r[5] = y * y * t + cc;	r[9] = y * z * t - x * s;	r[13] = 0;
-	r[2] = x * z * t - y * s;	r[6] = y * z * t + x * s;	r[10] = z * z * t + cc;	r[14] = 0;
-	r[3] = 0;			r[7] = 0;			r[11] = 0;			r[15] = 1;
-	glMultMatrixf(r);
+	r[0] = x * x * t + cc;	r[4] = x * y * t - z * s;	r[8] = x * z * t + y * s;
+	r[1] = y * x * t + z * s;	r[5] = y * y * t + cc;	r[9] = y * z * t - x * s;
+	r[2] = x * z * t - y * s;	r[6] = y * z * t + x * s;	r[10] = z * z * t + cc;
+	/*
+	 * current * r: r's fourth row and column are (0 0 0 1), so the first
+	 * three columns are combinations of the current ones and the fourth
+	 * stays (36 multiplications instead of the general product's 64).
+	 */
+	{
+		float *m = cur_matrix(gl_cur);
+		float c0[4], c1[4], c2[4];
+		int j;
+
+		for (j = 0; j < 4; j++) {
+			c0[j] = m[j] * r[0] + m[4 + j] * r[1] + m[8 + j] * r[2];
+			c1[j] = m[j] * r[4] + m[4 + j] * r[5] + m[8 + j] * r[6];
+			c2[j] = m[j] * r[8] + m[4 + j] * r[9] + m[8 + j] * r[10];
+		}
+		memcpy(m, c0, sizeof(c0));
+		memcpy(m + 4, c1, sizeof(c1));
+		memcpy(m + 8, c2, sizeof(c2));
+	}
 }
 
 GL_API void GL_APIENTRY glFrustumf(GLfloat l, GLfloat r, GLfloat b, GLfloat t, GLfloat n, GLfloat f)

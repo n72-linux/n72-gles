@@ -150,12 +150,12 @@ struct be_tl {
 	float emission[4];		/* colour material: added to colour * base; w = 0 */
 	float shininess;
 	int nlights;
-	struct be_tl_light light[GLES_MAX_LIGHTS];
 	struct be_tl_attr pos, nrm, col, tex;
 	GLenum mode;			/* GL_TRIANGLES, GL_TRIANGLE_STRIP, GL_TRIANGLE_FAN */
 	int first, count;
 	const uint8_t *idx8;
 	const uint16_t *idx16;
+	struct be_tl_light light[GLES_MAX_LIGHTS];	/* nlights of them are set; last, so that a draw clears only what is before */
 };
 
 struct backend;
@@ -341,6 +341,8 @@ struct gl_context {
 	mat4 tex[GLES_MAX_TEX_UNITS][GLES_TEX_STACK];
 	int mv_sp, proj_sp, tex_sp[GLES_MAX_TEX_UNITS];
 	int mv_dirty, proj_dirty;
+	int mv_derived_dirty;		/* mv_inv3, mv_scale and mv_identity are stale: gl_mv_derived() before reading them */
+	int proj_scale_only;		/* the projection is a scale and a translation (glOrthof): cheap products */
 	mat4 mvp;			/* derived */
 	float mv_inv3[9];		/* inverse transpose of the upper 3x3 of mv (for normals) */
 	float mv_scale;			/* for GL_RESCALE_NORMAL */
@@ -432,6 +434,8 @@ struct gl_context {
 
 	/* options (env N72_GLES_*) */
 	int opt_hw_cull, opt_hw_scissor, opt_hw_lines, opt_fog_pass, opt_fast2d;
+	int opt_vp_scissor;		/* a viewport that does not cover the target: hardware scissor to it, draws stay on the VGP */
+	int scissor_empty;		/* the hardware scissor leaves nothing: draws are dropped (set with bstate) */
 	int opt_vgp;			/* N72_GLES_VGP: hardware transform & lighting where the backend has it */
 	float guard_band;
 };
@@ -462,6 +466,14 @@ GL_API void GL_APIENTRY glRenderbufferWindowBackedN72(GLuint name, GLboolean on)
 extern unsigned gl_window_gen;		/* bumped whenever a window surface moves to a new buffer */
 void gl_fbo_window_check(struct gl_context *c);
 void gl_gpu_sync(struct gl_context *c);
+void gl_update_mv_derived(struct gl_context *c);
+
+/* The normal matrix, its scale and "is the modelview the identity": only lighting, fog and clip planes ask. */
+static inline void gl_mv_derived(struct gl_context *c)
+{
+	if (c->mv_derived_dirty)
+		gl_update_mv_derived(c);
+}
 #ifdef N72_PGO_GEN
 void gl_pgo_tick(void);	/* profile-generating build: a frame or a glFinish went by */
 #else

@@ -81,7 +81,9 @@
  * passthrough program (section 14, instructions 125-128, constant 0x29) is
  * what every other vertex goes through: stay clear of it.
  */
-#define TL_SLOT		2
+#define TL_SLOT		2		/* our sections: TL_SLOT .. TL_SLOT + TL_NSLOTS - 1 */
+#define TL_NSLOTS	4		/* programs kept loaded in a scene */
+#define TL_NBUILT	4		/* built programs remembered (from scene to scene too) */
 #define TL_ADDR		16
 #define TL_MAX_INS	104		/* 16 .. 119 */
 #define TL_NCONST	0x50
@@ -96,6 +98,14 @@
 #define TL_C_SHIN	0x0e		/* x = shininess */
 #define TL_C_K		0x0f		/* (0, 256/255, 0, 1) */
 #define TL_C_LIGHT	0x30		/* 4 per light: direction, half vector, diffuse, specular */
+
+typedef uint32_t __attribute__((may_alias)) tl_u32;	/* a word of an array of anything */
+
+/* a program for the vertex processor (tl_build): position independent, no jumps */
+struct tl_prog {
+	uint32_t code[2 * TL_MAX_INS];
+	int n, page, err;
+};
 
 /* texture combine words [unit 0][class][env] (MBXGLEngine _aui32LayerBlendWord) */
 static const uint32_t combine_tab[5][5] = {
@@ -128,7 +138,25 @@ struct mbx_backend {
 	struct be_state cur_state;	/* as set by the front end (re-applied after a mid-draw flush) */
 	uint32_t cur_isp, cur_tsp, cur_tex[6];	/* its words (draw_tl re-emits them with its own vertex format) */
 	/* hardware T&L: what the vertex processor holds in this scene */
-	uint32_t tl_key;		/* program loaded into our section (0: none) */
+	/*
+	 * Programs: a game alternates between a few kinds of draw (with and
+	 * without a colour array, lit and unlit), each with a program of its
+	 * own. Up to TL_NSLOTS of them stay loaded, each in a section and an
+	 * address range of its own, and a draw only names its section; before,
+	 * every change of kind built its program anew and sent it again (a
+	 * third of Spore's draws).
+	 */
+	struct {
+		uint32_t key;		/* 0: free */
+		uint8_t start, n;	/* instructions start .. start + n - 1 */
+	} tl_slot[TL_NSLOTS];
+	int tl_slots_used, tl_addr_next;
+	int tl_cur_slot;		/* the section of the draw being set up */
+	struct {
+		uint32_t key;		/* 0: none */
+		struct tl_prog p;
+	} tl_built[TL_NBUILT];
+	int tl_built_next;
 	float tl_const[TL_NCONST][4];
 	uint8_t tl_const_ok[TL_NCONST];
 	float tl_vp[6];
@@ -248,7 +276,9 @@ static void preamble(struct mbx_backend *m)
 	m->full_clear_first = 0;
 	m->vp_sent = 0;
 	/* nothing is known about the vertex processor's program and constants in a new scene */
-	m->tl_key = 0;
+	memset(m->tl_slot, 0, sizeof(m->tl_slot));
+	m->tl_slots_used = 0;
+	m->tl_addr_next = TL_ADDR;
 	m->tl_vp_ok = 0;
 	memset(m->tl_const_ok, 0, sizeof(m->tl_const_ok));
 }
@@ -831,11 +861,6 @@ full:
 
 /* ------------------------------------------- hardware transform & lighting */
 
-struct tl_prog {
-	uint32_t code[2 * TL_MAX_INS];
-	int n, page, err;
-};
-
 static void tl_ins(struct tl_prog *p, int op, int dst, int mask, vgp_src a, vgp_src b, vgp_src c)
 {
 	vgp_src s[3] = { a, b, c };
@@ -950,9 +975,13 @@ static void tl_consts(struct mbx_backend *m, int first, const float *v, int n)
 {
 	int i;
 
-	for (i = 0; i < n; i++)
-		if (!m->tl_const_ok[first + i] || memcmp(m->tl_const[first + i], v + 4 * i, 16))
+	for (i = 0; i < n; i++) {
+		const tl_u32 *have = (const tl_u32 *)m->tl_const[first + i], *want = (const tl_u32 *)(v + 4 * i);
+
+		if (!m->tl_const_ok[first + i] || have[0] != want[0] || have[1] != want[1] ||
+		    have[2] != want[2] || have[3] != want[3])
 			break;
+	}
 	if (i == n)
 		return;
 	put(m, VGP_CONST_WORD(first, first + n - 1));
@@ -1001,8 +1030,6 @@ struct tl_src {
 	uint32_t words;		/* words in the stream */
 	uint32_t bytes, fill;	/* the element's bytes; what the last word holds beyond them */
 };
-
-typedef uint32_t __attribute__((may_alias)) tl_u32;
 
 /*
  * A vertex: the word 0, then every input's words. Two versions: word loads
@@ -1140,10 +1167,14 @@ static inline int tl_same_elem(const struct tl_src *s, uint32_t a, uint32_t b, i
 	if (words_ok) {		/* whole, aligned words (the usual arrays): word compares */
 		const tl_u32 *wa = (const tl_u32 *)pa, *wb = (const tl_u32 *)pb;
 
-		for (k = 0; k < s->words; k++)
-			if (wa[k] != wb[k])
-				return 0;
-		return 1;
+		if (wa[0] != wb[0])
+			return 0;
+		switch (s->words) {
+		case 1: return 1;
+		case 2: return wa[1] == wb[1];
+		case 3: return wa[1] == wb[1] && wa[2] == wb[2];
+		default: return wa[1] == wb[1] && wa[2] == wb[2] && wa[3] == wb[3];
+		}
 	}
 	for (k = 0; k < s->bytes; k++)
 		if (pa[k] != pb[k])
@@ -1184,6 +1215,8 @@ static inline int tl_degenerate(const struct tl_src *pos, uint32_t e, int words_
  */
 #define TL_WIN	96
 
+static int tl_pld_ahead = 18;	/* vertices (three pairs) */
+
 struct tl_quads {
 	int pat[3];		/* the last pair: second triangle's vertex k = first's pat[k], -2 = a new one */
 	int learned;
@@ -1203,10 +1236,17 @@ static int tl_window_indices(uint16_t *idx, const struct tl_src *s, int ns, int 
 		 * The arrays of a big batch are not in the cache (far larger
 		 * than it): start the lines of the pairs after next loading
 		 * while this one is worked on (PLD; harmless past the end).
+		 * N72_GLES_PLD: how many vertices ahead (0: no prefetch).
 		 */
-		for (k = 0; k < ns; k++)
-			if (s[k].stride)
-				__builtin_prefetch(s[k].ptr + (e + 18) * s[k].stride);
+		if (tl_pld_ahead)
+			for (k = 0; k < ns; k++) {
+				const uint8_t *ahead = s[k].ptr + (e + (uint32_t)tl_pld_ahead) * s[k].stride;
+				uint32_t span = 6 * s[k].stride, off;
+
+				/* every cache line of the pair that far ahead (a PLD fetches one) */
+				for (off = 0; off < span; off += 32)
+					__builtin_prefetch(ahead + off);
+			}
 		d0 = tl_degenerate(&s[0], e, words_ok);
 		d1 = tl_degenerate(&s[0], e + 3, words_ok);
 
@@ -1286,19 +1326,50 @@ static int tl_setup(struct mbx_backend *m, const struct be_tl *tl, uint32_t key,
 	float c[4 * 6];
 	int i, k;
 
-	if (key != m->tl_key) {
-		struct tl_prog p;
+	for (i = 0; i < m->tl_slots_used; i++)
+		if (m->tl_slot[i].key == key)
+			break;
+	if (i == m->tl_slots_used) {
+		/* not loaded in this scene: its code, built before or now */
+		const struct tl_prog *p = NULL;
+		int start;
 
-		tl_build(&p, tl, tex_plain);
-		if (p.err)
-			return -1;
-		put(m, VGP_SECTION_WORD(TL_SLOT));
-		put(m, VGP_SECTION_DEF(TL_ADDR, TL_ADDR + p.n - 1, 0, 1, p.page));
-		put(m, VGP_CODE_WORD(TL_ADDR, TL_ADDR + p.n - 1));
-		memcpy(&m->words[m->nwords], p.code, (size_t)p.n * 8);
-		m->nwords += (uint32_t)p.n * 2;
-		m->tl_key = key;
+		for (k = 0; k < TL_NBUILT; k++)
+			if (m->tl_built[k].key == key)
+				p = &m->tl_built[k].p;
+		if (!p) {
+			k = m->tl_built_next;
+			m->tl_built[k].key = 0;
+			tl_build(&m->tl_built[k].p, tl, tex_plain);
+			if (m->tl_built[k].p.err)
+				return -1;
+			m->tl_built[k].key = key;
+			m->tl_built_next = (k + 1) % TL_NBUILT;
+			p = &m->tl_built[k].p;
+		}
+		if (m->tl_slots_used == TL_NSLOTS || m->tl_addr_next + p->n > TL_ADDR + TL_MAX_INS) {
+			/*
+			 * No section or no room left: start over. (A load counts
+			 * for the vertices after it; those already sent keep the
+			 * programs they were sent with.)
+			 */
+			memset(m->tl_slot, 0, sizeof(m->tl_slot));
+			m->tl_slots_used = 0;
+			m->tl_addr_next = TL_ADDR;
+		}
+		i = m->tl_slots_used++;
+		start = m->tl_addr_next;
+		m->tl_addr_next += p->n;
+		put(m, VGP_SECTION_WORD(TL_SLOT + i));
+		put(m, VGP_SECTION_DEF(start, start + p->n - 1, 0, 1, p->page));
+		put(m, VGP_CODE_WORD(start, start + p->n - 1));
+		memcpy(&m->words[m->nwords], p->code, (size_t)p->n * 8);
+		m->nwords += (uint32_t)p->n * 2;
+		m->tl_slot[i].key = key;
+		m->tl_slot[i].start = (uint8_t)start;
+		m->tl_slot[i].n = (uint8_t)p->n;
 	}
+	m->tl_cur_slot = TL_SLOT + i;
 	tl_state(m, fmt, tl->vp);
 
 	/* matrices: GL keeps columns, a constant register holds a row */
@@ -1344,6 +1415,8 @@ static int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 	int tex_plain, nattr = 0, vw = 1, i, count = tl->count, strips, quads = 0, aligned = 1, start, step, chunk, drawn = 0;
 	uint32_t fmt, key, hdr, room, *w;
 	const uint16_t *idx16 = tl->idx16;
+	uint16_t win0[TL_WIN];		/* the indices of a list that fits one window (win0_n of them; -1: not made) */
+	int win0_n = -1;
 
 	if (!b->frame_open || m->dest_unit >= 0 || !tl->pos.ptr)
 		return -1;
@@ -1379,9 +1452,25 @@ static int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 		    tl->tex_rows[6] == 0.f && tl->tex_rows[7] == 0.f;
 	key = tl_prog_key(tl, tex_plain);
 	strips = tl->mode == GL_TRIANGLES && (tl->idx16 || tl->idx8) && m->opt_tl_strips;	/* an indexed list as strips */
-	if (tl->mode == GL_TRIANGLES && !tl->idx16 && !tl->idx8 && m->opt_tl_strips && m->opt_tl_quads &&
-	    tl_list_as_strips(src, nattr, aligned, tl->first, count))
-		strips = quads = 1;			/* a list of quads: the same, with indices made here */
+	if (tl->mode == GL_TRIANGLES && !tl->idx16 && !tl->idx8 && m->opt_tl_strips && m->opt_tl_quads) {
+		/* a list of quads: the same, with indices made here */
+		if (count <= TL_WIN && count >= 6 && tl->first >= 0 && tl->first + count <= 65535) {
+			/*
+			 * One window (most draws: a sprite or a few): its indices are
+			 * made here, once, and say whether strips pay; the draw below
+			 * uses them.
+			 */
+			struct tl_quads q = { { -2, -2, -2 }, 0, 0, 0 };
+
+			win0_n = tl_window_indices(win0, src, nattr, aligned, tl->first, count, &q);
+			if (q.dropped || q.shared * 6 >= count / 3)
+				strips = quads = 1;
+			else
+				win0_n = -1;
+		} else if (tl_list_as_strips(src, nattr, aligned, tl->first, count)) {
+			strips = quads = 1;
+		}
+	}
 
 	/*
 	 * A scene holds max_words (the driver's limit): a draw that does not fit
@@ -1435,7 +1524,7 @@ static int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 			return drawn ? 0 : -1;
 		m->drew = 1;
 		put(m, hdr);
-		put(m, vgp_enables(1u << TL_SLOT, 0));
+		put(m, vgp_enables(1u << m->tl_cur_slot, 0));
 		w = &m->words[m->nwords];
 		if (quads) {
 			/* indices a window at a time, each sent while its vertices are in the cache */
@@ -1444,7 +1533,11 @@ static int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 			uint32_t *w0 = w;
 			int pos;
 
-			for (pos = 0; pos < n; pos += TL_WIN) {
+			if (win0_n >= 0 && n == count) {
+				if (win0_n >= 3)
+					w = aligned ? tl_strips16_a(w, src, nattr, win0, win0_n)
+						    : tl_strips16_u(w, src, nattr, win0, win0_n);
+			} else for (pos = 0; pos < n; pos += TL_WIN) {
 				int wn = n - pos < TL_WIN ? n - pos : TL_WIN;
 				int ni = tl_window_indices(win, src, nattr, aligned, tl->first + start + pos, wn, &q);
 
@@ -1486,6 +1579,34 @@ static int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 		drawn = 1;
 	}
 	b->stat_tris += tl->mode == GL_TRIANGLES ? count / 3 : count - 2;
+	{
+		/*
+		 * N72_GLES_LOG_BIG=n: the first few draws of n vertices or more,
+		 * with the start of their positions: what kind of mesh a game
+		 * sends (which vertices repeat, and where) decides how short its
+		 * stream can be made.
+		 */
+		static int min = -1, left = 8;
+
+		if (min < 0)
+			min = env_int("N72_GLES_LOG_BIG", 0);
+		if (min > 0 && count >= min && left > 0 && src[0].stride && aligned) {
+			left--;
+			fprintf(stderr, "n72-gles big draw: mode %#x, %d vertices from %d, %s, %d attributes, strides",
+				tl->mode, count, tl->first, tl->idx16 ? "16-bit indices" : tl->idx8 ? "8-bit indices" : "no indices",
+				nattr);
+			for (i = 0; i < nattr; i++)
+				fprintf(stderr, " %u", src[i].stride);
+			fprintf(stderr, "; as %s; positions:", quads ? "quad strips" : strips ? "strips" : "sent as it is");
+			for (i = 0; i < 36 && i < count; i++) {
+				const float *p = (const float *)(src[0].ptr + (uint32_t)(tl->first + i) * src[0].stride);
+
+				fprintf(stderr, "%s(%.1f %.1f %.1f)", i % 3 ? " " : "\n   ", (double)p[0], (double)p[1],
+					src[0].words > 2 ? (double)p[2] : 0.);
+			}
+			fprintf(stderr, "\n");
+		}
+	}
 	return 0;
 }
 
@@ -1759,6 +1880,7 @@ struct backend *be_mbx_create(int fd)
 	m->opt_quad_strips = env_int("N72_GLES_QUAD_STRIPS", 1);
 	m->opt_tl_strips = env_int("N72_GLES_VGP_STRIPS", 1);	/* indexed lists: chain triangles that share an edge into strips */
 	m->opt_state_stats = getenv("N72_GLES_STATE_STATS") != NULL;
+	tl_pld_ahead = env_int("N72_GLES_PLD", 18);
 	m->opt_tl_quads = env_int("N72_GLES_VGP_QUADS", 1);	/* non-indexed lists: repeated vertices found by comparing, then strips */
 	m->opt_tl_split = env_int("N72_GLES_VGP_SPLIT", 0);	/* 1: T&L draws may start new scenes (and go in pieces); no budget */
 	m->opt_blend_type = env_int("N72_GLES_BLEND_TYPE", 1);

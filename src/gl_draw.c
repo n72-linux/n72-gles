@@ -187,6 +187,8 @@ static void transform_range(struct draw_env *e, int lo, int hi)
 	/* ortho / 2D: the w row is (0 0 0 1) */
 	int affine = mvp[3] == 0.f && mvp[7] == 0.f && mvp[11] == 0.f && mvp[15] == 1.f;
 
+	if (need_eye)
+		gl_mv_derived(c);
 	memcpy(cur_col, c->color, 16);
 	memcpy(cur_nrm, c->normal, 12);
 	if (lit && na->enabled) {
@@ -997,6 +999,8 @@ static void draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 		dt[2] = dt_now();
 	if (c->state_dirty)
 		gl_update_bstate(c);
+	if (c->scissor_empty)
+		return;
 	gl_state_stats(c, count);
 	{
 		/* N72_GLES_DBG, attributing GPU cost: 16 skips draws from render-target

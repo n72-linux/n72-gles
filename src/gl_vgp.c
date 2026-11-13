@@ -19,6 +19,7 @@
  * lights, byte arrays, projective texture coordinates, points and lines.
  */
 #include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -130,14 +131,14 @@ int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 		CPU(R_SCISSOR);
 	if (c->shade_model != GL_SMOOTH && (lit || ca->enabled))
 		CPU(R_FLAT);
-	/* the hardware clips to the target, GL to the viewport */
-	if (c->vp_x > 0 || c->vp_y > 0 || c->vp_x + c->vp_w < (int)c->target->width ||
-	    c->vp_y + c->vp_h < (int)c->target->height)
+	/* the hardware clips to the target, GL to the viewport (N72_GLES_VP_SCISSOR: the scissor mask does that) */
+	if (!c->opt_vp_scissor && (c->vp_x > 0 || c->vp_y > 0 || c->vp_x + c->vp_w < (int)c->target->width ||
+				   c->vp_y + c->vp_h < (int)c->target->height))
 		CPU(R_VIEWPORT);
 	if (c->en_cull && c->cull_face == GL_FRONT_AND_BACK)
 		return 1;	/* nothing to draw */
 
-	memset(&tl, 0, sizeof(tl));
+	memset(&tl, 0, offsetof(struct be_tl, light));	/* (the lights, half a kilobyte, are written as they are counted) */
 	if (attr(&tl.pos, c, &c->va_vertex, 1))
 		CPU(R_POS_TYPE);
 	tl.mvp = c->mvp;
@@ -192,7 +193,7 @@ int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 	memcpy(tl.color, c->color, 16);
 
 	if (lit) {
-		const float *ma = c->mat.ambient, *md = c->mat.diffuse, *m3 = c->mv_inv3;
+		const float *ma = c->mat.ambient, *md = c->mat.diffuse, *m3 = (gl_mv_derived(c), c->mv_inv3);
 		float amb[3], spec_any = 0.f, s = 1.f;
 		int cm = c->en_color_material && ca->enabled;
 
@@ -245,6 +246,7 @@ int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 			if (l->position[3] != 0.f)
 				CPU(R_LOCAL_LIGHT);
 			o = &tl.light[tl.nlights++];
+			o->dir[3] = o->half[3] = o->diffuse[3] = o->specular[3] = 0.f;
 			o->dir[0] = l->position[0]; o->dir[1] = l->position[1]; o->dir[2] = l->position[2];
 			hx = o->dir[0]; hy = o->dir[1]; hz = o->dir[2] + 1.f;
 			hl = sqrtf(hx * hx + hy * hy + hz * hz);

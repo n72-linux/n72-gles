@@ -34,7 +34,7 @@ void gl_context_init(struct gl_context *c)
 	mat4_identity(c->proj[0]);
 	mat4_identity(c->tex[0][0]);
 	mat4_identity(c->tex[1][0]);
-	c->mv_dirty = c->proj_dirty = 1;
+	c->mv_dirty = c->proj_dirty = c->mv_derived_dirty = 1;
 	c->tex_identity[0] = c->tex_identity[1] = 1;
 	c->depth_near = 0.f;
 	c->depth_far = 1.f;
@@ -96,6 +96,7 @@ void gl_context_init(struct gl_context *c)
 	/* options */
 	c->opt_hw_cull = env_int("N72_GLES_HW_CULL", 0);
 	c->opt_hw_scissor = env_int("N72_GLES_HW_SCISSOR", 0);
+	c->opt_vp_scissor = env_int("N72_GLES_VP_SCISSOR", 0);
 	c->opt_vgp = env_int("N72_GLES_VGP", 0);
 	c->opt_fast2d = env_int("N72_GLES_FAST2D", 1);
 	c->opt_hw_lines = env_int("N72_GLES_HW_LINES", 0);
@@ -264,11 +265,44 @@ void gl_update_bstate(struct gl_context *c)
 
 		s->flags |= cull_cw ? BE_CULL_CW : BE_CULL_CCW;
 	}
-	if (c->opt_hw_scissor && c->en_scissor && c->target) {
-		s->scissor_x = c->sc_x;
-		s->scissor_y = c->target->y_up ? c->sc_y : (int)c->target->height - (c->sc_y + c->sc_h);
-		s->scissor_w = c->sc_w;
-		s->scissor_h = c->sc_h;
+	c->scissor_empty = 0;
+	if (c->target && ((c->opt_hw_scissor && c->en_scissor) || c->opt_vp_scissor)) {
+		/*
+		 * The hardware's scissor (a draw mask): GL's scissor box
+		 * (N72_GLES_HW_SCISSOR=1) and, with N72_GLES_VP_SCISSOR=1, the
+		 * viewport when it does not cover the target: the vertex processor
+		 * clips to the target only, so without the mask such draws are
+		 * clipped on the CPU (gl_vgp_draw). Both work on the hardware
+		 * (tests/vgp_device.c "viewport") and both are off by default: the
+		 * mask is two objects, one of them covering the whole target, and
+		 * every tile of the target then costs the GPU time. Spore draws
+		 * thirty sprites a frame into a 32 x 48 corner of a 512 x 512
+		 * texture; with the mask its frames took 5 ms longer on the GPU,
+		 * for 1 ms less on the CPU.
+		 */
+		int tw = (int)c->target->width, th = (int)c->target->height;
+		int x0 = 0, y0 = 0, x1 = tw, y1 = th;	/* GL window coordinates */
+
+		if (c->opt_hw_scissor && c->en_scissor) {
+			if (c->sc_x > x0) x0 = c->sc_x;
+			if (c->sc_y > y0) y0 = c->sc_y;
+			if (c->sc_x + c->sc_w < x1) x1 = c->sc_x + c->sc_w;
+			if (c->sc_y + c->sc_h < y1) y1 = c->sc_y + c->sc_h;
+		}
+		if (c->opt_vp_scissor) {
+			if (c->vp_x > x0) x0 = c->vp_x;
+			if (c->vp_y > y0) y0 = c->vp_y;
+			if (c->vp_x + c->vp_w < x1) x1 = c->vp_x + c->vp_w;
+			if (c->vp_y + c->vp_h < y1) y1 = c->vp_y + c->vp_h;
+		}
+		if (x1 <= x0 || y1 <= y0) {
+			c->scissor_empty = 1;
+		} else if (x0 > 0 || y0 > 0 || x1 < tw || y1 < th) {
+			s->scissor_x = x0;
+			s->scissor_y = c->target->y_up ? y0 : th - y1;
+			s->scissor_w = x1 - x0;
+			s->scissor_h = y1 - y0;
+		}
 	}
 	{
 		/*
@@ -533,6 +567,7 @@ GL_API void GL_APIENTRY glViewport(GLint x, GLint y, GLsizei w, GLsizei h)
 			gl_cur->target ? gl_cur->target->width : 0, gl_cur->target ? gl_cur->target->height : 0,
 			gl_cur->bound_fb ? " (FBO)" : "");
 	gl_cur->vp_x = x; gl_cur->vp_y = y; gl_cur->vp_w = w; gl_cur->vp_h = h;
+	gl_cur->state_dirty = 1;	/* (the hardware scissor may follow the viewport) */
 	gl_viewport_update(gl_cur);
 }
 

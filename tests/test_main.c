@@ -1864,6 +1864,41 @@ static void sc_two_draws(void)	/* a second draw with other matrices and state: n
 	glColor4f(0.2f, 0.9f, 0.4f, 1);
 	glDrawArrays(GL_TRIANGLES, 0, 6);
 }
+/*
+ * Six kinds of draw in one scene, the first two alternating: a kind's
+ * program is loaded once and stays in its section while others are drawn
+ * (four sections); the fifth kind starts the sections over, after which the
+ * first kind is loaded again.
+ */
+static void sc_program_kinds(void)
+{
+	int i;
+
+	vgp_camera();
+	glColor4f(0.3f, 0.6f, 0.9f, 1);
+	glColorPointer(4, GL_UNSIGNED_BYTE, 0, vg_col);
+	for (i = 0; i < 4; i++) {			/* constant colour, colour array, and again */
+		if (i & 1)
+			glEnableClientState(GL_COLOR_ARRAY);
+		else
+			glDisableClientState(GL_COLOR_ARRAY);
+		glTranslatef(0.05f, 0.02f, -0.1f);
+		glDrawElements(GL_TRIANGLES, vg_nidx, GL_UNSIGNED_SHORT, vg_idx);
+	}
+	glDisableClientState(GL_COLOR_ARRAY);
+	vgp_light0();					/* one light */
+	glDrawElements(GL_TRIANGLES, vg_nidx, GL_UNSIGNED_SHORT, vg_idx);
+	glEnable(GL_NORMALIZE);				/* normalised normals */
+	glDrawElements(GL_TRIANGLES, vg_nidx, GL_UNSIGNED_SHORT, vg_idx);
+	glDisable(GL_NORMALIZE);
+	glDisable(GL_LIGHTING);
+	vgp_texture();					/* textured: no section left */
+	glDrawElements(GL_TRIANGLES, vg_nidx, GL_UNSIGNED_SHORT, vg_idx);
+	glDisable(GL_TEXTURE_2D);			/* constant colour again */
+	glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+	glTranslatef(-0.3f, 0.1f, 0.f);
+	glDrawElements(GL_TRIANGLES, vg_nidx, GL_UNSIGNED_SHORT, vg_idx);
+}
 /* more than a scene holds (N72_GLES_MAX_WORDS=30000 here): lists split by triangles, strips overlap by two vertices */
 #define NLONG 12000
 static GLfloat vg_long[NLONG * 3];
@@ -1980,9 +2015,38 @@ static void test_vgp(void)
 		      vs.max_exec, scenes[i].ins);
 		CHECK(vs.last_fmt == scenes[i].fmt, "%s: input format %#x (expected %#x)", vgp_scene_name, vs.last_fmt,
 		      scenes[i].fmt);
-		CHECK(vs.last_enables == 0xf0020004, "%s: enables word %08x", vgp_scene_name, vs.last_enables);
+		/* (a scene's second kind of draw runs the next section) */
+		CHECK(vs.last_enables == (scenes[i].fn == sc_two_draws ? 0xf0030008 : 0xf0020004), "%s: enables word %08x",
+		      vgp_scene_name, vs.last_enables);
 		CHECK(vs.vp_blocks == 1, "%s: the window transform is sent once (%d)", vgp_scene_name, vs.vp_blocks);
 	}
+	/* N72_GLES_VP_SCISSOR=1: a viewport smaller than the target stays on the VGP, behind a scissor mask */
+	{
+		setenv("N72_GLES_VP_SCISSOR", "1", 1);
+		setenv("N72_GLES_VGP", "1", 1);
+		setup(1);
+		glClearColor(0, 0, 0, 1);
+		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+		host_ta_log_count = 0;
+		sc_small_viewport();
+		glFinish();
+		ta_walk(&vs);
+		glDisableClientState(GL_VERTEX_ARRAY);
+		teardown();
+		unsetenv("N72_GLES_VP_SCISSOR");
+		setenv("N72_GLES_VGP", "0", 1);
+		CHECK(!vs.parse_error && vs.vgp_prims == 1, "viewport smaller than the target, scissored: on the VGP (%d primitives, parse %d)",
+		      vs.vgp_prims, vs.parse_error);
+		CHECK(vs.pass_prims >= 2, "viewport smaller than the target, scissored: the mask's two rectangles are there (%d passthrough primitives)",
+		      vs.pass_prims);
+	}
+	/* programs stay loaded, each in a section of its own, until the sections run out */
+	vgp_scene_name = "six kinds of draw";
+	vgp_compare(sc_program_kinds, &vs, 1);
+	CHECK(vs.prog_loads == 6, "%s: %d program loads (two kinds alternating are loaded once each; six expected)",
+	      vgp_scene_name, vs.prog_loads);
+	CHECK(vs.last_enables == 0xf0030008, "%s: the last draw's enables word %08x (second section after starting over)",
+	      vgp_scene_name, vs.last_enables);
 	/* draws longer than a scene */
 	setenv("N72_GLES_MAX_WORDS", "30000", 1);
 	setenv("N72_GLES_VGP_SPLIT", "1", 1);
