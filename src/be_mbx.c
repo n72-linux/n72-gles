@@ -137,7 +137,8 @@ struct mbx_backend {
 	 * raised again while frames fit.
 	 */
 	uint32_t tl_budget, tl_frame_words, frame_words;
-	int frame_splits;	/* scenes rendered early in this frame because the stream was full */
+	int frame_splits;	/* scenes rendered early because the stream was full */
+	int splitting;		/* the flush under way is one of those */
 	int sc_x, sc_y, sc_w, sc_h, sc_sent;
 	/* options */
 	int opt_quad_strips, block_strip;
@@ -786,7 +787,7 @@ static void mbx_draw(struct backend *b, enum be_prim prim, const struct be_verte
 full:
 	/* stream full: render what we have and continue in a new scene */
 	end_block(m);
-	m->frame_splits++;
+	m->splitting = 1;
 	b->ops->flush(b);
 	if (reserve(m, (uint32_t)n * 8 + 64) == 0) {
 		mbx_state(b, &m->cur_state);
@@ -1219,7 +1220,7 @@ static int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 		if (reserve(m, need)) {
 			/* the scene is full: render what it holds and go on in a new one */
 			if (m->drew) {
-				m->frame_splits++;
+				m->splitting = 1;
 				b->ops->flush(b);
 				mbx_state(b, &m->cur_state);
 				end_block(m);
@@ -1325,10 +1326,34 @@ static void mbx_begin(struct backend *b, struct be_target *t)
 	m->last_hdr = HDR_LIST;
 	m->dest_unit = -1;
 	m->blend_scene = 0;
-	m->frame_splits = 0;
-	m->tl_frame_words = m->frame_words = 0;
+	m->splitting = 0;
 	preamble(m);
 	b->stat_frames++;
+}
+
+/*
+ * The T&L word budget (see struct mbx_backend), settled whenever a scene is
+ * rendered for another reason than a full stream: the scenes since the last
+ * such point are what one frame put into the stream.
+ */
+static void tl_budget_update(struct mbx_backend *m)
+{
+	if (m->tl_frame_words) {
+		if (m->frame_splits) {
+			/* it overflowed with T&L draws in it: give them less next time */
+			uint32_t used = m->tl_frame_words < m->tl_budget ? m->tl_frame_words : m->tl_budget;
+
+			m->tl_budget = used / 4 * 3;
+		} else if (m->frame_words < m->max_words / 4 * 3 && m->tl_budget < m->max_words) {
+			m->tl_budget += m->max_words / 16;
+		}
+	} else if (!m->frame_splits && m->frame_words < m->max_words / 2 && m->tl_budget < m->max_words) {
+		m->tl_budget += m->max_words / 16;	/* there was room: try again */
+	}
+	if (m->tl_budget > m->max_words)
+		m->tl_budget = m->max_words;
+	m->frame_splits = 0;
+	m->tl_frame_words = m->frame_words = 0;
 }
 
 static int mbx_be_flush(struct backend *b)
@@ -1339,8 +1364,10 @@ static int mbx_be_flush(struct backend *b)
 	uint64_t t_sub;
 	int ret;
 
-	if (!b->frame_open || !m->drew)
+	if (!b->frame_open || !m->drew) {
+		m->splitting = 0;
 		return 0;
+	}
 	end_block(m);
 	if (reserve(m, 2))
 		return -1;
@@ -1400,6 +1427,11 @@ static int mbx_be_flush(struct backend *b)
 	b->stat_submits++;
 	b->stat_words += m->nwords;
 	m->frame_words += m->nwords;
+	if (m->splitting)
+		m->frame_splits++;
+	else
+		tl_budget_update(m);
+	m->splitting = 0;
 	b->stat_ta_us += fr.ta_us;
 	if (!(fr.flags & MBX_TA_ASYNC))
 		b->stat_render_us += fr.render_us;
@@ -1437,21 +1469,7 @@ static int mbx_finish(struct backend *b)
 
 static void mbx_end(struct backend *b)
 {
-	struct mbx_backend *m = (struct mbx_backend *)b;
-
 	mbx_be_flush(b);
-	if (m->tl_frame_words) {
-		if (m->frame_splits) {
-			/* the frame overflowed with T&L draws in it: give them less next time */
-			uint32_t used = m->tl_frame_words < m->tl_budget ? m->tl_frame_words : m->tl_budget;
-
-			m->tl_budget = used / 4 * 3;
-		} else if (m->frame_words < m->max_words / 4 * 3 && m->tl_budget < m->max_words) {
-			m->tl_budget += m->max_words / 16;
-		}
-	} else if (!m->frame_splits && m->frame_words < m->max_words / 2 && m->tl_budget < m->max_words) {
-		m->tl_budget += m->max_words / 16;	/* the frame had room: try again */
-	}
 	b->frame_open = 0;
 	b->target = NULL;
 	b->frame_id++;
