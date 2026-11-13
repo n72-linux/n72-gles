@@ -407,7 +407,7 @@ static int mbx_tex_alloc(struct backend *b, struct gl_texture *t)
 {
 	struct mbx_backend *m = (struct mbx_backend *)b;
 	struct mbx_buf buf;
-	int twiddled = m->opt_twiddle && !t->rt, i, ww, hh;
+	int twiddled = m->opt_twiddle && !t->rt && !t->linear, i, ww, hh;
 	uint32_t off = 0, bpp = pixfmt_bpp(t->fmt);
 
 	if (t->levels > 1 && (!m->opt_mipmap || !twiddled))
@@ -430,6 +430,8 @@ static int mbx_tex_alloc(struct backend *b, struct gl_texture *t)
 	return 0;
 }
 
+static void mbx_tex_sync(struct backend *b, struct gl_texture *t);
+
 static void mbx_tex_free(struct backend *b, struct gl_texture *t)
 {
 	struct mbx_backend *m = (struct mbx_backend *)b;
@@ -438,6 +440,7 @@ static void mbx_tex_free(struct backend *b, struct gl_texture *t)
 
 	if (b->frame_open && t->used_frame == b->frame_id)
 		b->ops->flush(b);
+	mbx_tex_sync(b, t);	/* the memory must outlive the render that samples it */
 	mbx_free(m->fd, &buf);
 	t->store = NULL;
 }
@@ -452,6 +455,7 @@ static void mbx_tex_free(struct backend *b, struct gl_texture *t)
  */
 static int async_fd = -1;
 static uint32_t async_seq;	/* the job still rendering, 0: none */
+static uint32_t async_frame;	/* ... and the frame (backend.frame_id) it belongs to */
 static int async_off;		/* the kernel has no MBX_TA_ASYNC */
 static int fence_off;		/* ... or no MBX_TA_FENCE */
 static uint32_t async_fenced_gpu;	/* the running job's target, fenced for the display (0: not) */
@@ -468,6 +472,35 @@ static void mbx_gpu_sync(void)
 		fprintf(stderr, "be_mbx: waiting for frame %u failed: %s\n", async_seq, strerror(errno));
 	async_seq = 0;
 	async_fenced_gpu = 0;
+}
+
+/*
+ * Frame ids are unique in the process (textures of a share group record
+ * the frame that used them, whichever backend drew it), never 0.
+ */
+static uint32_t next_frame_id(void)
+{
+	static uint32_t ctr;
+
+	if (!++ctr)
+		ctr = 1;
+	return ctr;
+}
+
+/*
+ * The CPU is about to write or free a texture's store. Only the frame that
+ * is still rendering can be reading it, and the kernel finishes a job before
+ * it starts the next (apple-mbx.h: "At most one job runs at a time; the next
+ * GPU call waits for it"), so that is the last one submitted: every earlier
+ * frame is complete. A texture that frame did not use needs no wait.
+ * Render-target textures are also written by the GPU (as a frame's target,
+ * by 2D copies): those wait for whatever is running.
+ */
+static void mbx_tex_sync(struct backend *b, struct gl_texture *t)
+{
+	(void)b;
+	if (async_seq && (t->rt || t->used_frame == async_frame))
+		mbx_gpu_sync();
 }
 
 /*
@@ -1803,6 +1836,7 @@ static int mbx_be_flush(struct backend *b)
 	if (!ret && (fr.flags & MBX_TA_ASYNC)) {
 		async_fd = m->fd;
 		async_seq = fr.render_us;	/* seq */
+		async_frame = b->frame_id;
 		async_fenced_gpu = (fr.status & MBX_TA_STATUS_FENCED) ? fr.dst_gpu : 0;
 	}
 	m->submitted++;
@@ -1829,7 +1863,7 @@ static void mbx_end(struct backend *b)
 	mbx_be_flush(b);
 	b->frame_open = 0;
 	b->target = NULL;
-	b->frame_id++;
+	b->frame_id = next_frame_id();
 }
 
 static void mbx_destroy(struct backend *b)
@@ -1845,6 +1879,7 @@ static const struct be_ops mbx_ops = {
 	.tex_alloc = mbx_tex_alloc,
 	.tex_free = mbx_tex_free,
 	.tex_dirty = mbx_tex_dirty,
+	.tex_sync = mbx_tex_sync,
 	.target_cpu_read = mbx_target_cpu_read,
 	.sync = mbx_be_sync,
 	.sync_scanout = mbx_be_sync_scanout,
@@ -1868,7 +1903,7 @@ struct backend *be_mbx_create(int fd)
 	if (!m)
 		return NULL;
 	m->b.ops = &mbx_ops;
-	m->b.frame_id = 1;
+	m->b.frame_id = next_frame_id();
 	m->fd = fd;
 	m->opt_async = env_int("N72_GLES_ASYNC", 1);
 	m->opt_preamble = env_int("N72_GLES_PREAMBLE", 1);

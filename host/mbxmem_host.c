@@ -35,6 +35,9 @@ int mbx_alloc(int fd, uint32_t size, uint32_t flags, struct mbx_buf *b)
 	b->cpu = calloc(1, size);
 	if (!b->cpu)
 		return -1;
+	/* made-up addresses, kept below 32 MiB like the device's (texture word 2 holds address >> 7 in 18 bits) */
+	if (next_gpu + size > 0x2000000)
+		next_gpu = 0x1000000;
 	b->gpu = next_gpu;
 	next_gpu += (size + 4095) & ~4095u;
 	b->handle = b->gpu >> 12;

@@ -452,8 +452,42 @@ The depth buffer stays an MBX allocation (it is never scanned out).
   modifies or deletes a texture that the pending scene references (the ioctl
   is synchronous, so afterwards the buffers are safe to touch). Later scenes
   of the same frame set `MBX_TA_DEPTH_LOAD` and keep the background load.
+- Before the CPU writes or frees a texture's store it waits for the GPU only
+  if the frame still rendering (asynchronous frames) used that texture
+  (`be_ops.tex_sync`; the kernel finishes a job before it starts the next, so
+  that is the last frame submitted). Render-target textures wait for whatever
+  is rendering.
 - Texture images are converted straight into their MBX buffer and cleaned
   (`MBX_SYNC_CLEAN`) before the first draw that uses them.
+
+### Uploads
+
+Stores are twiddled (Morton order: the MBX fetches them about twice as fast
+as linear ones), CPU-cached and cleaned before use; render targets and
+re-specified ARGB8888 streams (`gl_tex_make_rt`) are linear and uncached.
+`store_rect` (`src/gl_texture.c`) has three ways in:
+
+- **Word copies** when the client format is the store's bit for bit or the
+  same bits moved (RGB565, LA88, A8, L8, BGRA8888; RGBA4444/5551 rotated,
+  RGBA8888 with R and B swapped) and the client rows are word aligned. Into a
+  linear store a row is one `memcpy` (or one word loop). Into a twiddled
+  store the image goes in 4x4 blocks: a block is 16 consecutive texels of the
+  store (one 32-byte line of 16-bit texels), put together from its four
+  rows in registers and written front to back in whole words; texels outside
+  whole blocks take the general path. A 256x224 RGB565 frame is 3584 blocks
+  of 8 loads and 8 stores.
+- **The general path**: a texel at a time through `read_gl_pixel` /
+  `pixfmt_write` with a column table (formats that need arithmetic, RGB888,
+  unaligned rows, images below 8 px). `N72_GLES_FAST_UPLOAD=0` sends
+  everything this way (the host tests compare the stores of both).
+- A texture whose level 0 is uploaded again and again in whole rows
+  (`glTexSubImage2D` at x 0 over the full width and at least half the
+  height, or `glTexImage2D` at one size) is a stream. It keeps its twiddled
+  store: the upload is a word copy either way, and the GPU samples it every
+  frame. `N72_GLES_STREAM_LINEAR=1` re-lays such a texture out linear in its
+  own format (RGB565 stays 16-bit; the stride field of texture word 2) for
+  comparing upload time against render time on the device.
+  `N72_GLES_LOG_UPLOADS=1` prints what is uploaded and into which layout.
 - Colour and depth targets are uncached GPU buffers (no sync needed; the
   scan-out buffers are `MBX_ALLOC_CONTIG`).
 

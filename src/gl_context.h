@@ -172,6 +172,9 @@ struct be_ops {
 	int (*tex_alloc)(struct backend *, struct gl_texture *);	/* sizes/levels set; fills tex->store */
 	void (*tex_free)(struct backend *, struct gl_texture *);
 	void (*tex_dirty)(struct backend *, struct gl_texture *);	/* CPU wrote tex->store */
+	/* the CPU is about to write or free tex->store: wait while a frame still rendering
+	 * samples (or renders into) it; may be NULL (then sync) */
+	void (*tex_sync)(struct backend *, struct gl_texture *);
 	uint32_t (*tex_index)(const struct gl_texture *, int level, int x, int y);	/* pixel index in level */
 	/* Frames */
 	void (*begin)(struct backend *, struct be_target *);
@@ -201,7 +204,7 @@ struct backend {
 	const struct be_ops *ops;
 	struct be_target *target;
 	int frame_open;
-	uint32_t frame_id;	/* id of the open (or next) frame; textures record it in used_frame */
+	uint32_t frame_id;	/* id of the open (or next) frame, never 0; textures record it in used_frame */
 	/* statistics for demos */
 	uint32_t stat_frames, stat_submits, stat_tris, stat_words, stat_retries;
 	uint32_t stat_ta_us, stat_render_us;
@@ -233,6 +236,7 @@ struct gl_texture {
 	int twiddled;
 	int has_alpha;			/* some texel uploaded so far is not fully opaque (or unknown: render targets) */
 	int rt;				/* attached to a framebuffer object: linear ARGB8888, uncached */
+	int linear;			/* a stream kept in rows (N72_GLES_STREAM_LINEAR): the backend must not twiddle it */
 	int uploads;			/* level-0 re-uploads into the same storage (streamed textures) */
 	uint32_t used_frame;		/* backend frame number that last referenced it */
 	int dirty;
@@ -473,6 +477,7 @@ extern unsigned gl_window_gen;		/* bumped whenever a window surface moves to a n
 void gl_fbo_window_check(struct gl_context *c);
 int gl_fbo_on_window(struct gl_context *c);
 void gl_gpu_sync(struct gl_context *c);
+extern int gl_opt_fast_upload, gl_opt_stream_linear;	/* gl_texture.c; -1: from the environment */
 void gl_update_mv_derived(struct gl_context *c);
 
 /* The normal matrix, its scale and "is the modelview the identity": only lighting, fog and clip planes ask. */

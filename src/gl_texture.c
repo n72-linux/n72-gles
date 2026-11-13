@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* n72-gles: texture objects, image upload/conversion, texture environment, glReadPixels. */
+#include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -51,10 +52,25 @@ static struct gl_texture *tex_create(struct gl_context *c, GLuint name)
 	return t;
 }
 
+/*
+ * The CPU is about to write or free t's store: wait for a frame the GPU is
+ * still rendering only if that frame uses the texture (the backend knows;
+ * one without tex_sync waits for whatever is rendering).
+ */
+static void tex_sync(struct gl_context *c, struct gl_texture *t)
+{
+	if (!c->be)
+		return;
+	if (c->be->ops->tex_sync)
+		c->be->ops->tex_sync(c->be, t);
+	else
+		gl_gpu_sync(c);
+}
+
 static void tex_release_store(struct gl_context *c, struct gl_texture *t)
 {
 	if (t->store && c->be) {
-		gl_gpu_sync(c);
+		tex_sync(c, t);
 		c->be->ops->tex_free(c->be, t);
 	}
 	t->store = NULL;
@@ -63,6 +79,7 @@ static void tex_release_store(struct gl_context *c, struct gl_texture *t)
 	t->complete = 0;
 	t->has_alpha = 0;
 	t->rt = 0;		/* re-laid-out again if it is still attached (gl_tex_make_rt) */
+	t->linear = 0;
 }
 
 static void tex_destroy(struct gl_context *c, struct gl_texture *t)
@@ -137,14 +154,20 @@ static void tex_check_complete(struct gl_texture *t)
 		t->complete = 1;
 }
 
-/* Before the CPU changes a texture the pending frame may reference: submit the frame. */
+/*
+ * Before the CPU changes a texture: if the pending frame references it,
+ * submit the frame; then wait for the GPU if (and only if) the frame it is
+ * rendering samples this texture. It used to wait for any frame in flight,
+ * so every upload stalled behind the previous frame's render (about 4 ms a
+ * full-screen frame) even into a texture that frame never drew.
+ */
 static void tex_before_modify(struct gl_context *c, struct gl_texture *t)
 {
 	if (c->frame_open && c->be && t->used_frame == c->be->frame_id) {
 		gl_draw_flush_out(c);
 		c->be->ops->flush(c->be);
 	}
-	gl_gpu_sync(c);		/* a frame still rendering may sample it */
+	tex_sync(c, t);
 }
 
 /* The texture of unit 0 is about to be used: push pending CPU writes. */
@@ -300,7 +323,6 @@ static inline uint32_t read_gl_pixel(GLenum format, GLenum type, const uint8_t *
 	}
 }
 
-/* the fast direct conversions (same layout apart from channel order) */
 /* Does the client image hold a texel that is not fully opaque? */
 static int image_has_alpha(GLenum format, GLenum type, const uint8_t *src, int w, int h, int row)
 {
@@ -336,52 +358,216 @@ static int image_has_alpha(GLenum format, GLenum type, const uint8_t *src, int w
 	return 0;
 }
 
-static void store_rect(struct gl_context *c, struct gl_texture *t, int level, int x0, int y0,
-		       int w, int h, GLenum format, GLenum type, const void *pixels)
+/*
+ * Uploads without arithmetic. Most client formats are the store's format
+ * bit for bit (RGB565, LA88, A8, L8, BGRA8888) or the same bits moved
+ * (RGBA4444 / RGBA5551 rotate into ARGB4444 / ARGB1555, RGBA8888 swaps R and
+ * B), so their texels are copied a word at a time instead of going through
+ * read_gl_pixel() and pixfmt_write() one by one. Results are identical.
+ */
+enum { CONV_NONE = 0, CONV_COPY, CONV_ROT4, CONV_ROT1, CONV_SWAP_RB };
+
+int gl_opt_fast_upload = -1;	/* N72_GLES_FAST_UPLOAD (1); the tests compare both paths */
+int gl_opt_stream_linear = -1;	/* N72_GLES_STREAM_LINEAR (0), see gl_tex_make_linear() */
+
+static int direct_conv(const struct gl_texture *t, GLenum format, GLenum type)
+{
+	enum be_texfmt src;
+
+	if (format_of(format, type, &src) || src != t->fmt)
+		return CONV_NONE;	/* (a render target keeps ARGB8888 whatever is uploaded) */
+	switch (src) {
+	case BE_TEX_RGB565: case BE_TEX_LA88: case BE_TEX_A8: case BE_TEX_L8: return CONV_COPY;
+	case BE_TEX_ARGB4444: return CONV_ROT4;
+	case BE_TEX_ARGB1555: return CONV_ROT1;
+	case BE_TEX_ARGB8888:
+		return format == GL_BGRA_EXT ? CONV_COPY : format == GL_RGBA ? CONV_SWAP_RB : CONV_NONE;
+	}
+	return CONV_NONE;
+}
+
+/*
+ * The word loops load the client's rows a word at a time, so they are for
+ * word-aligned rows only (nearly all are; this build takes an unaligned
+ * load a byte at a time, and a loop written for both ends up doing that
+ * for aligned rows too). Other rows keep the texel path.
+ */
+typedef uint32_t __attribute__((may_alias)) u32a;
+typedef uint16_t __attribute__((may_alias)) u16a;
+
+static inline uint32_t ld32(const void *p)
+{
+	return *(const u32a *)p;
+}
+
+/* two 16-bit texels in one word */
+static inline uint32_t conv16x2(uint32_t v, int conv)
+{
+	if (conv == CONV_ROT4)
+		return (v >> 4 & 0x0fff0fffu) | (v << 12 & 0xf000f000u);
+	if (conv == CONV_ROT1)
+		return (v >> 1 & 0x7fff7fffu) | (v << 15 & 0x80008000u);
+	return v;
+}
+
+static inline uint32_t conv32(uint32_t v, int conv)
+{
+	return conv == CONV_SWAP_RB ? (v & 0xff00ff00u) | (v >> 16 & 0xff) | (v & 0xff) << 16 : v;
+}
+
+#define ALWAYS_INLINE static inline __attribute__((always_inline))
+
+ALWAYS_INLINE void row32(uint32_t *d, const uint8_t *s, int w, int conv)
+{
+	int x;
+
+	for (x = 0; x < w; x++)
+		d[x] = conv32(ld32(s + x * 4), conv);
+}
+
+ALWAYS_INLINE void row16(u16a *d, const u16a *s, int w, int conv)
+{
+	int x;
+
+	for (x = 0; x < w; x++)
+		d[x] = (uint16_t)conv16x2(s[x], conv);
+}
+
+/*
+ * Linear store: a row of the image is a row of the store. Plain copies are
+ * one memcpy a row (sequential, whole words: what the write buffer and an
+ * uncached store want). Rows that are converted are word aligned.
+ */
+static void store_rows(struct gl_context *c, struct gl_texture *t, int level, int x0, int y0,
+		       int w, int h, int conv, const uint8_t *src, int row)
 {
 	const struct be_ops *ops = c->be->ops;
-	int ps = gl_pixel_size(format, type), align = c->unpack_align;
-	int row = (w * ps + align - 1) & ~(align - 1);
+	int bpp = pixfmt_bpp(t->fmt), y;
+	uint8_t *base = (uint8_t *)t->store + t->level_off[level];
+
+	for (y = 0; y < h; y++) {
+		const uint8_t *s = src + (size_t)y * row;
+		uint8_t *d = base + (size_t)ops->tex_index(t, level, x0, y0 + y) * bpp;
+
+		if (conv == CONV_COPY)
+			memcpy(d, s, (size_t)w * bpp);
+		else if (bpp == 4)
+			row32((uint32_t *)d, s, w, CONV_SWAP_RB);
+		else if (conv == CONV_ROT4)
+			row16((u16a *)d, (const u16a *)s, w, CONV_ROT4);
+		else
+			row16((u16a *)d, (const u16a *)s, w, CONV_ROT1);
+	}
+}
+
+/*
+ * Twiddled store, 16- and 32-bit texels: a 4x4 block of the image is 16
+ * consecutive texels of the store (y in the even index bits, x in the odd
+ * ones), i.e. one 32-byte line of 16-bit texels. Each block is put
+ * together from its four image rows in registers and written front to back
+ * in whole words; only the jump from block to block follows the Morton
+ * order (a column table). Against the per-texel path this drops the
+ * conversions, the index lookup per texel and the scattered 16-bit stores.
+ */
+
+/* one row of nb blocks, 16-bit texels; drow: the block row in the store, col[]: word offset of each block */
+ALWAYS_INLINE void blocks16(uint32_t *drow, const uint32_t *col, int nb, const uint8_t *s0, const uint8_t *s1,
+			    const uint8_t *s2, const uint8_t *s3, int conv)
+{
+	int bx;
+
+	for (bx = 0; bx < nb; bx++, s0 += 8, s1 += 8, s2 += 8, s3 += 8) {
+		uint32_t *d = drow + col[bx];
+		uint32_t a, b;
+
+		if (!(bx & 3)) {	/* a 32-byte line of each image row is four blocks */
+			__builtin_prefetch(s0 + 64);
+			__builtin_prefetch(s1 + 64);
+			__builtin_prefetch(s2 + 64);
+			__builtin_prefetch(s3 + 64);
+		}
+		/* a = texels (x, y) (x+1, y), b = the row below; a store word is (x, y) (x, y+1) */
+		a = ld32(s0); b = ld32(s1);
+		d[0] = conv16x2((a & 0xffff) | b << 16, conv);
+		d[1] = conv16x2(a >> 16 | (b & 0xffff0000u), conv);
+		a = ld32(s2); b = ld32(s3);
+		d[2] = conv16x2((a & 0xffff) | b << 16, conv);
+		d[3] = conv16x2(a >> 16 | (b & 0xffff0000u), conv);
+		a = ld32(s0 + 4); b = ld32(s1 + 4);
+		d[4] = conv16x2((a & 0xffff) | b << 16, conv);
+		d[5] = conv16x2(a >> 16 | (b & 0xffff0000u), conv);
+		a = ld32(s2 + 4); b = ld32(s3 + 4);
+		d[6] = conv16x2((a & 0xffff) | b << 16, conv);
+		d[7] = conv16x2(a >> 16 | (b & 0xffff0000u), conv);
+	}
+}
+
+ALWAYS_INLINE void blocks32(uint32_t *drow, const uint32_t *col, int nb, const uint8_t *s0, const uint8_t *s1,
+			    const uint8_t *s2, const uint8_t *s3, int conv)
+{
+	int bx;
+
+	for (bx = 0; bx < nb; bx++, s0 += 16, s1 += 16, s2 += 16, s3 += 16) {
+		uint32_t *d = drow + col[bx];
+
+		if (!(bx & 1)) {
+			__builtin_prefetch(s0 + 64);
+			__builtin_prefetch(s1 + 64);
+			__builtin_prefetch(s2 + 64);
+			__builtin_prefetch(s3 + 64);
+		}
+		d[0] = conv32(ld32(s0), conv);       d[1] = conv32(ld32(s1), conv);
+		d[2] = conv32(ld32(s0 + 4), conv);   d[3] = conv32(ld32(s1 + 4), conv);
+		d[4] = conv32(ld32(s2), conv);       d[5] = conv32(ld32(s3), conv);
+		d[6] = conv32(ld32(s2 + 4), conv);   d[7] = conv32(ld32(s3 + 4), conv);
+		d[8] = conv32(ld32(s0 + 8), conv);   d[9] = conv32(ld32(s1 + 8), conv);
+		d[10] = conv32(ld32(s0 + 12), conv); d[11] = conv32(ld32(s1 + 12), conv);
+		d[12] = conv32(ld32(s2 + 8), conv);  d[13] = conv32(ld32(s3 + 8), conv);
+		d[14] = conv32(ld32(s2 + 12), conv); d[15] = conv32(ld32(s3 + 12), conv);
+	}
+}
+
+/* (x0, y0, w, h) are multiples of 4; the level is at least 4x4; src and row are word aligned */
+static void store_blocks(struct gl_context *c, struct gl_texture *t, int level, int x0, int y0,
+			 int w, int h, int conv, const uint8_t *src, int row)
+{
+	const struct be_ops *ops = c->be->ops;
+	int bpp = pixfmt_bpp(t->fmt), nb = w / 4, bx, y;
+	uint32_t *base = (uint32_t *)((uint8_t *)t->store + t->level_off[level]);
+	uint32_t col[GLES_MAX_TEX_SIZE / 4];
+	uint32_t wpb = bpp == 4 ? 16 : 8;		/* words per block */
+	int kind = bpp == 4 ? 4 + (conv == CONV_SWAP_RB) : conv == CONV_ROT4 ? 1 : conv == CONV_ROT1 ? 2 : 0;
+
+	for (bx = 0; bx < nb; bx++)
+		col[bx] = ops->tex_index(t, level, x0 + bx * 4, 0) / 16 * wpb;
+	for (y = 0; y < h; y += 4) {
+		const uint8_t *s0 = src + (size_t)y * row, *s1 = s0 + row, *s2 = s1 + row, *s3 = s2 + row;
+		uint32_t *drow = base + ops->tex_index(t, level, 0, y0 + y) / 16 * wpb;
+
+		/* each call is its own loop, with the conversion a constant */
+		switch (kind) {
+		case 0: blocks16(drow, col, nb, s0, s1, s2, s3, CONV_COPY); break;
+		case 1: blocks16(drow, col, nb, s0, s1, s2, s3, CONV_ROT4); break;
+		case 2: blocks16(drow, col, nb, s0, s1, s2, s3, CONV_ROT1); break;
+		case 4: blocks32(drow, col, nb, s0, s1, s2, s3, CONV_COPY); break;
+		default: blocks32(drow, col, nb, s0, s1, s2, s3, CONV_SWAP_RB); break;
+		}
+	}
+}
+
+/* Any format into any layout, a texel at a time (also the replicated small images). */
+static void store_texels(struct gl_context *c, struct gl_texture *t, int level, int x0, int y0,
+			 int w, int h, GLenum format, GLenum type, const uint8_t *src, int row)
+{
+	const struct be_ops *ops = c->be->ops;
+	int ps = gl_pixel_size(format, type);
 	int bpp = pixfmt_bpp(t->fmt), x, y;
 	uint8_t *base = (uint8_t *)t->store + t->level_off[level];
-	const uint8_t *src = pixels;
-
 	int lw = t->w >> level ? t->w >> level : 1, lh = t->h >> level ? t->h >> level : 1;
 	int repx = (t->sw >> level) / lw, repy = (t->sh >> level) / lh, i, j;
 
 	if (repx < 1) repx = 1;
 	if (repy < 1) repy = 1;
-	if (!t->has_alpha)
-		t->has_alpha = image_has_alpha(format, type, src, w, h, row);
-	{
-		/* N72_GLES_LOG_UPLOADS=1: what is uploaded, and how often (per-frame uploads cost) */
-		static int on = -1, n;
-
-		if (on < 0)
-			on = getenv("N72_GLES_LOG_UPLOADS") != NULL;
-		if (on && (++n <= 40 || n % 200 == 0))
-			fprintf(stderr, "n72-gles: upload #%d tex %u level %d %dx%d at %d,%d of %dx%d, format %x type %x, store fmt %d%s\n",
-				n, t->name, level, w, h, x0, y0, t->w, t->h, format, type, (int)t->fmt,
-				t->twiddled ? " twiddled" : "");
-	}
-	/* fast path: 8-bit RGBA/BGRA into a linear ARGB8888 store (streamed
-	 * frames, render targets): one row at a time, no per-pixel index maths.
-	 * ARGB8888 is 0xAARRGGBB, so B, G, R, A bytes in memory. */
-	if (!t->twiddled && t->fmt == BE_TEX_ARGB8888 && type == GL_UNSIGNED_BYTE &&
-	    (format == GL_RGBA || format == GL_BGRA_EXT) && repx == 1 && repy == 1) {
-		for (y = 0; y < h; y++) {
-			const uint8_t *s = src + (size_t)y * row;
-			uint32_t *d = (uint32_t *)(base + (size_t)ops->tex_index(t, level, x0, y0 + y) * 4);
-
-			if (format == GL_BGRA_EXT) {
-				memcpy(d, s, (size_t)w * 4);
-			} else {
-				for (x = 0; x < w; x++, s += 4)
-					d[x] = (uint32_t)s[3] << 24 | (uint32_t)s[0] << 16 | (uint32_t)s[1] << 8 | s[2];
-			}
-		}
-		return;
-	}
 	/* Any layout (linear or twiddled) indexes a texel as an x part OR a y
 	 * part (the twiddle interleaves disjoint bits), so one column table and a
 	 * row offset per row replace the per-pixel tex_index call. */
@@ -436,6 +622,68 @@ static void store_rect(struct gl_context *c, struct gl_texture *t, int level, in
 	}
 }
 
+static void store_rect(struct gl_context *c, struct gl_texture *t, int level, int x0, int y0,
+		       int w, int h, GLenum format, GLenum type, const void *pixels)
+{
+	int ps = gl_pixel_size(format, type), align = c->unpack_align;
+	int row = (w * ps + align - 1) & ~(align - 1);
+	const uint8_t *src = pixels;
+	int conv;
+
+	if (!t->has_alpha)
+		t->has_alpha = image_has_alpha(format, type, src, w, h, row);
+	{
+		/* N72_GLES_LOG_UPLOADS=1: what is uploaded, and how often (per-frame uploads cost) */
+		static int on = -1, n;
+
+		if (on < 0)
+			on = getenv("N72_GLES_LOG_UPLOADS") != NULL;
+		if (on && (++n <= 40 || n % 200 == 0))
+			fprintf(stderr, "n72-gles: upload #%d tex %u level %d %dx%d at %d,%d of %dx%d, format %x type %x, store fmt %d%s\n",
+				n, t->name, level, w, h, x0, y0, t->w, t->h, format, type, (int)t->fmt,
+				t->twiddled ? " twiddled" : "");
+	}
+	if (w <= 0 || h <= 0)
+		return;
+	if (gl_opt_fast_upload < 0) {
+		const char *e = getenv("N72_GLES_FAST_UPLOAD");	/* 0: every texel through the general path */
+
+		gl_opt_fast_upload = e ? atoi(e) != 0 : 1;
+	}
+	conv = gl_opt_fast_upload ? direct_conv(t, format, type) : CONV_NONE;
+	{
+		/* images below 8 px are replicated into their storage: a texel at a time */
+		int lw = t->w >> level ? t->w >> level : 1, lh = t->h >> level ? t->h >> level : 1;
+
+		if ((t->sw >> level) / lw > 1 || (t->sh >> level) / lh > 1)
+			conv = CONV_NONE;
+	}
+	if (conv && !t->twiddled && (conv == CONV_COPY || !(((uintptr_t)src | (uintptr_t)row) & 3))) {
+		store_rows(c, t, level, x0, y0, w, h, conv, src, row);
+		return;
+	}
+	if (conv && t->twiddled && !(((uintptr_t)src | (uintptr_t)row) & 3) && pixfmt_bpp(t->fmt) >= 2 && (t->sw >> level) >= 4 && (t->sh >> level) >= 4) {
+		/* whole 4x4 blocks in the middle, the texels around them one by one */
+		int xa = (x0 + 3) & ~3, xb = (x0 + w) & ~3, ya = (y0 + 3) & ~3, yb = (y0 + h) & ~3;
+
+		if (xa < xb && ya < yb) {
+#define SUB(x, y) (src + (size_t)((y) - y0) * row + (size_t)((x) - x0) * ps)
+			store_blocks(c, t, level, xa, ya, xb - xa, yb - ya, conv, SUB(xa, ya), row);
+			if (ya > y0)
+				store_texels(c, t, level, x0, y0, w, ya - y0, format, type, src, row);
+			if (yb < y0 + h)
+				store_texels(c, t, level, x0, yb, w, y0 + h - yb, format, type, SUB(x0, yb), row);
+			if (xa > x0)
+				store_texels(c, t, level, x0, ya, xa - x0, yb - ya, format, type, SUB(x0, ya), row);
+			if (xb < x0 + w)
+				store_texels(c, t, level, xb, ya, x0 + w - xb, yb - ya, format, type, SUB(xb, ya), row);
+#undef SUB
+			return;
+		}
+	}
+	store_texels(c, t, level, x0, y0, w, h, format, type, src, row);
+}
+
 /* Box-filter level-1 from level into level+1 (GL_GENERATE_MIPMAP). */
 static void gen_mip_level(struct gl_context *c, struct gl_texture *t, int level)
 {
@@ -463,6 +711,29 @@ static void gen_mip_level(struct gl_context *c, struct gl_texture *t, int level)
 			v = (acc[3] / n) << 24 | (acc[2] / n) << 16 | (acc[1] / n) << 8 | (acc[0] / n);
 			pixfmt_write(t->fmt, db + (size_t)ops->tex_index(t, level + 1, x, y) * bpp, v);
 		}
+}
+
+static int gl_tex_make_linear(struct gl_context *c, struct gl_texture *t);
+
+/*
+ * Level 0 was uploaded again into the same storage. From the third time on
+ * the texture counts as a stream of frames. The uploads themselves are
+ * word copies in either layout (store_rows / store_blocks), so a stream
+ * keeps the twiddled layout the GPU samples fastest; N72_GLES_STREAM_LINEAR=1
+ * re-lays it out linear in its own format instead (one memcpy a row), to
+ * compare the two on the device.
+ */
+static void tex_streamed(struct gl_context *c, struct gl_texture *t, int w, int h)
+{
+	if (t->uploads < 3 && ++t->uploads < 3)
+		return;
+	if (gl_opt_stream_linear < 0) {
+		const char *e = getenv("N72_GLES_STREAM_LINEAR");
+
+		gl_opt_stream_linear = e ? atoi(e) != 0 : 0;
+	}
+	if (gl_opt_stream_linear && t->twiddled && !t->rt && t->levels == 1 && w * h >= 64 * 64)
+		gl_tex_make_linear(c, t);
 }
 
 GL_API void GL_APIENTRY glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei w,
@@ -526,6 +797,8 @@ GL_API void GL_APIENTRY glTexImage2D(GLenum target, GLint level, GLint internalf
 		if (!realloced && t->twiddled && fmt == BE_TEX_ARGB8888 && pixels && ++t->uploads >= 3 &&
 		    w * h >= 64 * 64)
 			gl_tex_make_rt(c, t);
+		else if (!realloced && fmt != BE_TEX_ARGB8888 && pixels)
+			tex_streamed(c, t, w, h);
 		t->texclass = fmt == BE_TEX_ARGB8888 && format == GL_RGB ? BE_TEXCLASS_RGB : gl_tex_class_of(fmt);
 		if (t->rt)	/* a render target keeps its ARGB8888 storage; colours convert */
 			t->texclass = format == GL_RGB || format == GL_LUMINANCE ? BE_TEXCLASS_RGB : BE_TEXCLASS_RGBA;
@@ -577,6 +850,9 @@ GL_API void GL_APIENTRY glTexSubImage2D(GLenum target, GLint level, GLint x, GLi
 	if (level >= t->levels || !pixels)
 		return;
 	tex_before_modify(c, t);
+	/* whole rows of most of the image, again and again: an emulator's or a video's frames */
+	if (level == 0 && x == 0 && w == t->w && h * 2 >= t->h)
+		tex_streamed(c, t, w, h);
 	store_rect(c, t, level, x, y, w, h, format, type, pixels);
 	if (t->generate_mipmap && level == 0) {
 		int i;
@@ -660,6 +936,51 @@ int gl_tex_make_rt(struct gl_context *c, struct gl_texture *t)
 	t->texclass = oldclass == BE_TEXCLASS_RGB || oldclass == BE_TEXCLASS_L ? BE_TEXCLASS_RGB : BE_TEXCLASS_RGBA;
 	t->dirty = 1;
 	tex_check_complete(t);
+	c->state_dirty = 1;
+	return 0;
+}
+
+/*
+ * Re-lay a twiddled texture out linear (rows with a stride) in the format
+ * it has: level 0 only, pixels kept. The hardware samples linear textures
+ * of every format (texture word 2's stride field; es1cube -F 565 was right
+ * on the device while linear was the default layout), but fetches them
+ * slower than twiddled ones, so this is only for streams, and optional.
+ */
+static int gl_tex_make_linear(struct gl_context *c, struct gl_texture *t)
+{
+	const struct be_ops *ops;
+	uint8_t *keep;
+	int x, y, bpp;
+
+	if (!c->be || !t->store || t->levels != 1)
+		return -1;
+	if (!t->twiddled)
+		return 0;
+	ops = c->be->ops;
+	bpp = pixfmt_bpp(t->fmt);
+	keep = malloc((size_t)t->sw * t->sh * bpp);
+	if (!keep)
+		return -1;
+	for (y = 0; y < t->sh; y++)
+		for (x = 0; x < t->sw; x++)
+			memcpy(keep + ((size_t)y * t->sw + x) * bpp,
+			       (const uint8_t *)t->store + (size_t)ops->tex_index(t, 0, x, y) * bpp, bpp);
+	ops->tex_free(c->be, t);
+	t->store = NULL;
+	t->linear = 1;
+	if (ops->tex_alloc(c->be, t)) {
+		free(keep);
+		t->store = NULL;
+		t->linear = 0;
+		t->complete = 0;
+		return -1;
+	}
+	for (y = 0; y < t->sh; y++)
+		memcpy((uint8_t *)t->store + (size_t)ops->tex_index(t, 0, 0, y) * bpp,
+		       keep + (size_t)y * t->sw * bpp, (size_t)t->sw * bpp);
+	free(keep);
+	t->dirty = 1;
 	c->state_dirty = 1;
 	return 0;
 }

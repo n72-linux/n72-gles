@@ -1421,6 +1421,229 @@ static void test_gbm_surface(void)
 	gbm_device_destroy(gd);
 }
 
+/*
+ * Uploads on the MBX backend (host stub: stores in malloc memory, twiddled
+ * as on the device). The word-copy paths must leave exactly the bytes the
+ * texel-by-texel path leaves, for every format and for rectangles that are
+ * not whole 4x4 blocks.
+ */
+static const struct up_fmt {
+	const char *name;
+	GLenum format, type;
+	int ps;
+} up_fmts[] = {
+	{ "RGB565", GL_RGB, GL_UNSIGNED_SHORT_5_6_5, 2 },
+	{ "RGBA4444", GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, 2 },
+	{ "RGBA5551", GL_RGBA, GL_UNSIGNED_SHORT_5_5_5_1, 2 },
+	{ "LA88", GL_LUMINANCE_ALPHA, GL_UNSIGNED_BYTE, 2 },
+	{ "RGBA8888", GL_RGBA, GL_UNSIGNED_BYTE, 4 },
+	{ "BGRA8888", GL_BGRA_EXT, GL_UNSIGNED_BYTE, 4 },
+	{ "RGB888", GL_RGB, GL_UNSIGNED_BYTE, 3 },
+	{ "A8", GL_ALPHA, GL_UNSIGNED_BYTE, 1 },
+};
+
+static uint32_t up_rand(void)
+{
+	static uint32_t x = 0x1234567;
+
+	x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+	return x;
+}
+
+static void up_fill(uint8_t *p, size_t n)
+{
+	size_t i;
+
+	for (i = 0; i < n; i++)
+		p[i] = (uint8_t)(up_rand() >> 8);
+}
+
+/* the same uploads into two textures, one by each path (client rows at img + off); 1 if the stores are equal */
+static int up_same(const struct up_fmt *f, int tw, int th, const int (*rects)[4], int nrects, int off, int *twiddled)
+{
+	static uint32_t img32[512 * 512 + 2];
+	uint8_t *img = (uint8_t *)img32 + off;
+	GLuint tex[2];
+	struct gl_texture *t[2];
+	uint32_t seed = up_rand() | 1;
+	int k, r, same;
+
+	glGenTextures(2, tex);
+	glPixelStorei(GL_UNPACK_ALIGNMENT, f->ps == 3 ? 1 : f->ps);
+	for (k = 0; k < 2; k++) {
+		gl_opt_fast_upload = k;		/* 0: texel by texel (the reference) */
+		glBindTexture(GL_TEXTURE_2D, tex[k]);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		for (r = -1; r < nrects; r++) {
+			int w = r < 0 ? tw : rects[r][2], h = r < 0 ? th : rects[r][3], i;
+			uint32_t x = seed + (uint32_t)r * 977;
+
+			for (i = 0; i < w * h * f->ps; i++) {	/* the same bytes for both textures */
+				x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+				img[i] = (uint8_t)(x >> 8);
+			}
+			if (r < 0)
+				glTexImage2D(GL_TEXTURE_2D, 0, f->format, tw, th, 0, f->format, f->type, img);
+			else
+				glTexSubImage2D(GL_TEXTURE_2D, 0, rects[r][0], rects[r][1], w, h, f->format, f->type, img);
+		}
+		t[k] = gl_tex_lookup(gl_cur, tex[k]);
+	}
+	gl_opt_fast_upload = 1;
+	glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+	same = t[0]->store && t[1]->store && t[0]->store_size == t[1]->store_size &&
+	       t[0]->twiddled == t[1]->twiddled && t[0]->fmt == t[1]->fmt &&
+	       !memcmp(t[0]->store, t[1]->store, t[0]->store_size) && t[0]->has_alpha == t[1]->has_alpha;
+	*twiddled = t[1]->twiddled;
+	glDeleteTextures(2, tex);
+	return same;
+}
+
+static void test_uploads_mbx(void)
+{
+	static const int rects[][4] = {
+		{ 0, 0, 256, 224 }, { 3, 5, 121, 67 }, { 4, 8, 64, 32 }, { 1, 1, 2, 2 }, { 0, 17, 256, 239 },
+		{ 250, 0, 6, 256 }, { 0, 0, 256, 256 }, { 7, 7, 9, 9 },
+	};
+	static const int small[][4] = { { 0, 0, 64, 16 }, { 5, 3, 40, 11 }, { 60, 0, 4, 16 }, { 0, 12, 64, 4 } };
+	static const int tall[][4] = { { 0, 0, 16, 64 }, { 3, 5, 11, 40 }, { 0, 60, 16, 4 }, { 12, 0, 4, 64 } };
+	static const int npot[][4] = { { 0, 0, 320, 480 }, { 13, 21, 300, 401 } };
+	static uint16_t frame[256 * 224];
+	GLuint tex, other;
+	struct gl_texture *t;
+	unsigned i;
+	int tw, x, y, bad;
+
+	printf("uploads into MBX stores (word copies, streams, waits)\n");
+	unsetenv("N72_GLES_TWIDDLE");
+	setenv("N72_HOST_MBX", "1", 1);
+	setup(0);
+	for (i = 0; i < sizeof(up_fmts) / sizeof(up_fmts[0]); i++) {
+		const struct up_fmt *f = &up_fmts[i];
+
+		CHECK(up_same(f, 256, 256, rects, 8, 0, &tw) && tw, "%s 256x256 twiddled: word copies = texel path", f->name);
+		CHECK(up_same(f, 64, 16, small, 4, 0, &tw) && tw, "%s 64x16 (x bits left over)", f->name);
+		CHECK(up_same(f, 16, 64, tall, 4, 0, &tw) && tw, "%s 16x64 (y bits left over)", f->name);
+		CHECK(up_same(f, 320, 480, npot, 2, 0, &tw) && tw, "%s 320x480 in 512x512", f->name);
+		CHECK(up_same(f, 4, 4, NULL, 0, 0, &tw), "%s 4x4 (replicated into 8x8)", f->name);
+		CHECK(up_same(f, 256, 256, rects, 8, f->ps == 2 && f->type != GL_UNSIGNED_BYTE ? 2 : 1, &tw) && tw,
+		      "%s rows that are not word aligned", f->name);
+	}
+	/* and against the layout itself: RGB565 texel (x, y) is the client's, at its Morton index */
+	up_fill((uint8_t *)frame, sizeof(frame));
+	glGenTextures(1, &tex);
+	glBindTexture(GL_TEXTURE_2D, tex);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 256, 256, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, NULL);
+	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 224, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, frame);
+	t = gl_tex_lookup(gl_cur, tex);
+	for (bad = 0, y = 0; y < 256; y++)
+		for (x = 0; x < 256; x++) {
+			uint32_t idx = 0;
+			int b;
+
+			for (b = 0; b < 8; b++)
+				idx |= (uint32_t)(y >> b & 1) << (2 * b) | (uint32_t)(x >> b & 1) << (2 * b + 1);
+			if (((const uint16_t *)t->store)[idx] != (y < 224 ? frame[y * 256 + x] : 0))
+				bad++;
+		}
+	CHECK(t->twiddled && bad == 0, "RGB565 256x224 frame: every texel at its twiddled place (%d wrong)", bad);
+
+	/* a stream stays twiddled (the GPU's fast layout) unless N72_GLES_STREAM_LINEAR asks for rows */
+	for (i = 0; i < 5; i++)
+		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 224, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, frame);
+	CHECK(t->twiddled && t->fmt == BE_TEX_RGB565, "a streamed RGB565 texture stays twiddled by default");
+	gl_opt_stream_linear = 1;
+	up_fill((uint8_t *)frame, sizeof(frame) / 2);	/* the top half changes; the rest must survive the re-layout */
+	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 112, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, frame);
+	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 224, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, frame);
+	CHECK(!t->twiddled && t->fmt == BE_TEX_RGB565 && t->store_size == 256 * 256 * 2,
+	      "N72_GLES_STREAM_LINEAR=1: the stream goes linear and stays RGB565 (%u bytes)", t->store_size);
+	for (bad = 0, y = 0; y < 256; y++)
+		if (memcmp((const uint16_t *)t->store + y * 256, y < 224 ? (const void *)(frame + y * 256) : (const void *)(frame + 0),
+			   y < 224 ? 512 : 0))
+			bad++;
+	for (x = 0; x < 256 * 32; x++)
+		if (((const uint16_t *)t->store)[224 * 256 + x])
+			bad++;
+	CHECK(bad == 0, "... each frame row is one row of the store (%d wrong)", bad);
+	{
+		/* the hardware words: RGB565, 256x256, stride field 256 / 16 (0 would mean twiddled) */
+		GLfloat vtx[] = { -1, -1, 1, -1, 1, 1, -1, 1 }, tc[] = { 0, 0, 1, 0, 1, 1, 0, 1 };
+		int at;
+
+		glEnable(GL_TEXTURE_2D);
+		glEnableClientState(GL_VERTEX_ARRAY);
+		glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+		glVertexPointer(2, GL_FLOAT, 0, vtx);
+		glTexCoordPointer(2, GL_FLOAT, 0, tc);
+		glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+		eglSwapBuffers(dpy, surf);
+		at = find_word(0x10000067, 0);
+		CHECK(at >= 0 && (host_ta_words[at + 3] & 0x3c000) == 0x4000 &&
+		      (host_ta_words[at + 4] >> 18 & 0x7f) == 16 && (host_ta_words[at + 4] & 0x3ffff) == t->gpu >> 7,
+		      "linear RGB565 texture words: format %#x, stride field %u",
+		      at >= 0 ? host_ta_words[at + 3] & 0x3c000 : 0, at >= 0 ? host_ta_words[at + 4] >> 18 & 0x7f : 0);
+	}
+	gl_opt_stream_linear = 0;
+
+	/*
+	 * Waiting for the GPU before a texture is written: only when the frame
+	 * still rendering used that texture. (The frame above is in flight: it
+	 * was submitted asynchronously and nothing has waited for it.)
+	 */
+	{
+		int w0 = host_waits;
+
+		glGenTextures(1, &other);
+		glBindTexture(GL_TEXTURE_2D, other);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 256, 256, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, NULL);
+		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 224, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, frame);
+		CHECK(host_waits == w0, "an upload into a texture the rendering frame does not use: no wait (%d)",
+		      host_waits - w0);
+		glBindTexture(GL_TEXTURE_2D, tex);
+		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 224, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, frame);
+		CHECK(host_waits == w0 + 1 && host_seq_waited == host_seq_sub,
+		      "an upload into the texture that frame samples waits for it (%d)", host_waits - w0);
+		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 224, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, frame);
+		CHECK(host_waits == w0 + 1, "... once");
+
+		/* frame 2 draws `tex`, frame 3 draws `other`: when 3 is in flight, 2 is complete */
+		glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+		eglSwapBuffers(dpy, surf);
+		glBindTexture(GL_TEXTURE_2D, other);
+		glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+		eglSwapBuffers(dpy, surf);
+		w0 = host_waits;
+		glBindTexture(GL_TEXTURE_2D, tex);
+		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 224, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, frame);
+		CHECK(host_waits == w0, "a texture last drawn by an earlier, finished frame: no wait");
+		glDeleteTextures(1, &tex);
+		CHECK(host_waits == w0, "... nor to delete it");
+		glBindTexture(GL_TEXTURE_2D, other);
+		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 224, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, frame);
+		CHECK(host_waits == w0 + 1, "the one the frame in flight samples: wait");
+
+		/* drawn in the frame still open: that frame is submitted, then waited for */
+		glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+		w0 = host_waits;
+		{
+			int sub0 = host_ta_submits;
+
+			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 224, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, frame);
+			CHECK(host_ta_submits == sub0 + 1 && host_waits == w0 + 1,
+			      "a texture the open frame drew: the frame is submitted and waited for");
+		}
+		glDeleteTextures(1, &other);
+	}
+	glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+	glDisable(GL_TEXTURE_2D);
+	teardown();
+	unsetenv("N72_HOST_MBX");
+	host_ta_submits = 0;	/* (the stream test counts from zero) */
+}
+
 /* Share groups: a texture made in one context is drawn from another. */
 static void test_share_group(void)
 {
@@ -2352,6 +2575,7 @@ int main(void)
 	test_share_group();
 	test_window_backed();
 	test_gbm_surface();
+	test_uploads_mbx();
 	test_ta_stream();
 	test_vgp();
 	printf("%d checks, %d failures\n", checks, failures);
