@@ -10,6 +10,7 @@
  * render into its buffers, and the client shows them with KMS
  * (gbm_surface_lock_front_buffer + drmModePageFlip), like on Mesa.
  */
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <EGL/egl.h>
@@ -412,6 +413,47 @@ static struct egl_surface *surface_new(struct egl_display *dp, const struct egl_
 	s->cfg = cfg;
 	s->swap_interval = 1;
 	return s;
+}
+
+/*
+ * Debugging: N72_GLES_DUMP=dir writes every N72_GLES_DUMP_EVERY'th (60)
+ * presented window frame to dir/frame-NNNNN.ppm.
+ */
+static void dump_frame(struct egl_surface *s)
+{
+	static const char *dir;
+	static int every = -1;
+	static unsigned n;
+	char path[256];
+	struct be_target *t = &s->target;
+	FILE *f;
+	uint32_t x, y;
+
+	if (every < 0) {
+		const char *e = getenv("N72_GLES_DUMP_EVERY");
+
+		dir = getenv("N72_GLES_DUMP");
+		every = e ? atoi(e) : 60;
+		if (every < 1)
+			every = 1;
+	}
+	if (!dir || !t->cpu || n++ % (unsigned)every)
+		return;
+	if (s->ctx->gl.be && s->ctx->gl.be->ops->target_cpu_read)
+		s->ctx->gl.be->ops->target_cpu_read(s->ctx->gl.be, t);
+	snprintf(path, sizeof(path), "%s/frame-%05u.ppm", dir, n - 1);
+	f = fopen(path, "wb");
+	if (!f)
+		return;
+	fprintf(f, "P6\n%u %u\n255\n", t->width, t->height);
+	for (y = 0; y < t->height; y++)
+		for (x = 0; x < t->width; x++) {
+			uint32_t p = ((const uint32_t *)((const char *)t->cpu + (size_t)y * t->stride))[x];
+			unsigned char rgb[3] = { p >> 16 & 0xff, p >> 8 & 0xff, p & 0xff };
+
+			fwrite(rgb, 1, 3, f);
+		}
+	fclose(f);
 }
 
 static int swap_discard(void)
@@ -993,6 +1035,7 @@ EGLAPI EGLBoolean EGLAPIENTRY eglSwapBuffers(EGLDisplay d, EGLSurface surface)
 	gl_end_frame(&s->ctx->gl, 0);
 	if (s->is_window) {
 		gl_gpu_sync(&s->ctx->gl);	/* the display must not scan out a frame still rendering */
+		dump_frame(s);
 		s->present.ops->present(&s->present, s->cur_buf, s->swap_interval);
 		surface_set_buffer(s, s->present.ops->acquire(&s->present));
 		gl_window_gen += 2;	/* window-backed renderbuffers follow the new buffer */

@@ -439,6 +439,11 @@ GL_API void GL_APIENTRY glViewport(GLint x, GLint y, GLsizei w, GLsizei h)
 		GL_ERR(GL_INVALID_VALUE);
 	if (w > GLES_MAX_VIEWPORT) w = GLES_MAX_VIEWPORT;
 	if (h > GLES_MAX_VIEWPORT) h = GLES_MAX_VIEWPORT;
+	if (getenv("N72_GLES_LOG_VIEWPORT") && (gl_cur->vp_x != x || gl_cur->vp_y != y ||
+						 gl_cur->vp_w != w || gl_cur->vp_h != h))
+		fprintf(stderr, "n72-gles: glViewport(%d, %d, %d, %d) on a %ux%u target%s\n", x, y, w, h,
+			gl_cur->target ? gl_cur->target->width : 0, gl_cur->target ? gl_cur->target->height : 0,
+			gl_cur->bound_fb ? " (FBO)" : "");
 	gl_cur->vp_x = x; gl_cur->vp_y = y; gl_cur->vp_w = w; gl_cur->vp_h = h;
 	gl_viewport_update(gl_cur);
 }
