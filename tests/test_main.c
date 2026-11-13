@@ -1184,6 +1184,48 @@ static void test_two_contexts(void)
 	teardown();
 }
 
+/* A texture re-uploaded at one size (a stream of frames) goes linear after a
+ * few uploads; every upload must still sample right. */
+static void test_streamed_texture(void)
+{
+	GLuint tex;
+	static uint8_t img[64 * 64 * 4];
+	int i, k;
+
+	printf("streamed texture\n");
+	setup(0);
+	glGenTextures(1, &tex);
+	glBindTexture(GL_TEXTURE_2D, tex);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	ortho_pixels();
+	for (k = 0; k < 6; k++) {
+		uint8_t r = (uint8_t)(40 * k), g = (uint8_t)(250 - 40 * k), b = (uint8_t)(10 + 20 * k);
+		GLfloat vtx[] = { 0, 0, 64, 0, 64, 64, 0, 64 };
+		GLfloat tc[] = { 0, 0, 1, 0, 1, 1, 0, 1 };
+
+		for (i = 0; i < 64 * 64; i++) {
+			img[i * 4] = r; img[i * 4 + 1] = g; img[i * 4 + 2] = b; img[i * 4 + 3] = 255;
+		}
+		img[0] = 255; img[1] = 255; img[2] = 255;	/* white texel (0, 0) */
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, img);
+		glEnable(GL_TEXTURE_2D);
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+		glEnableClientState(GL_VERTEX_ARRAY);
+		glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+		glVertexPointer(2, GL_FLOAT, 0, vtx);
+		glTexCoordPointer(2, GL_FLOAT, 0, tc);
+		glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+		glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+		glDisable(GL_TEXTURE_2D);
+		CHECK(near_rgb(pixel(32, 32), r, g, b, 1), "upload %d samples its own colour %08x", k, pixel(32, 32));
+		CHECK(near_rgb(pixel(0, 0), 255, 255, 255, 1), "upload %d keeps texel (0,0) at the bottom-left %08x", k,
+		      pixel(0, 0));
+	}
+	glDeleteTextures(1, &tex);
+	teardown();
+}
+
 int main(void)
 {
 	test_pixmap();
@@ -1203,6 +1245,7 @@ int main(void)
 	test_bgra();
 	test_npot();
 	test_two_contexts();
+	test_streamed_texture();
 	test_ta_stream();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures != 0;

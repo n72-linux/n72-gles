@@ -151,6 +151,7 @@ static void compose(struct gl_context *c, struct gl_framebuffer *f)
 		t->gpu = crb->store.gpu;
 		t->handle = crb->store.handle;
 		t->stride = crb->store.stride;
+		t->cached = crb->store.cached;
 		w = crb->w;
 		h = crb->h;
 	} else {

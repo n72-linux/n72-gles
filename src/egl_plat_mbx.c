@@ -55,9 +55,29 @@ int egl_plat_target_alloc(struct egl_display_plat *p, struct be_target *t, uint3
 	return 0;
 }
 
+int egl_plat_rt_alloc(struct egl_display_plat *p, struct be_target *t, uint32_t w, uint32_t h)
+{
+	struct mbx_buf b;
+
+	memset(t, 0, sizeof(*t));
+	t->width = w;
+	t->height = h;
+	t->stride = (w * 4 + 63) & ~63u;
+	if (mbx_alloc(p->fd, t->stride * h, MBX_ALLOC_CACHED, &b))
+		return egl_plat_target_alloc(p, t, w, h);	/* uncached then */
+	memset(b.cpu, 0, t->stride * h);
+	mbx_clean(p->fd, &b, 0, t->stride * h);
+	t->cpu = b.cpu;
+	t->gpu = b.gpu;
+	t->handle = b.handle;
+	t->cached = 1;
+	return 0;
+}
+
 void egl_plat_target_free(struct egl_display_plat *p, struct be_target *t)
 {
-	struct mbx_buf b = { .cpu = t->cpu, .gpu = t->gpu, .handle = t->handle, .size = t->stride * t->height };
+	struct mbx_buf b = { .cpu = t->cpu, .gpu = t->gpu, .handle = t->handle, .size = t->stride * t->height,
+			     .cached = t->cached };
 
 	mbx_free(p->fd, &b);
 	t->cpu = NULL;

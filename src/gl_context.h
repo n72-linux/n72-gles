@@ -104,6 +104,7 @@ struct be_target {
 	void *depth_cpu;	/* NULL: no depth buffer */
 	uint32_t depth_gpu, depth_handle, depth_size;
 	int y_up;		/* framebuffer objects: row 0 is the bottom (GL order), not the top */
+	int cached;		/* colour buffer mapped CPU-cached: flush before the CPU reads it */
 };
 
 struct backend;
@@ -124,6 +125,8 @@ struct be_ops {
 	int (*flush)(struct backend *);		/* submit what is pending; the target stays bound */
 	int (*finish)(struct backend *);	/* flush and wait */
 	void (*end)(struct backend *);		/* finish + unbind */
+	/* the CPU is about to read t's colour buffer (after finish): make it coherent; may be NULL */
+	void (*target_cpu_read)(struct backend *, struct be_target *);
 	void (*destroy)(struct backend *);
 };
 
@@ -162,6 +165,7 @@ struct gl_texture {
 	uint32_t gpu, handle;		/* MBX */
 	int twiddled;
 	int rt;				/* attached to a framebuffer object: linear ARGB8888, uncached */
+	int uploads;			/* level-0 re-uploads into the same storage (streamed textures) */
 	uint32_t used_frame;		/* backend frame number that last referenced it */
 	int dirty;
 	struct gl_texture *next;	/* hash chain */

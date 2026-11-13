@@ -773,7 +773,7 @@ EGLAPI EGLBoolean EGLAPIENTRY eglCopyBuffers(EGLDisplay d, EGLSurface s, EGLNati
 /* Render target memory for framebuffer objects (gl_fbo.c), from the platform. */
 static int rt_color_alloc(void *p, struct be_target *t, uint32_t w, uint32_t h)
 {
-	return egl_plat_target_alloc(p, t, w, h);
+	return egl_plat_rt_alloc(p, t, w, h);
 }
 
 static void rt_color_free(void *p, struct be_target *t)

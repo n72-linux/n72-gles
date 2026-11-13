@@ -21,6 +21,9 @@ struct backend *egl_plat_backend(struct egl_display_plat *p);
 /* an offscreen colour target (pbuffer) */
 int egl_plat_target_alloc(struct egl_display_plat *p, struct be_target *t, uint32_t w, uint32_t h);
 void egl_plat_target_free(struct egl_display_plat *p, struct be_target *t);
+/* a framebuffer object's colour buffer: like a pbuffer, but CPU-cached where
+ * the platform can (t->cached; the GL flushes before reading it back) */
+int egl_plat_rt_alloc(struct egl_display_plat *p, struct be_target *t, uint32_t w, uint32_t h);
 /* a depth buffer for t (tiles * 512 bytes) */
 int egl_plat_depth_alloc(struct egl_display_plat *p, struct be_target *t);
 void egl_plat_depth_free(struct egl_display_plat *p, struct be_target *t);

@@ -37,6 +37,11 @@ int egl_plat_target_alloc(struct egl_display_plat *p, struct be_target *t, uint3
 	return t->cpu ? 0 : -1;
 }
 
+int egl_plat_rt_alloc(struct egl_display_plat *p, struct be_target *t, uint32_t w, uint32_t h)
+{
+	return egl_plat_target_alloc(p, t, w, h);
+}
+
 void egl_plat_target_free(struct egl_display_plat *p, struct be_target *t)
 {
 	(void)p;

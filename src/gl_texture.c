@@ -299,6 +299,24 @@ static void store_rect(struct gl_context *c, struct gl_texture *t, int level, in
 
 	if (repx < 1) repx = 1;
 	if (repy < 1) repy = 1;
+	/* fast path: 8-bit RGBA/BGRA into a linear ARGB8888 store (streamed
+	 * frames, render targets): one row at a time, no per-pixel index maths.
+	 * ARGB8888 is 0xAARRGGBB, so B, G, R, A bytes in memory. */
+	if (!t->twiddled && t->fmt == BE_TEX_ARGB8888 && type == GL_UNSIGNED_BYTE &&
+	    (format == GL_RGBA || format == GL_BGRA_EXT) && repx == 1 && repy == 1) {
+		for (y = 0; y < h; y++) {
+			const uint8_t *s = src + (size_t)y * row;
+			uint32_t *d = (uint32_t *)(base + (size_t)ops->tex_index(t, level, x0, y0 + y) * 4);
+
+			if (format == GL_BGRA_EXT) {
+				memcpy(d, s, (size_t)w * 4);
+			} else {
+				for (x = 0; x < w; x++, s += 4)
+					d[x] = (uint32_t)s[3] << 24 | (uint32_t)s[0] << 16 | (uint32_t)s[1] << 8 | s[2];
+			}
+		}
+		return;
+	}
 	for (y = 0; y < h; y++) {
 		const uint8_t *s = src + (size_t)y * row;
 
@@ -400,6 +418,12 @@ GL_API void GL_APIENTRY glTexImage2D(GLenum target, GLint level, GLint internalf
 			if (c->be->ops->tex_alloc(c->be, t))
 				GL_ERR(GL_OUT_OF_MEMORY);
 		}
+		/* a texture re-specified again and again at one size is a stream of
+		 * frames (touchHLE's composition, video): keep it linear so each
+		 * upload is a row copy (gl_tex_make_rt also makes it ARGB8888) */
+		if (!realloced && t->twiddled && fmt == BE_TEX_ARGB8888 && pixels && ++t->uploads >= 3 &&
+		    w * h >= 64 * 64)
+			gl_tex_make_rt(c, t);
 		t->texclass = fmt == BE_TEX_ARGB8888 && format == GL_RGB ? BE_TEXCLASS_RGB : gl_tex_class_of(fmt);
 		if (t->rt)	/* a render target keeps its ARGB8888 storage; colours convert */
 			t->texclass = format == GL_RGB || format == GL_LUMINANCE ? BE_TEXCLASS_RGB : BE_TEXCLASS_RGBA;
@@ -551,6 +575,8 @@ static int read_target(struct gl_context *c, int x, int y, int w, int h, uint32_
 		gl_draw_flush_out(c);
 		c->be->ops->finish(c->be);
 	}
+	if (c->be->ops->target_cpu_read)
+		c->be->ops->target_cpu_read(c->be, t);
 	for (j = 0; j < h; j++) {
 		int ty = t->y_up ? y + j : (int)t->height - 1 - (y + j);
 		const uint32_t *row;

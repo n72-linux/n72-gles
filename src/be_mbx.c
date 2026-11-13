@@ -343,6 +343,16 @@ static void mbx_tex_free(struct backend *b, struct gl_texture *t)
 	t->store = NULL;
 }
 
+static void mbx_target_cpu_read(struct backend *b, struct be_target *t)
+{
+	struct mbx_backend *m = (struct mbx_backend *)b;
+	struct mbx_buf buf = { .cpu = t->cpu, .gpu = t->gpu, .handle = t->handle,
+			       .size = t->stride * t->height, .cached = 1 };
+
+	if (t->cached)
+		mbx_flush(m->fd, &buf, 0, t->stride * t->height);
+}
+
 static void mbx_tex_dirty(struct backend *b, struct gl_texture *t)
 {
 	struct mbx_backend *m = (struct mbx_backend *)b;
@@ -825,6 +835,7 @@ static const struct be_ops mbx_ops = {
 	.tex_alloc = mbx_tex_alloc,
 	.tex_free = mbx_tex_free,
 	.tex_dirty = mbx_tex_dirty,
+	.target_cpu_read = mbx_target_cpu_read,
 	.tex_index = mbx_tex_index,
 	.begin = mbx_begin,
 	.clear = mbx_clear,
