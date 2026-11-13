@@ -178,8 +178,13 @@ void gl_viewport_update(struct gl_context *c)
 
 int gl_begin_frame(struct gl_context *c)
 {
-	if (!c->frame_open)
+	if (!c->frame_open) {
+		/* a window that takes its buffer per frame: before anything looks at the target */
+		if (c->win_target && c->win_target->prepare && gl_fbo_on_window(c) &&
+		    c->win_target->prepare(c->win_target))
+			return -1;
 		gl_fbo_window_check(c);
+	}
 	if (!c->target || !c->be)
 		return -1;
 	if (!c->frame_open) {

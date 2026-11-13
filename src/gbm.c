@@ -13,6 +13,14 @@
  * -> QUEUED (eglSwapBuffers) -> LOCKED (gbm_surface_lock_front_buffer, the
  * client scans it out) -> FREE (gbm_surface_release_buffer). The client does
  * the page flips and their vsync; EGL never touches the display here.
+ *
+ * As in Mesa, EGL takes its render buffer when a frame begins, not at
+ * eglSwapBuffers (present_ops.late_acquire): a client that flips with three
+ * buffers has two of them locked when it swaps (the one on screen and the
+ * one whose flip is pending) and releases the first only afterwards, so a
+ * buffer taken at the swap would have to be a fourth one. Only a locked
+ * buffer is the client's: gbm_surface_has_free_buffers() is true while any
+ * buffer is not locked, and EGL never renders into a locked one.
  */
 #include <errno.h>
 #include <stdio.h>
@@ -334,6 +342,11 @@ struct gbm_device *n72_gbm_surface_device(struct gbm_surface *s)
 	return s->dev;
 }
 
+void *n72_gbm_bo_cpu(struct gbm_bo *bo)
+{
+	return bo->buf.cpu;
+}
+
 struct gbm_surface *gbm_surface_create(struct gbm_device *gbm, uint32_t width, uint32_t height,
 				       uint32_t format, uint32_t flags)
 {
@@ -423,6 +436,17 @@ void gbm_surface_release_buffer(struct gbm_surface *s, struct gbm_bo *bo)
 			s->state[i] = BO_FREE;
 }
 
+/*
+ * gbm.h: "whether or not a surface has free (non-locked) buffers", asked
+ * before the client starts a new frame. Mesa (gbm_dri / platform_drm
+ * has_free_buffers) returns 1 when any colour buffer is not locked by the
+ * client, whether EGL holds it as its back buffer, as the swapped front
+ * buffer nobody locked yet, or not at all: each of those is where the next
+ * frame goes (gbmp_acquire below takes them in that order). Counting only
+ * BO_FREE said "no" to a client with all three buffers in use (one on
+ * screen, one flipping, one being rendered), which then waited for a
+ * vblank on every frame.
+ */
 int gbm_surface_has_free_buffers(struct gbm_surface *s)
 {
 	int i;
@@ -430,7 +454,7 @@ int gbm_surface_has_free_buffers(struct gbm_surface *s)
 	if (!s->bo[0])
 		return 1;	/* no EGL surface yet: all three will be free */
 	for (i = 0; i < NSURF_BO; i++)
-		if (s->state[i] == BO_FREE)
+		if (s->state[i] != BO_LOCKED)
 			return 1;
 	return 0;
 }
@@ -477,11 +501,14 @@ static int gbmp_acquire(struct present *p)
 	int i, oldest = -1;
 
 	for (i = 0; i < NSURF_BO; i++)
+		if (s->state[i] == BO_RENDER)
+			return i;	/* already ours (a second acquire) */
+	for (i = 0; i < NSURF_BO; i++)
 		if (s->state[i] == BO_FREE) {
 			s->state[i] = BO_RENDER;
 			return i;
 		}
-	/* none free: the client locked all of them or never locks; reuse the oldest queued one */
+	/* none free: a swapped frame the client did not lock (it dropped the frame, or never locks) is redrawn */
 	for (i = 0; i < NSURF_BO; i++)
 		if (s->state[i] == BO_QUEUED && (oldest < 0 || s->queue_seq[i] < s->queue_seq[oldest]))
 			oldest = i;
@@ -489,17 +516,20 @@ static int gbmp_acquire(struct present *p)
 		s->state[oldest] = BO_RENDER;
 		return oldest;
 	}
-	for (i = 0; i < NSURF_BO; i++)
-		if (s->state[i] == BO_RENDER)
-			return i;	/* already ours (a second acquire) */
+	/*
+	 * Every buffer is locked: the client began a frame without a free
+	 * buffer (gbm_surface_has_free_buffers() was 0). Those buffers are on
+	 * screen or about to be, so there is nothing to render into: the frame
+	 * is not drawn (Mesa fails to get a back buffer here, too).
+	 */
 	{
 		static int warned;
 
 		if (!warned++)
 			fprintf(stderr, "n72-gles: gbm surface: every buffer is locked by the client; "
-				"rendering into a locked one\n");
+				"frames are dropped until it releases one\n");
 	}
-	return 0;
+	return -1;
 }
 
 static int gbmp_present(struct present *p, int idx, int interval)
@@ -528,6 +558,7 @@ static void gbmp_destroy(struct present *p)
 
 const struct present_ops present_gbm_ops = {
 	.name = "gbm",
+	.late_acquire = 1,
 	.init = gbmp_init,
 	.acquire = gbmp_acquire,
 	.present = gbmp_present,

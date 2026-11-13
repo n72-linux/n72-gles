@@ -237,6 +237,14 @@ Programs written for Mesa's KMS path work unchanged:
   `gbm_surface_lock_front_buffer`, flips it itself and gives it back with
   `gbm_surface_release_buffer` (Mesa's buffer states). EGL never touches the
   display on this path, and the swap interval is the program's page flips.
+  As in Mesa, EGL takes a frame's buffer at its first draw or clear, not at
+  `eglSwapBuffers`, and `gbm_surface_has_free_buffers` is true while any of
+  the three is not locked by the program (free, being rendered, or swapped
+  and not locked): a triple-buffering program (RetroArch's KMS context) has
+  one buffer on screen, one flip pending and the third for the next frame,
+  and does not wait. A frame begun while the program holds all three is not
+  drawn (`eglSwapBuffers` fails with `EGL_BAD_ALLOC`); EGL never renders
+  into a locked buffer.
 - **SDL2** (`linux-s5l87xx/freemyipod/build-sdl2-n72.sh`): SDL 2.26.5 built
   with only the kmsdrm video driver, GLES1 and evdev input, linked against
   Debian's libdrm and these libraries; it runs SDL's own `test/testgles.c`

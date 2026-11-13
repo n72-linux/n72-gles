@@ -22,6 +22,10 @@ uint32_t host_seq_sub, host_seq_waited;
 
 int mbx_open(void) { return 1000; }
 
+/* src/gbm.c: every fd is "the render node itself", so bo handles are the MBX handles (no PRIME import) */
+int mbx_is_drm(int fd) { (void)fd; return 1; }
+int mbx_export(int fd, uint32_t handle, int cloexec) { (void)fd; (void)handle; (void)cloexec; return -1; }
+
 int mbx_alloc(int fd, uint32_t size, uint32_t flags, struct mbx_buf *b)
 {
 	static uint32_t next_gpu = 0x1000000;

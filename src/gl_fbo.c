@@ -217,6 +217,18 @@ void gl_fbo_validate(struct gl_context *c)
 
 unsigned gl_window_gen = 2;	/* even; a composed window-backed FBO records it | 1 */
 
+/* Do draws go to the window surface's buffer (no framebuffer object, or a window-backed one)? */
+int gl_fbo_on_window(struct gl_context *c)
+{
+	struct gl_framebuffer *f = c->bound_fb;
+	struct gl_renderbuffer *crb;
+
+	if (!f)
+		return 1;
+	crb = rb_lookup(c, f->color_rb);
+	return crb && crb->win;
+}
+
 void gl_fbo_window_check(struct gl_context *c)
 {
 	struct gl_framebuffer *f = c->bound_fb;

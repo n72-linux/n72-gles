@@ -8,7 +8,7 @@ int egl_plat_open(struct egl_display_plat *p)
 {
 	const char *w = getenv("N72_EGL_WIDTH"), *h = getenv("N72_EGL_HEIGHT");
 
-	p->fd = -1;
+	p->fd = egl_plat_user_fd;	/* -1, or the fd of a gbm device (GBM platform tests) */
 	p->screen_w = w ? (uint32_t)atoi(w) : 320;
 	p->screen_h = h ? (uint32_t)atoi(h) : 480;
 	p->screen_stride = (p->screen_w * 4 + 63) & ~63u;

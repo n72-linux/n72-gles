@@ -10,6 +10,7 @@
  * render into its buffers, and the client shows them with KMS
  * (gbm_surface_lock_front_buffer + drmModePageFlip), like on Mesa.
  */
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,9 +18,7 @@
 #include <EGL/eglext.h>
 #include "egl_plat.h"
 #include "n72egl.h"
-#ifndef N72_HOST
 #include "gbm_int.h"
-#endif
 
 #define N72_EGL_MAGIC_DPY	0x4e377064
 #define N72_EGL_MAGIC_CTX	0x4e377063
@@ -65,6 +64,7 @@ struct egl_surface {
 	struct be_target target;	/* what the context renders into (window: the acquired buffer) */
 	struct present present;
 	int cur_buf;
+	int need_buffer;		/* swapped; the next frame's buffer is taken when it begins (late_acquire) */
 	int swap_interval;
 	int bound;
 	struct egl_context *ctx;	/* current context drawing to it */
@@ -149,7 +149,6 @@ EGLAPI EGLint EGLAPIENTRY eglGetError(void)
 
 static EGLDisplay gbm_display(void *gbm)
 {
-#ifndef N72_HOST
 	if (!n72_gbm_is_device(gbm)) {
 		egl_error = EGL_BAD_PARAMETER;
 		return EGL_NO_DISPLAY;
@@ -161,11 +160,6 @@ static EGLDisplay gbm_display(void *gbm)
 	}
 	the_display.gbm = gbm;
 	return &the_display;
-#else
-	(void)gbm;
-	egl_error = EGL_BAD_PARAMETER;
-	return EGL_NO_DISPLAY;
-#endif
 }
 
 EGLAPI EGLDisplay EGLAPIENTRY eglGetDisplay(EGLNativeDisplayType id)
@@ -211,10 +205,8 @@ EGLAPI EGLBoolean EGLAPIENTRY eglInitialize(EGLDisplay d, EGLint *major, EGLint 
 	if (!dp->initialized) {
 		int user_fd = egl_plat_user_fd, r;
 
-#ifndef N72_HOST
 		if (dp->gbm)
 			egl_plat_user_fd = n72_gbm_gpu_fd(dp->gbm);	/* the bos' GPU fd */
-#endif
 		r = egl_plat_open(&dp->plat);
 		egl_plat_user_fd = user_fd;
 		if (r)
@@ -491,7 +483,29 @@ static void surface_set_buffer(struct egl_surface *s, int idx)
 	s->target.undefined = swap_discard();
 }
 
-#ifndef N72_HOST
+/*
+ * The first draw (or clear) after a swap on a late_acquire surface: take the
+ * frame's buffer now. A client that flips itself releases the buffer that
+ * left the screen only after the swap, so this is the earliest point where
+ * all it promised (gbm_surface_has_free_buffers) holds. Until then the
+ * target keeps naming the swapped buffer, which is only ever read.
+ */
+static int surface_prepare(struct be_target *t)
+{
+	struct egl_surface *s = (struct egl_surface *)((char *)t - offsetof(struct egl_surface, target));
+	int idx;
+
+	if (!s->need_buffer)
+		return 0;
+	idx = s->present.ops->acquire(&s->present);
+	if (idx < 0)
+		return -1;	/* the client holds every buffer: this frame is not drawn */
+	surface_set_buffer(s, idx);
+	s->need_buffer = 0;
+	gl_window_gen += 2;	/* window-backed renderbuffers follow the new buffer */
+	return 0;
+}
+
 /* a window surface on a gbm_surface: renders into its bos, the client flips */
 static EGLSurface gbm_window_surface(struct egl_display *dp, const struct egl_config *cfg,
 				     struct gbm_surface *gs)
@@ -529,7 +543,9 @@ static EGLSurface gbm_window_surface(struct egl_display *dp, const struct egl_co
 	}
 	s->target.width = w;
 	s->target.height = h;
-	surface_set_buffer(s, s->present.ops->acquire(&s->present));
+	surface_set_buffer(s, s->present.ops->acquire(&s->present));	/* all three are free: cannot fail */
+	if (s->present.ops->late_acquire)
+		s->target.prepare = surface_prepare;
 	if (cfg->depth_size && egl_plat_depth_alloc(&dp->plat, &s->target)) {
 		s->present.ops->destroy(&s->present);
 		free(s);
@@ -538,7 +554,6 @@ static EGLSurface gbm_window_surface(struct egl_display *dp, const struct egl_co
 	}
 	return s;
 }
-#endif
 
 EGLAPI EGLSurface EGLAPIENTRY eglCreateWindowSurface(EGLDisplay d, EGLConfig config, EGLNativeWindowType win,
 						     const EGLint *attribs)
@@ -551,10 +566,8 @@ EGLAPI EGLSurface EGLAPIENTRY eglCreateWindowSurface(EGLDisplay d, EGLConfig con
 	if (!dp || !(cfg = cfg_of(config)))
 		return EGL_NO_SURFACE;
 	(void)attribs;
-#ifndef N72_HOST
 	if (n72_gbm_is_surface(win))
 		return gbm_window_surface(dp, cfg, (struct gbm_surface *)win);
-#endif
 	if (win) {
 		w = win->width;
 		h = win->height;
@@ -1047,10 +1060,17 @@ EGLAPI EGLBoolean EGLAPIENTRY eglSwapBuffers(EGLDisplay d, EGLSurface surface)
 			s->ctx->gl.be->ops->sync_scanout(s->ctx->gl.be, s->target.gpu);
 		else
 			gl_gpu_sync(&s->ctx->gl);
+		/* swapped again without drawing: a (stale) buffer is presented all the same, as Mesa does */
+		if (s->need_buffer && surface_prepare(&s->target))
+			return fail(EGL_BAD_ALLOC);	/* the client holds every buffer */
 		dump_frame(s);
 		s->present.ops->present(&s->present, s->cur_buf, s->swap_interval);
-		surface_set_buffer(s, s->present.ops->acquire(&s->present));
-		gl_window_gen += 2;	/* window-backed renderbuffers follow the new buffer */
+		if (s->present.ops->late_acquire) {
+			s->need_buffer = 1;	/* taken when the next frame begins (surface_prepare) */
+		} else {
+			surface_set_buffer(s, s->present.ops->acquire(&s->present));
+			gl_window_gen += 2;	/* window-backed renderbuffers follow the new buffer */
+		}
 	}
 	return EGL_TRUE;
 }

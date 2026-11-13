@@ -31,6 +31,13 @@ struct present {
 
 struct present_ops {
 	const char *name;
+	/*
+	 * The buffers are shared with a client that locks and releases them
+	 * (gbm): EGL calls acquire() when the next frame begins, not at the
+	 * swap, and acquire() returns -1 instead of waiting when there is no
+	 * buffer to render into.
+	 */
+	int late_acquire;
 	int (*init)(struct present *p);		/* fd/width/height set by the caller; allocates buf[] */
 	int (*acquire)(struct present *p);		/* index of a buffer free for rendering (may wait) */
 	int (*present)(struct present *p, int idx, int interval);	/* show it; interval 0 = no vsync wait */

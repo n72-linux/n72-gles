@@ -14,6 +14,7 @@
 #include <n72egl.h>
 #include "mbxmem_host.h"
 #include "gl_context.h"
+#include "gbm_int.h"
 #include "vgp_emu.h"
 
 static int failures, checks;
@@ -1299,6 +1300,127 @@ static void test_streamed_texture(void)
 	teardown();
 }
 
+/*
+ * A gbm_surface under a client that flips its own buffers. The loop is
+ * RetroArch's KMS context with three buffers: eglSwapBuffers, then the
+ * previous flip completes (its buffer is released), the new front buffer is
+ * locked and its flip queued, and the client goes on without waiting when
+ * gbm_surface_has_free_buffers() says so.
+ */
+static uint32_t bo_pixel(struct gbm_bo *bo)	/* XRGB8888 at (1, 1) */
+{
+	return *(const uint32_t *)((const uint8_t *)n72_gbm_bo_cpu(bo) + gbm_bo_get_stride(bo) + 4) & 0xffffff;
+}
+
+static void gbm_frame(int k)	/* frame k is one colour: 0x00RRGGBB = k * 0x101010 */
+{
+	glClearColor((float)(k * 16) / 255.f, (float)(k * 16) / 255.f, (float)(k * 16) / 255.f, 1);
+	glClear(GL_COLOR_BUFFER_BIT);
+}
+
+static void test_gbm_surface(void)
+{
+	EGLint n, attribs[] = { EGL_RED_SIZE, 8, EGL_DEPTH_SIZE, 0, EGL_NONE };
+	EGLConfig cfg;
+	struct gbm_device *gd;
+	struct gbm_surface *gs;
+	struct gbm_bo *bo = NULL, *next = NULL, *third;
+	int k, blocked = 0, bad = 0, wrong = 0, same = 0;
+
+	printf("GBM surfaces (client page flips)\n");
+	gd = gbm_create_device(1000);
+	gs = gbm_surface_create(gd, 64, 64, GBM_FORMAT_XRGB8888, GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING);
+	CHECK(gbm_surface_has_free_buffers(gs), "a new surface has free buffers");
+	dpy = eglGetDisplay((EGLNativeDisplayType)gd);
+	CHECK(dpy != EGL_NO_DISPLAY && eglInitialize(dpy, NULL, NULL), "EGL on a gbm device");
+	eglChooseConfig(dpy, attribs, &cfg, 1, &n);
+	ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, NULL);
+	surf = eglCreateWindowSurface(dpy, cfg, (EGLNativeWindowType)gs, NULL);
+	CHECK(surf != EGL_NO_SURFACE, "window surface on a gbm_surface");
+	eglMakeCurrent(dpy, surf, surf, ctx);
+	glViewport(0, 0, 64, 64);
+	CHECK(gbm_surface_lock_front_buffer(gs) == NULL, "nothing to lock before the first swap");
+
+	for (k = 1; k <= 9; k++) {
+		void *target;
+
+		gbm_frame(k);
+		/* the frame is being drawn: never into a buffer the client holds */
+		target = gl_cur->target->cpu;
+		if ((bo && target == n72_gbm_bo_cpu(bo)) || (next && target == n72_gbm_bo_cpu(next)))
+			bad++;
+		if (!gbm_surface_has_free_buffers(gs))
+			blocked++;	/* the buffer EGL draws into is not locked: it counts (Mesa) */
+		if (eglSwapBuffers(dpy, surf) != EGL_TRUE)
+			bad++;
+		/* wait_flip: the flip queued last frame has completed, its predecessor leaves the screen */
+		if (next) {
+			if (bo)
+				gbm_surface_release_buffer(gs, bo);
+			bo = next;
+		}
+		/* queue_flip */
+		next = gbm_surface_lock_front_buffer(gs);
+		if (!next || next == bo) {
+			same++;
+			break;
+		}
+		if (bo_pixel(next) != (uint32_t)k * 0x101010)
+			wrong++;
+		if (!gbm_surface_has_free_buffers(gs))
+			blocked++;	/* RetroArch would wait for the flip here */
+	}
+	CHECK(same == 0, "every swap gives the client a new front buffer to lock");
+	CHECK(wrong == 0, "the locked buffer holds the frame just swapped (%d wrong)", wrong);
+	CHECK(bad == 0, "no frame is rendered into a buffer the client holds (%d)", bad);
+	CHECK(blocked == 0, "three buffers: has_free_buffers after every queued flip (%d of 9 frames would wait)", blocked);
+
+	/* a swap with no drawing still queues a buffer (as Mesa: the client locks one after every swap) */
+	CHECK(eglSwapBuffers(dpy, surf) == EGL_TRUE, "swap without drawing");
+	gbm_surface_release_buffer(gs, bo);
+	bo = next;
+	next = gbm_surface_lock_front_buffer(gs);
+	CHECK(next && next != bo, "... has a front buffer");
+
+	/* a frame the client swaps but does not lock (dropped: flip still pending) is drawn over by the next one */
+	gbm_frame(11);
+	eglSwapBuffers(dpy, surf);
+	CHECK(gbm_surface_has_free_buffers(gs), "an unlocked swapped buffer counts as free");
+	gbm_frame(12);
+	CHECK(gl_cur->target->cpu != n72_gbm_bo_cpu(bo) && gl_cur->target->cpu != n72_gbm_bo_cpu(next),
+	      "the dropped frame's buffer is reused, not a locked one");
+	eglSwapBuffers(dpy, surf);
+	third = gbm_surface_lock_front_buffer(gs);
+	CHECK(third && third != bo && third != next && bo_pixel(third) == 12 * 0x101010, "... and shows the newer frame %06x",
+	      third ? bo_pixel(third) : 0);
+
+	/* the client holds all three: no free buffer, and a frame begun anyway is dropped, not drawn over them */
+	CHECK(!gbm_surface_has_free_buffers(gs), "all three locked: no free buffer");
+	{
+		uint32_t p0 = bo_pixel(bo), p1 = bo_pixel(next), p2 = bo_pixel(third);
+
+		gbm_frame(13);
+		CHECK(eglSwapBuffers(dpy, surf) == EGL_FALSE && eglGetError() == EGL_BAD_ALLOC,
+		      "a swap with every buffer locked fails with EGL_BAD_ALLOC");
+		CHECK(gbm_surface_lock_front_buffer(gs) == NULL, "... and queues nothing");
+		CHECK(bo_pixel(bo) == p0 && bo_pixel(next) == p1 && bo_pixel(third) == p2,
+		      "the locked buffers are untouched");
+	}
+	gbm_surface_release_buffer(gs, bo);
+	CHECK(gbm_surface_has_free_buffers(gs), "released one: free again");
+	gbm_frame(14);
+	CHECK(gl_cur->target->cpu == n72_gbm_bo_cpu(bo), "the next frame goes into the released buffer");
+	CHECK(eglSwapBuffers(dpy, surf) == EGL_TRUE, "... and swaps");
+	CHECK(gbm_surface_lock_front_buffer(gs) == bo && bo_pixel(bo) == 14 * 0x101010, "... and is the new front buffer");
+
+	eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+	eglDestroySurface(dpy, surf);
+	eglDestroyContext(dpy, ctx);
+	eglTerminate(dpy);
+	gbm_surface_destroy(gs);
+	gbm_device_destroy(gd);
+}
+
 /* Share groups: a texture made in one context is drawn from another. */
 static void test_share_group(void)
 {
@@ -2229,6 +2351,7 @@ int main(void)
 	test_streamed_texture();
 	test_share_group();
 	test_window_backed();
+	test_gbm_surface();
 	test_ta_stream();
 	test_vgp();
 	printf("%d checks, %d failures\n", checks, failures);

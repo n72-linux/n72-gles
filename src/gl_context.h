@@ -108,6 +108,12 @@ struct be_target {
 	int cached;		/* colour buffer mapped CPU-cached: flush before the CPU reads it */
 	int undefined;		/* colour contents undefined (swapped, discarded, new): the next scene need not load them */
 	int sync;		/* submit synchronously: an external pixmap its owner reads back at once */
+	/*
+	 * Window surfaces that take their colour buffer when a frame begins
+	 * (present_ops.late_acquire): called before a frame opens on the window;
+	 * fills cpu/gpu/handle/stride. Nonzero: no buffer, nothing is drawn. NULL: none.
+	 */
+	int (*prepare)(struct be_target *);
 };
 
 /*
@@ -465,6 +471,7 @@ void gl_fbo_texture_respecified(struct gl_context *c, struct gl_texture *t);	/* 
 GL_API void GL_APIENTRY glRenderbufferWindowBackedN72(GLuint name, GLboolean on);
 extern unsigned gl_window_gen;		/* bumped whenever a window surface moves to a new buffer */
 void gl_fbo_window_check(struct gl_context *c);
+int gl_fbo_on_window(struct gl_context *c);
 void gl_gpu_sync(struct gl_context *c);
 void gl_update_mv_derived(struct gl_context *c);
 
