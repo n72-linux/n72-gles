@@ -1159,6 +1159,31 @@ static void test_npot(void)
 	teardown();
 }
 
+/* Two contexts taking turns on one surface (SDL: two GL contexts, one window). */
+static void test_two_contexts(void)
+{
+	EGLint n, attribs[] = { EGL_RED_SIZE, 8, EGL_NONE };
+	EGLConfig cfg;
+	EGLContext c2;
+
+	printf("two contexts on one surface\n");
+	setup(0);
+	eglGetConfigs(dpy, &cfg, 1, &n);
+	eglChooseConfig(dpy, attribs, &cfg, 1, &n);
+	c2 = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, NULL);
+	glClearColor(1, 0, 0, 1);
+	glClear(GL_COLOR_BUFFER_BIT);
+	CHECK(eglMakeCurrent(dpy, surf, surf, c2) == EGL_TRUE, "second context made current on the same surface (%#x)",
+	      eglGetError());
+	CHECK(near_rgb(pixel(5, 5), 255, 0, 0, 1), "the second context sees the surface %08x", pixel(5, 5));
+	glClearColor(0, 1, 0, 1);
+	glClear(GL_COLOR_BUFFER_BIT);
+	CHECK(eglMakeCurrent(dpy, surf, surf, ctx) == EGL_TRUE, "and back to the first");
+	CHECK(near_rgb(pixel(5, 5), 0, 255, 0, 1), "the first context sees the second's drawing %08x", pixel(5, 5));
+	eglDestroyContext(dpy, c2);
+	teardown();
+}
+
 int main(void)
 {
 	test_pixmap();
@@ -1177,6 +1202,7 @@ int main(void)
 	test_fbo();
 	test_bgra();
 	test_npot();
+	test_two_contexts();
 	test_ta_stream();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures != 0;

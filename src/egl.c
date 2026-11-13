@@ -875,7 +875,11 @@ EGLAPI EGLBoolean EGLAPIENTRY eglMakeCurrent(EGLDisplay d, EGLSurface draw, EGLS
 			return fail(EGL_BAD_MATCH);
 		if (s->cfg != c->cfg)
 			return fail(EGL_BAD_MATCH);
-		if (s->ctx && s->ctx != c)
+		/* EGL: BAD_ACCESS only when the surface is current to a context of
+		 * another thread. Switching this thread's surface to another context
+		 * is fine (the old one is released below); SDL apps with two
+		 * contexts on one window do it every frame (touchHLE). */
+		if (s->ctx && s->ctx != c && s->ctx != cur_ctx)
 			return fail(EGL_BAD_ACCESS);
 	} else if (draw != EGL_NO_SURFACE || read != EGL_NO_SURFACE) {
 		return fail(EGL_BAD_MATCH);

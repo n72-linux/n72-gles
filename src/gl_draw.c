@@ -915,6 +915,38 @@ static int fast_tris(struct draw_env *e, GLint first, GLsizei count, const uint8
 	return 1;
 }
 
+/*
+ * A client array pointer in the first page cannot be real memory: it is a
+ * buffer-object offset whose buffer went missing, or a pointer that was never
+ * set. Refuse the draw (GL_INVALID_OPERATION) instead of crashing, and say
+ * which array, once per array.
+ */
+static int array_ok(struct gl_context *c, const struct gl_array *a, const char *name)
+{
+	static unsigned warned;
+	const void *p = gl_array_ptr(c, a);
+	unsigned bit = (unsigned)name[0] & 31;
+
+	if ((uintptr_t)p >= 4096)
+		return 1;
+	if (!(warned & 1u << bit)) {
+		warned |= 1u << bit;
+		fprintf(stderr, "n72-gles: draw refused: %s array at %p (pointer %p, buffer %u, "
+			"array buffer bound %u)\n", name, p, a->ptr, a->buffer, c->array_buffer);
+	}
+	return 0;
+}
+
+static int arrays_ok(struct gl_context *c)
+{
+	int tex = c->en_tex[0] && c->bound[0] && c->bound[0]->complete;
+
+	return array_ok(c, &c->va_vertex, "vertex") &&
+	       (!c->en_lighting || !c->va_normal.enabled || array_ok(c, &c->va_normal, "normal")) &&
+	       (!c->va_color.enabled || array_ok(c, &c->va_color, "color")) &&
+	       (!tex || !c->va_tex[0].enabled || array_ok(c, &c->va_tex[0], "texcoord"));
+}
+
 static void draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 		 int indexed, const void *indices, GLenum itype)
 {
@@ -934,6 +966,8 @@ static void draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 		return;
 	if (indexed && !indices && !c->element_buffer)
 		return;
+	if (!arrays_ok(c))
+		GL_ERR(GL_INVALID_OPERATION);
 	if (dt_on < 0)
 		dt_on = getenv("N72_GLES_DRAWTIME") != NULL;
 	if (dt_on)
