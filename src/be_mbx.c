@@ -714,7 +714,7 @@ static void mbx_draw(struct backend *b, enum be_prim prim, const struct be_verte
 		for (i = 0; i + 2 < n; i += 3) {
 			/*
 			 * A quad as two triangles (a b c)(a c d), as text and
-			 * images come: one four-vertex strip a b d c instead
+			 * images come: one four-vertex strip b c a d instead
 			 * (29 words rather than 42). Strips carry no cull or
 			 * offset bits (iOS: ctx[0x98] & 0x8000000 | 0x40000000),
 			 * so only for the plain list header.
@@ -731,10 +731,12 @@ static void mbx_draw(struct backend *b, enum be_prim prim, const struct be_verte
 				} else {
 					put(m, 2);	/* ends the strip inside the block */
 				}
-				put_vertex(m, &v[i], fmt);
+				/* b c a d: (b c a)(c a d) keeps the a-c diagonal and both
+				 * windings (a b d c would split along b-d) */
 				put_vertex(m, &v[i + 1], fmt);
-				put_vertex(m, &v[i + 5], fmt);
 				put_vertex(m, &v[i + 2], fmt);
+				put_vertex(m, &v[i], fmt);
+				put_vertex(m, &v[i + 5], fmt);
 				m->block_tris += 2;
 				i += 3;
 				if (m->block_tris >= (uint32_t)m->opt_block_tris)
