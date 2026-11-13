@@ -136,13 +136,28 @@ static void compose(struct gl_context *c, struct gl_framebuffer *f)
 	int w = 0, h = 0;
 
 	f->dirty = 0;
+	f->win_gen = 0;
 	memset(t, 0, sizeof(*t));
 	t->y_up = 1;
 	if (!crb && !tex) {
 		f->status = GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT_OES;
 		return;
 	}
-	if (crb) {
+	if (crb && crb->win && crb->format && crb->win->cpu &&
+	    crb->win->width == (uint32_t)crb->w && crb->win->height == (uint32_t)crb->h) {
+		/* window-backed: the window's current buffer, in its (y down) order */
+		t->cpu = crb->win->cpu;
+		t->gpu = crb->win->gpu;
+		t->handle = crb->win->handle;
+		t->stride = crb->win->stride;
+		t->cached = crb->win->cached;
+		t->undefined = crb->win->undefined;
+		crb->win->undefined = 0;	/* the framebuffer owns the buffer's first scene now */
+		t->y_up = 0;
+		f->win_gen = gl_window_gen | 1;
+		w = crb->w;
+		h = crb->h;
+	} else if (crb) {
 		if (!crb->format || !crb->store.cpu) {
 			f->status = GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT_OES;
 			return;
@@ -199,6 +214,18 @@ void gl_fbo_validate(struct gl_context *c)
 }
 
 /* ------------------------------------------------------------ EGL side */
+
+unsigned gl_window_gen = 2;	/* even; a composed window-backed FBO records it | 1 */
+
+void gl_fbo_window_check(struct gl_context *c)
+{
+	struct gl_framebuffer *f = c->bound_fb;
+
+	if (f && f->win_gen && f->win_gen != (gl_window_gen | 1)) {
+		f->dirty = 1;
+		gl_fbo_validate(c);
+	}
+}
 
 void gl_set_window_target(struct gl_context *c, struct be_target *t)
 {
@@ -601,4 +628,77 @@ GL_API void GL_APIENTRY glGenerateMipmapOES(GLenum target)
 	if (c->bound_fb && c->bound_fb->color_tex == t->name)
 		settle(c);
 	gl_tex_generate_mipmap(c, t);
+}
+
+/*
+ * GL_EXT_discard_framebuffer: the colour contents are not needed any more
+ * (iOS apps call it before or after presenting), so the next scene on the
+ * target need not load them. A scene still open keeps its draws: discarding
+ * then only applies to depth, which a new scene never loads anyway.
+ */
+GL_API void GL_APIENTRY glDiscardFramebufferEXT(GLenum target, GLsizei n, const GLenum *attachments)
+{
+	struct gl_context *c = gl_cur;
+	struct be_target *t;
+	GLsizei i;
+
+	if (!c)
+		return;
+	if (target != GL_FRAMEBUFFER_OES)
+		GL_ERR(GL_INVALID_ENUM);
+	if (n < 0)
+		GL_ERR(GL_INVALID_VALUE);
+	t = c->bound_fb ? (c->bound_fb->status == GL_FRAMEBUFFER_COMPLETE_OES ? &c->bound_fb->target : NULL)
+			: c->win_target;
+	if (!t || c->frame_open)
+		return;
+	for (i = 0; i < n; i++) {
+		struct gl_framebuffer *b = c->bound_fb, *f;
+		int k;
+
+		if (attachments[i] != (b ? GL_COLOR_ATTACHMENT0_OES : GL_COLOR_EXT))
+			continue;
+		t->undefined = 1;
+		if (!b)
+			continue;
+		/* every framebuffer on the same colour storage (e.g. the app's, when
+		 * the discard comes through a temporary one used to copy it out) */
+		for (k = 0; k < 16; k++)
+			for (f = c->fb_hash[k]; f; f = f->next)
+				if (f != b && !f->dirty && f->status == GL_FRAMEBUFFER_COMPLETE_OES &&
+				    ((b->color_rb && f->color_rb == b->color_rb) ||
+				     (b->color_tex && f->color_tex == b->color_tex)))
+					f->target.undefined = 1;
+	}
+}
+
+/*
+ * n72 extension: make a colour renderbuffer window-backed (on) or give it
+ * its own storage back (off). While window-backed, drawing into a framebuffer
+ * it is attached to goes straight into the current draw surface's back buffer
+ * (which must have the renderbuffer's size), following it from swap to swap:
+ * presenting the renderbuffer is then just eglSwapBuffers, with no copy and no
+ * full-screen draw. The renderbuffer keeps its storage for when it is turned
+ * off; its contents are undefined across a switch.
+ */
+GL_API void GL_APIENTRY glRenderbufferWindowBackedN72(GLuint name, GLboolean on)
+{
+	struct gl_context *c = gl_cur;
+	struct gl_renderbuffer *r;
+
+	if (!c)
+		return;
+	r = rb_lookup(c, name);
+	if (!r || !is_color_format(r->format))
+		GL_ERR(GL_INVALID_OPERATION);
+	if (on && (!c->win_target || c->win_target->width != (uint32_t)r->w ||
+		   c->win_target->height != (uint32_t)r->h))
+		GL_ERR(GL_INVALID_OPERATION);
+	if ((on ? c->win_target : NULL) == r->win)
+		return;
+	if (c->bound_fb && c->bound_fb->color_rb == r->name)
+		settle(c);
+	r->win = on ? c->win_target : NULL;
+	mark_fbs_using(c, r->name, 0);
+	gl_fbo_validate(c);
 }

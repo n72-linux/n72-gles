@@ -24,6 +24,7 @@
  *                 word 0xb00e4000; vertices 0, x, y, z, colour[, u, v]; 2
  *                 ends a primitive inside a block, 3 ends the block
  */
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -722,7 +723,7 @@ static void mbx_clear(struct backend *b, uint32_t mask, uint32_t abgr, float dep
 			return;
 		isp = ISP_CLEAR_COLOR;
 	}
-	if (!m->drew && (mask & GL_COLOR_BUFFER_BIT) && full && !m->submitted)
+	if (!m->drew && (mask & GL_COLOR_BUFFER_BIT) && !(mask & BE_CLEAR_MASKED) && full && !m->submitted)
 		m->full_clear_first = 1;
 	m->drew = 1;
 	end_block(m);
@@ -795,7 +796,7 @@ static int mbx_be_flush(struct backend *b)
 			fr.flags |= MBX_TA_DEPTH_LOAD;
 	}
 	fr.flags |= m->opt_taflags;
-	if (m->opt_discard && !m->submitted && m->full_clear_first)
+	if (!m->submitted && ((m->opt_discard && m->full_clear_first) || t->undefined))
 		fr.flags |= MBX_TA_DISCARD;
 	if (m->opt_dither)
 		fr.flags |= MBX_TA_DITHER;
@@ -812,17 +813,32 @@ static int mbx_be_flush(struct backend *b)
 	}
 	t_sub = m->opt_stats ? now_us() : 0;
 	ret = mbx_ta_submit(m->fd, &fr);
+	/*
+	 * Kernels before vmemdup copy the stream with kmalloc: a large scene
+	 * (order 5 for ~100 KB) can fail when memory is fragmented. Reclaim
+	 * usually frees a block within a few milliseconds; a lost scene would
+	 * be a garbage frame on a window-backed target.
+	 */
+	for (int tries = 0; ret && errno == ENOMEM && tries < 8; tries++) {
+		struct timespec ts = { 0, 2000000 };
+
+		nanosleep(&ts, NULL);
+		ret = mbx_ta_submit(m->fd, &fr);
+		b->stat_retries++;
+	}
 	b->stat_submits++;
 	b->stat_words += m->nwords;
 	b->stat_ta_us += fr.ta_us;
 	b->stat_render_us += fr.render_us;
 	if (ret)
-		fprintf(stderr, "be_mbx: MBX_IOC_TA_FRAME failed: stage %u status %08x (%u words)\n",
-			fr.stage, fr.status, m->nwords);
+		fprintf(stderr, "be_mbx: MBX_IOC_TA_FRAME failed: %s, stage %u status %08x (%u words)\n",
+			strerror(errno), fr.stage, fr.status, m->nwords);
 	else if (m->opt_stats)
 		fprintf(stderr, "be_mbx: %u words, TA %u us, render %u us, ioctl %u us, since scene start %u us\n",
 			m->nwords, fr.ta_us, fr.render_us, (unsigned)(now_us() - t_sub),
 			(unsigned)(t_sub - m->t_scene));
+	if (!ret)
+		t->undefined = 0;
 	m->submitted++;
 	preamble(m);
 	return ret;
@@ -877,7 +893,7 @@ struct backend *be_mbx_create(int fd)
 	m->b.frame_id = 1;
 	m->fd = fd;
 	m->opt_preamble = env_int("N72_GLES_PREAMBLE", 1);
-	m->opt_discard = env_int("N72_GLES_DISCARD", 0);
+	m->opt_discard = env_int("N72_GLES_DISCARD", 1);	/* a frame opening with a full colour clear skips the background load */
 	m->opt_dither = env_int("N72_GLES_DITHER", 0);
 	m->opt_twiddle = env_int("N72_GLES_TWIDDLE", 1);	/* iOS twiddles glTexImage2D textures: linear ones fetch far slower (bilinear full-screen quad 11.1 -> 5.4 ms) */
 	m->opt_mipmap = env_int("N72_GLES_MIPMAP", 0);

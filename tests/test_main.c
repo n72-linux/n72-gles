@@ -703,8 +703,36 @@ static void test_ta_stream(void)
 	be->ops->end(be);
 	CHECK(host_ta_submits == 1, "one submit");
 	CHECK(host_ta_last.width == 320 && host_ta_last.height == 480 && host_ta_last.stride == 1280 &&
-	      host_ta_last.dst_gpu == 0x400000 && host_ta_last.flags == 0, "frame geometry/flags %#x", host_ta_last.flags);
+	      host_ta_last.dst_gpu == 0x400000 && host_ta_last.flags == MBX_TA_DISCARD, "frame geometry/flags %#x", host_ta_last.flags);
 	CHECK(host_ta_count > 20 && host_ta_words[host_ta_count - 1] == 0xf0000000, "terminated");
+	{
+		/* background load: kept without a full clear, skipped for undefined contents */
+		struct mbx_ta_frame keep = host_ta_last;
+
+		be->ops->begin(be, &t);
+		be->ops->state(be, &s);
+		be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
+		be->ops->end(be);
+		CHECK(host_ta_last.flags == 0, "no clear: background loaded (%#x)", host_ta_last.flags);
+		t.undefined = 1;
+		be->ops->begin(be, &t);
+		be->ops->state(be, &s);
+		be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
+		be->ops->end(be);
+		CHECK(host_ta_last.flags == MBX_TA_DISCARD && !t.undefined, "undefined contents: discarded, flag consumed (%#x)", host_ta_last.flags);
+		be->ops->begin(be, &t);
+		be->ops->clear(be, GL_COLOR_BUFFER_BIT | BE_CLEAR_MASKED, 0xff202020, 1.f, 0, 0, 320, 480);
+		be->ops->state(be, &s);
+		be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
+		be->ops->end(be);
+		CHECK(host_ta_last.flags == 0, "masked full clear: background loaded (%#x)", host_ta_last.flags);
+		be->ops->begin(be, &t);
+		be->ops->clear(be, GL_COLOR_BUFFER_BIT, 0xff202020, 1.f, 0, 0, 320, 480);
+		be->ops->state(be, &s);
+		be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
+		be->ops->end(be);
+		host_ta_last = keep;
+	}
 	CHECK(host_ta_words[0] == 0x10000010 && host_ta_words[1] == 0, "region clip control first");
 	/* preamble: PRN739 triangle */
 	CHECK(host_ta_words[2] == 0x10000073 && host_ta_words[3] == 0x22200e00 && host_ta_words[8] == 0x78020000 &&
@@ -754,7 +782,7 @@ static void test_ta_stream(void)
 		be->ops->state(be, &s);
 		be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
 		be->ops->end(be);
-		CHECK(host_ta_last.flags == 0x40 && host_ta_last.depth_gpu == 0x900000, "MBX_TA_DEPTH, depth address (flags %#x)", host_ta_last.flags);
+		CHECK(host_ta_last.flags == 0x41 && host_ta_last.depth_gpu == 0x900000, "MBX_TA_DEPTH, depth address (flags %#x)", host_ta_last.flags);
 		i = find_word(0x22200e00, 24);	/* (after the PRN739 preamble, which uses the same ISP word) */
 		CHECK(i > 0 && host_ta_words[i + 9] == fb(1.f), "colour+depth clear with z = 1.0 (%d)", i);
 		/* ISP: src 4<<29 | dst 5<<26 | 0x2000000 blend | 0x4000 punch-through (alpha test) | 0x600000 | 1 pass << 17 | LESS<<9 */
@@ -816,7 +844,7 @@ static void test_ta_stream(void)
 	s.flags |= BE_BLEND;
 	s.blend_src = 4; s.blend_dst = 5;
 	be->ops->state(be, &s);			/* -> the opaque scene is submitted with the depth buffer */
-	CHECK(host_ta_submits == i + 1 && host_ta_last.flags == 0x40, "opaque scene submitted with MBX_TA_DEPTH (%#x)", host_ta_last.flags);
+	CHECK(host_ta_submits == i + 1 && host_ta_last.flags == 0x41, "opaque scene submitted with MBX_TA_DEPTH (%#x)", host_ta_last.flags);
 	be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
 	be->ops->end(be);
 	CHECK(host_ta_submits == i + 2 && host_ta_last.flags == 0 && host_ta_last.depth_gpu == 0, "blend scene without the depth buffer (%#x)", host_ta_last.flags);
@@ -1293,6 +1321,59 @@ static void test_share_group(void)
 	teardown();
 }
 
+static void test_window_backed(void)
+{
+	GLuint fb, rb;
+	const GLenum color = GL_COLOR_ATTACHMENT0_OES;
+
+	printf("window-backed renderbuffers\n");
+	setup(0);
+	glClearColor(0, 0, 1, 1);
+	glClear(GL_COLOR_BUFFER_BIT);		/* the surface: blue */
+	glGenFramebuffersOES(1, &fb);
+	glGenRenderbuffersOES(1, &rb);
+	glBindFramebufferOES(GL_FRAMEBUFFER_OES, fb);
+	glBindRenderbufferOES(GL_RENDERBUFFER_OES, rb);
+	glRenderbufferStorageOES(GL_RENDERBUFFER_OES, GL_RGBA8_OES, W / 2, H);
+	glFramebufferRenderbufferOES(GL_FRAMEBUFFER_OES, GL_COLOR_ATTACHMENT0_OES, GL_RENDERBUFFER_OES, rb);
+	glRenderbufferWindowBackedN72(rb, GL_TRUE);
+	CHECK(glGetError() == GL_INVALID_OPERATION, "size must match the surface");
+	glRenderbufferStorageOES(GL_RENDERBUFFER_OES, GL_RGBA8_OES, W, H);
+	glRenderbufferWindowBackedN72(rb, GL_TRUE);
+	CHECK(glGetError() == GL_NO_ERROR, "enabled");
+	CHECK(glCheckFramebufferStatusOES(GL_FRAMEBUFFER_OES) == GL_FRAMEBUFFER_COMPLETE_OES, "complete");
+	ortho_pixels();
+	glViewport(0, 0, W, H);
+	glClearColor(1, 0, 0, 1);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glColor4f(0, 1, 0, 1);
+	draw_quad(0, 0, 8, 4, 0);		/* bottom-left in GL terms */
+	CHECK(near_rgb(pixel(2, 1), 0, 255, 0, 1), "through the FBO: quad at the bottom-left %08x", pixel(2, 1));
+	glBindFramebufferOES(GL_FRAMEBUFFER_OES, 0);
+	CHECK(near_rgb(pixel(2, 1), 0, 255, 0, 1), "the surface has the quad, same place %08x", pixel(2, 1));
+	CHECK(near_rgb(pixel(W - 3, H - 3), 255, 0, 0, 1), "and the FBO's clear %08x", pixel(W - 3, H - 3));
+	/* a new window buffer: the FBO recomposes on its next frame */
+	glBindFramebufferOES(GL_FRAMEBUFFER_OES, fb);
+	gl_window_gen += 2;
+	glClearColor(1, 1, 0, 1);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glBindFramebufferOES(GL_FRAMEBUFFER_OES, 0);
+	CHECK(near_rgb(pixel(2, 1), 255, 255, 0, 1), "followed the window buffer %08x", pixel(2, 1));
+	/* off: own storage again, the surface is left alone */
+	glBindFramebufferOES(GL_FRAMEBUFFER_OES, fb);
+	glRenderbufferWindowBackedN72(rb, GL_FALSE);
+	glClearColor(1, 0, 1, 1);
+	glClear(GL_COLOR_BUFFER_BIT);
+	CHECK(near_rgb(pixel(2, 1), 255, 0, 255, 1), "own storage %08x", pixel(2, 1));
+	glDiscardFramebufferEXT(GL_FRAMEBUFFER_OES, 1, &color);
+	CHECK(glGetError() == GL_NO_ERROR, "discard accepted");
+	glBindFramebufferOES(GL_FRAMEBUFFER_OES, 0);
+	CHECK(near_rgb(pixel(2, 1), 255, 255, 0, 1), "surface untouched %08x", pixel(2, 1));
+	glDeleteFramebuffersOES(1, &fb);
+	glDeleteRenderbuffersOES(1, &rb);
+	teardown();
+}
+
 int main(void)
 {
 	test_pixmap();
@@ -1314,6 +1395,7 @@ int main(void)
 	test_two_contexts();
 	test_streamed_texture();
 	test_share_group();
+	test_window_backed();
 	test_ta_stream();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures != 0;

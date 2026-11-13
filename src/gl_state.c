@@ -175,6 +175,8 @@ void gl_viewport_update(struct gl_context *c)
 
 int gl_begin_frame(struct gl_context *c)
 {
+	if (!c->frame_open)
+		gl_fbo_window_check(c);
 	if (!c->target || !c->be)
 		return -1;
 	if (!c->frame_open) {
@@ -347,7 +349,7 @@ GL_API const GLubyte *GL_APIENTRY glGetString(GLenum name)
 	case GL_VERSION: return (const GLubyte *)"OpenGL ES-CM 1.1";
 	case GL_EXTENSIONS: return (const GLubyte *)"GL_OES_read_format GL_OES_point_size_array "
 						"GL_OES_framebuffer_object GL_OES_rgb8_rgba8 GL_OES_depth24 "
-						"GL_EXT_texture_format_BGRA8888";
+						"GL_EXT_texture_format_BGRA8888 GL_EXT_discard_framebuffer";
 	default: GL_ERR_RET(GL_INVALID_ENUM, NULL);
 	}
 }
@@ -394,6 +396,9 @@ GL_API void GL_APIENTRY glClear(GLbitfield mask)
 		y = c->target->y_up ? gy0 : h - gy1;
 		h = gy1 - gy0;
 	}
+	if ((m & GL_COLOR_BUFFER_BIT) &&
+	    !(c->color_mask[0] && c->color_mask[1] && c->color_mask[2] && c->color_mask[3]))
+		m |= BE_CLEAR_MASKED;
 	c->be->ops->clear(c->be, m, pack_abgr(c->clear_color[0], c->clear_color[1],
 					       c->clear_color[2], c->clear_color[3]),
 			  c->clear_depth, x, y, w, h);

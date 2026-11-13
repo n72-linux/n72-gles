@@ -414,6 +414,18 @@ static struct egl_surface *surface_new(struct egl_display *dp, const struct egl_
 	return s;
 }
 
+static int swap_discard(void)
+{
+	static int v = -1;
+
+	if (v < 0) {
+		const char *e = getenv("N72_GLES_SWAP_DISCARD");
+
+		v = e ? atoi(e) != 0 : 1;
+	}
+	return v;
+}
+
 static void surface_set_buffer(struct egl_surface *s, int idx)
 {
 	struct be_target *b = &s->present.buf[idx];
@@ -423,6 +435,12 @@ static void surface_set_buffer(struct egl_surface *s, int idx)
 	s->target.gpu = b->gpu;
 	s->target.handle = b->handle;
 	s->target.stride = b->stride;
+	/*
+	 * EGL_BUFFER_DESTROYED (the default swap behaviour): a newly acquired
+	 * buffer holds an older frame nobody may rely on, so its first scene
+	 * skips the background load (N72_GLES_SWAP_DISCARD=0 keeps loading it).
+	 */
+	s->target.undefined = swap_discard();
 }
 
 #ifndef N72_HOST
@@ -976,6 +994,7 @@ EGLAPI EGLBoolean EGLAPIENTRY eglSwapBuffers(EGLDisplay d, EGLSurface surface)
 	if (s->is_window) {
 		s->present.ops->present(&s->present, s->cur_buf, s->swap_interval);
 		surface_set_buffer(s, s->present.ops->acquire(&s->present));
+		gl_window_gen += 2;	/* window-backed renderbuffers follow the new buffer */
 	}
 	return EGL_TRUE;
 }
@@ -1027,7 +1046,7 @@ EGLAPI __eglMustCastToProperFunctionPointerType EGLAPIENTRY eglGetProcAddress(co
 		FN(glFramebufferTexture2DOES), FN(glGetFramebufferAttachmentParameterivOES),
 		FN(glGenRenderbuffersOES), FN(glDeleteRenderbuffersOES), FN(glBindRenderbufferOES),
 		FN(glIsRenderbufferOES), FN(glRenderbufferStorageOES), FN(glGetRenderbufferParameterivOES),
-		FN(glGenerateMipmapOES),
+		FN(glGenerateMipmapOES), FN(glDiscardFramebufferEXT), FN(glRenderbufferWindowBackedN72),
 #undef FN
 	};
 	unsigned int i;
