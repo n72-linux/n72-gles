@@ -879,7 +879,7 @@ struct backend *be_mbx_create(int fd)
 	m->opt_preamble = env_int("N72_GLES_PREAMBLE", 1);
 	m->opt_discard = env_int("N72_GLES_DISCARD", 0);
 	m->opt_dither = env_int("N72_GLES_DITHER", 0);
-	m->opt_twiddle = env_int("N72_GLES_TWIDDLE", 0);
+	m->opt_twiddle = env_int("N72_GLES_TWIDDLE", 1);	/* iOS twiddles glTexImage2D textures: linear ones fetch far slower (bilinear full-screen quad 11.1 -> 5.4 ms) */
 	m->opt_mipmap = env_int("N72_GLES_MIPMAP", 0);
 	m->opt_block_tris = env_int("N72_GLES_BLOCK_TRIS", 32);
 	m->opt_quad_strips = env_int("N72_GLES_QUAD_STRIPS", 1);

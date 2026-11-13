@@ -675,6 +675,19 @@ static void test_ta_stream(void)
 	printf("MBX TA stream\n");
 	(void)c;
 	setenv("N72_GLES_BLEND_SCENE", "none", 1);	/* one scene per frame for the word checks */
+	/* the texture word checks below are for the linear layout (default: twiddled) */
+	{
+		struct backend *tw = be_mbx_create(1000);
+		struct gl_texture tt;
+
+		memset(&tt, 0, sizeof(tt));
+		tt.w = tt.h = tt.sw = tt.sh = 64; tt.lw = tt.lh = 6; tt.levels = 1; tt.fmt = BE_TEX_ARGB8888;
+		tw->ops->tex_alloc(tw, &tt);
+		CHECK(tt.twiddled == 1, "textures are twiddled by default (as on iOS)");
+		tw->ops->tex_free(tw, &tt);
+		tw->ops->destroy(tw);
+	}
+	setenv("N72_GLES_TWIDDLE", "0", 1);
 	be = be_mbx_create(1000);
 	memset(&t, 0, sizeof(t));
 	t.width = 320; t.height = 480; t.stride = 1280; t.gpu = 0x400000;
@@ -812,6 +825,7 @@ static void test_ta_stream(void)
 	      "translucent ISP with depth forced off: %08x", k > 0 ? host_ta_words[k + 1] : 0);
 	be->ops->destroy(be);
 	unsetenv("N72_GLES_BLEND_SCENE");
+	unsetenv("N72_GLES_TWIDDLE");
 }
 
 /* ------------------------------------------------------ pixmap surfaces */
