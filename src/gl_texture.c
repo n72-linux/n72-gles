@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* n72-gles: texture objects, image upload/conversion, texture environment, glReadPixels. */
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #include "gl_context.h"
 #include "pixfmt.h"
@@ -352,6 +353,17 @@ static void store_rect(struct gl_context *c, struct gl_texture *t, int level, in
 	if (repy < 1) repy = 1;
 	if (!t->has_alpha)
 		t->has_alpha = image_has_alpha(format, type, src, w, h, row);
+	{
+		/* N72_GLES_LOG_UPLOADS=1: what is uploaded, and how often (per-frame uploads cost) */
+		static int on = -1, n;
+
+		if (on < 0)
+			on = getenv("N72_GLES_LOG_UPLOADS") != NULL;
+		if (on && (++n <= 40 || n % 200 == 0))
+			fprintf(stderr, "n72-gles: upload #%d tex %u level %d %dx%d at %d,%d of %dx%d, format %x type %x, store fmt %d%s\n",
+				n, t->name, level, w, h, x0, y0, t->w, t->h, format, type, (int)t->fmt,
+				t->twiddled ? " twiddled" : "");
+	}
 	/* fast path: 8-bit RGBA/BGRA into a linear ARGB8888 store (streamed
 	 * frames, render targets): one row at a time, no per-pixel index maths.
 	 * ARGB8888 is 0xAARRGGBB, so B, G, R, A bytes in memory. */

@@ -142,8 +142,6 @@ struct mbx_backend {
 	 * raised again while frames fit.
 	 */
 	uint32_t tl_budget, tl_frame_words, frame_words;
-	uint16_t *tl_idx;	/* indices made for a non-indexed list (tl_list_indices) */
-	int tl_idx_cap;
 	int opt_tl_quads, opt_state_stats;
 	int frame_splits;	/* scenes rendered early because the stream was full */
 	int splitting;		/* the flush under way is one of those */
@@ -1134,50 +1132,149 @@ TL_STRIPS(tl_strips8_u, uint8_t, tl_vertex_u_call)
  * few vertices repeat for strips to pay (a strip costs a word a triangle
  * more than a list when nothing is shared), or the indices do not fit.
  */
-static inline int tl_same_vertex(const struct tl_src *s, int ns, uint32_t a, uint32_t b)
+static inline int tl_same_elem(const struct tl_src *s, uint32_t a, uint32_t b, int words_ok)
 {
-	int i;
+	const uint8_t *pa = s->ptr + a * s->stride, *pb = s->ptr + b * s->stride;
+	uint32_t k;
 
-	for (i = 0; i < ns; i++)
-		if (s[i].stride && memcmp(s[i].ptr + a * s[i].stride, s[i].ptr + b * s[i].stride, s[i].bytes))
+	if (words_ok) {		/* whole, aligned words (the usual arrays): word compares */
+		const tl_u32 *wa = (const tl_u32 *)pa, *wb = (const tl_u32 *)pb;
+
+		for (k = 0; k < s->words; k++)
+			if (wa[k] != wb[k])
+				return 0;
+		return 1;
+	}
+	for (k = 0; k < s->bytes; k++)
+		if (pa[k] != pb[k])
 			return 0;
 	return 1;
 }
 
-static const uint16_t *tl_list_indices(struct mbx_backend *m, const struct tl_src *s, int ns, int first, int count)
+static inline int tl_same_vertex(const struct tl_src *s, int ns, uint32_t a, uint32_t b, int words_ok)
 {
-	uint16_t *idx;
-	int i, k, j, shared = 0;
+	int i;
 
-	if (first < 0 || first + count > 65535 || count < 6)
-		return NULL;
-	if (m->tl_idx_cap < count) {
-		free(m->tl_idx);
-		m->tl_idx_cap = 0;
-		m->tl_idx = malloc((size_t)(count + 1024) * sizeof(*idx));
-		if (!m->tl_idx)
-			return NULL;
-		m->tl_idx_cap = count + 1024;
-	}
-	idx = m->tl_idx;
-	idx[0] = (uint16_t)first; idx[1] = (uint16_t)(first + 1); idx[2] = (uint16_t)(first + 2);
-	for (i = 3; i + 2 < count; i += 3) {
-		for (k = 0; k < 3; k++) {
-			uint32_t e = (uint32_t)(first + i + k);
+	for (i = 0; i < ns; i++)
+		if (s[i].stride && !tl_same_elem(&s[i], a, b, words_ok))
+			return 0;
+	return 1;
+}
 
-			idx[i + k] = (uint16_t)e;
-			for (j = 0; j < 3; j++)
-				if (tl_same_vertex(s, ns, e, idx[i - 3 + j])) {
-					idx[i + k] = idx[i - 3 + j];
-					shared++;
+/* two of its positions are the same point: no area, nothing to draw */
+static inline int tl_degenerate(const struct tl_src *pos, uint32_t e, int words_ok)
+{
+	if (!pos->stride)
+		return 1;
+	return tl_same_elem(pos, e, e + 1, words_ok) || tl_same_elem(pos, e + 1, e + 2, words_ok) ||
+	       tl_same_elem(pos, e, e + 2, words_ok);
+}
+
+/*
+ * Indices for a window of a non-indexed list (see above): @count vertices
+ * from element @first, pairs of triangles. Returns the number of indices
+ * made in @idx (at most @count): triangles without area, as pools of
+ * sprites park their unused ones, are left out. @q carries the pattern of
+ * the last pair from window to window, and counts what was found.
+ *
+ * Windows are small (TL_WIN vertices) and each is sent as soon as its
+ * indices are made: the vertex arrays of a big batch are far larger than
+ * the data cache, and a separate pass over all of them would miss on every
+ * line a second time.
+ */
+#define TL_WIN	96
+
+struct tl_quads {
+	int pat[3];		/* the last pair: second triangle's vertex k = first's pat[k], -2 = a new one */
+	int learned;
+	int shared, dropped;
+};
+
+static int tl_window_indices(uint16_t *idx, const struct tl_src *s, int ns, int words_ok,
+			     int first, int count, struct tl_quads *q)
+{
+	int i, k, j, o = 0;
+
+	for (i = 0; i + 5 < count; i += 6) {
+		uint32_t e = (uint32_t)(first + i);
+		int d0, d1, found = 0;
+
+		/*
+		 * The arrays of a big batch are not in the cache (far larger
+		 * than it): start the lines of the pairs after next loading
+		 * while this one is worked on (PLD; harmless past the end).
+		 */
+		for (k = 0; k < ns; k++)
+			if (s[k].stride)
+				__builtin_prefetch(s[k].ptr + (e + 18) * s[k].stride);
+		d0 = tl_degenerate(&s[0], e, words_ok);
+		d1 = tl_degenerate(&s[0], e + 3, words_ok);
+
+		if (d0 || d1) {
+			q->dropped += d0 + d1;
+			if (!d0) {
+				idx[o] = (uint16_t)e; idx[o + 1] = (uint16_t)(e + 1); idx[o + 2] = (uint16_t)(e + 2);
+				o += 3;
+			} else if (!d1) {
+				idx[o] = (uint16_t)(e + 3); idx[o + 1] = (uint16_t)(e + 4); idx[o + 2] = (uint16_t)(e + 5);
+				o += 3;
+			}
+			continue;
+		}
+		for (k = 0; k < 6; k++)
+			idx[o + k] = (uint16_t)(e + (uint32_t)k);
+		if (q->learned) {
+			for (k = 0; k < 3; k++) {
+				if (q->pat[k] < 0)
+					continue;
+				if (!tl_same_vertex(s, ns, e + 3 + (uint32_t)k, e + (uint32_t)q->pat[k], words_ok)) {
+					q->learned = 0;
 					break;
 				}
+				idx[o + 3 + k] = (uint16_t)(e + (uint32_t)q->pat[k]);
+				found++;
+			}
 		}
-		/* decide early: the first triangles tell what kind of list this is */
-		if (i == 48 && shared < 8)
-			return NULL;
+		if (!q->learned) {
+			found = 0;
+			for (k = 0; k < 3; k++) {
+				idx[o + 3 + k] = (uint16_t)(e + 3 + (uint32_t)k);
+				q->pat[k] = -2;
+				for (j = 0; j < 3; j++)
+					if (tl_same_vertex(s, ns, e + 3 + (uint32_t)k, e + (uint32_t)j, words_ok)) {
+						idx[o + 3 + k] = (uint16_t)(e + (uint32_t)j);
+						q->pat[k] = j;
+						found++;
+						break;
+					}
+			}
+			q->learned = found > 0;
+		}
+		q->shared += found;
+		o += 6;
 	}
-	return shared * 6 >= count / 3 ? idx : NULL;
+	for (; i + 2 < count; i += 3)		/* an odd triangle at the end */
+		if (!tl_degenerate(&s[0], (uint32_t)(first + i), words_ok)) {
+			for (k = 0; k < 3; k++)
+				idx[o + k] = (uint16_t)(first + i + k);
+			o += 3;
+		} else {
+			q->dropped++;
+		}
+	return o;
+}
+
+/* Is the list worth it? The first pairs tell what kind of list this is. */
+static int tl_list_as_strips(const struct tl_src *s, int ns, int words_ok, int first, int count)
+{
+	uint16_t idx[48];
+	struct tl_quads q = { { -2, -2, -2 }, 0, 0, 0 };
+	int n = count < 48 ? count - count % 3 : 48;
+
+	if (first < 0 || first + count > 65535 || count < 6)
+		return 0;
+	tl_window_indices(idx, s, ns, words_ok, first, n, &q);
+	return q.dropped || q.shared * 6 >= n / 3;
 }
 
 /* program, state block and constants of a draw: at most TL_SETUP_WORDS */
@@ -1244,7 +1341,7 @@ static int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 	const struct be_tl_attr *attr[4];
 	struct tl_src src[4];
 	int lit = (tl->flags & BE_TL_LIT) != 0, textured = (tl->flags & BE_TL_TEX) != 0;
-	int tex_plain, nattr = 0, vw = 1, i, count = tl->count, strips, aligned = 1, start, step, chunk, drawn = 0;
+	int tex_plain, nattr = 0, vw = 1, i, count = tl->count, strips, quads = 0, aligned = 1, start, step, chunk, drawn = 0;
 	uint32_t fmt, key, hdr, room, *w;
 	const uint16_t *idx16 = tl->idx16;
 
@@ -1283,8 +1380,8 @@ static int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 	key = tl_prog_key(tl, tex_plain);
 	strips = tl->mode == GL_TRIANGLES && (tl->idx16 || tl->idx8) && m->opt_tl_strips;	/* an indexed list as strips */
 	if (tl->mode == GL_TRIANGLES && !tl->idx16 && !tl->idx8 && m->opt_tl_strips && m->opt_tl_quads &&
-	    (idx16 = tl_list_indices(m, src, nattr, tl->first, count)) != NULL)
-		strips = 1;				/* a list of quads: the same, with indices made here */
+	    tl_list_as_strips(src, nattr, aligned, tl->first, count))
+		strips = quads = 1;			/* a list of quads: the same, with indices made here */
 
 	/*
 	 * A scene holds max_words (the driver's limit): a draw that does not fit
@@ -1340,7 +1437,30 @@ static int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 		put(m, hdr);
 		put(m, vgp_enables(1u << TL_SLOT, 0));
 		w = &m->words[m->nwords];
-		if (strips) {
+		if (quads) {
+			/* indices a window at a time, each sent while its vertices are in the cache */
+			uint16_t win[TL_WIN];
+			struct tl_quads q = { { -2, -2, -2 }, 0, 0, 0 };
+			uint32_t *w0 = w;
+			int pos;
+
+			for (pos = 0; pos < n; pos += TL_WIN) {
+				int wn = n - pos < TL_WIN ? n - pos : TL_WIN;
+				int ni = tl_window_indices(win, src, nattr, aligned, tl->first + start + pos, wn, &q);
+
+				if (ni < 3)
+					continue;
+				if (w != w0)
+					*w++ = 2;	/* a new strip */
+				w = aligned ? tl_strips16_a(w, src, nattr, win, ni) : tl_strips16_u(w, src, nattr, win, ni);
+			}
+			if (w == w0) {
+				/* nothing but triangles without area: no primitive block at all */
+				m->nwords -= 2;
+				m->tl_frame_words += m->nwords - before;
+				continue;
+			}
+		} else if (strips) {
 			if (aligned)
 				w = idx16 ? tl_strips16_a(w, src, nattr, idx16 + start, n)
 					  : tl_strips8_a(w, src, nattr, tl->idx8 + start, n);
@@ -1596,7 +1716,6 @@ static void mbx_destroy(struct backend *b)
 	struct mbx_backend *m = (struct mbx_backend *)b;
 
 	free(m->words);
-	free(m->tl_idx);
 	free(m);
 }
 

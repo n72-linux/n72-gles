@@ -2088,6 +2088,37 @@ static void test_vgp(void)
 			CHECK(host_ta_words[kq + 2] == first4[0] && host_ta_words[kq + 7] == first4[1] &&
 			      host_ta_words[kq + 12] == first4[2] && host_ta_words[kq + 17] == first4[3],
 			      "same strip order as the indexed draw");
+			/* triangles without area (unused sprites of a pool) are left out */
+			{
+				static GLfloat dp[18 * 3];
+				static GLubyte dc[18 * 4];
+				int q;
+
+				memcpy(dp, vq_pos, 6 * 3 * sizeof(GLfloat));			/* quad 0 */
+				for (q = 6; q < 12; q++)
+					memcpy(&dp[q * 3], &vq_pos[0], 3 * sizeof(GLfloat));	/* quad 1: one point */
+				memcpy(&dp[12 * 3], &vq_pos[6 * 3], 6 * 3 * sizeof(GLfloat));	/* quad 2 */
+				memset(dc, 0xff, sizeof(dc));
+				glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+				vgp_camera();
+				glVertexPointer(3, GL_FLOAT, 0, dp);
+				glEnableClientState(GL_COLOR_ARRAY);
+				glColorPointer(4, GL_UNSIGNED_BYTE, 0, dc);
+				glDrawArrays(GL_TRIANGLES, 0, 18);
+				glFinish();
+				kq = find_word(0xf0020004, 0);
+				CHECK(kq > 0 && host_ta_words[kq - 1] == 0x48020000 && host_ta_words[kq + 1 + 20] == 2 &&
+				      host_ta_words[kq + 1 + 41] == 3,
+				      "a quad without area is left out: two strips (%x, %x)", host_ta_words[kq + 1 + 20],
+				      host_ta_words[kq + 1 + 41]);
+				for (q = 0; q < 18; q++)
+					memcpy(&dp[q * 3], &vq_pos[0], 3 * sizeof(GLfloat));
+				i = host_ta_submits;
+				glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+				glDrawArrays(GL_TRIANGLES, 0, 18);
+				glFinish();
+				CHECK(find_word(0xf0020004, 0) < 0, "a list of nothing but points draws nothing");
+			}
 			setenv("N72_GLES_VGP_QUADS", "0", 1);
 			(void)k0;
 		}
