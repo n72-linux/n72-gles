@@ -1434,7 +1434,12 @@ static int mbx_be_flush(struct backend *b)
 			for (i = 0; i < m->nwords; i++)
 				fprintf(stderr, "  ta[%4u] = %08x\n", i, m->words[i]);
 	}
-	if (m->opt_async && !async_off)
+	/*
+	 * Pixmaps (n72-ui's labels) go synchronously: their owner reads them
+	 * back at once, and the kernel runs a synchronous frame ahead of
+	 * queued ones instead of behind a game's queue.
+	 */
+	if (m->opt_async && !async_off && !t->sync)
 		fr.flags |= MBX_TA_ASYNC | (fence_off ? 0 : MBX_TA_FENCE);
 	t_sub = m->opt_stats ? now_us() : 0;
 	ret = mbx_ta_submit(m->fd, &fr);

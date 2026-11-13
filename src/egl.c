@@ -671,6 +671,7 @@ static void pixmap_target(struct egl_surface *s, const struct n72_native_pixmap 
 	s->target.width = p->width;
 	s->target.height = p->height;
 	s->target.stride = p->stride;
+	s->target.sync = 1;	/* read back by its owner: no asynchronous frames */
 	s->width = p->width;
 	s->height = p->height;
 }

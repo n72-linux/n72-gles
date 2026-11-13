@@ -749,6 +749,13 @@ static void test_ta_stream(void)
 		CHECK(host_waits == w0 + 1, "nothing left to wait for");
 		be->ops->target_cpu_read(be, &t);
 		CHECK(host_waits == w0 + 1, "a CPU read after sync does not wait again");
+		t.sync = 1;
+		be->ops->begin(be, &t);
+		be->ops->state(be, &s);
+		be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
+		be->ops->end(be);
+		CHECK(host_ta_async == a0 + 1, "a pixmap target (sync) is submitted synchronously");
+		t.sync = 0;
 		/* the word checks below look at a full-clear frame */
 		be->ops->begin(be, &t);
 		be->ops->clear(be, GL_COLOR_BUFFER_BIT, 0xff202020, 1.f, 0, 0, 320, 480);

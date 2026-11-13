@@ -107,6 +107,7 @@ struct be_target {
 	int y_up;		/* framebuffer objects: row 0 is the bottom (GL order), not the top */
 	int cached;		/* colour buffer mapped CPU-cached: flush before the CPU reads it */
 	int undefined;		/* colour contents undefined (swapped, discarded, new): the next scene need not load them */
+	int sync;		/* submit synchronously: an external pixmap its owner reads back at once */
 };
 
 /*
