@@ -417,13 +417,15 @@ static struct egl_surface *surface_new(struct egl_display *dp, const struct egl_
 
 /*
  * Debugging: N72_GLES_DUMP=dir writes every N72_GLES_DUMP_EVERY'th (60)
- * presented window frame to dir/frame-NNNNN.ppm.
+ * presented window frame to dir/frame-K.ppm, K cycling through
+ * N72_GLES_DUMP_KEEP (3) slots: a frame is 460 KB, and /tmp is RAM (a
+ * dump that kept every frame once filled the iPod's memory and froze it).
  */
 static void dump_frame(struct egl_surface *s)
 {
 	static const char *dir;
-	static int every = -1;
-	static unsigned n;
+	static int every = -1, keep;
+	static unsigned n, slot;
 	char path[256];
 	struct be_target *t = &s->target;
 	FILE *f;
@@ -436,12 +438,16 @@ static void dump_frame(struct egl_surface *s)
 		every = e ? atoi(e) : 60;
 		if (every < 1)
 			every = 1;
+		e = getenv("N72_GLES_DUMP_KEEP");
+		keep = e ? atoi(e) : 3;
+		if (keep < 1)
+			keep = 1;
 	}
 	if (!dir || !t->cpu || n++ % (unsigned)every)
 		return;
 	if (s->ctx->gl.be && s->ctx->gl.be->ops->target_cpu_read)
 		s->ctx->gl.be->ops->target_cpu_read(s->ctx->gl.be, t);
-	snprintf(path, sizeof(path), "%s/frame-%05u.ppm", dir, n - 1);
+	snprintf(path, sizeof(path), "%s/frame-%u.ppm", dir, slot++ % (unsigned)keep);
 	f = fopen(path, "wb");
 	if (!f)
 		return;
