@@ -60,6 +60,7 @@ static void tex_release_store(struct gl_context *c, struct gl_texture *t)
 	t->store_size = 0;
 	t->levels = 0;
 	t->complete = 0;
+	t->has_alpha = 0;
 	t->rt = 0;		/* re-laid-out again if it is still attached (gl_tex_make_rt) */
 }
 
@@ -299,6 +300,41 @@ static inline uint32_t read_gl_pixel(GLenum format, GLenum type, const uint8_t *
 }
 
 /* the fast direct conversions (same layout apart from channel order) */
+/* Does the client image hold a texel that is not fully opaque? */
+static int image_has_alpha(GLenum format, GLenum type, const uint8_t *src, int w, int h, int row)
+{
+	int x, y;
+
+	for (y = 0; y < h; y++) {
+		const uint8_t *s = src + (size_t)y * row;
+
+		if (type == GL_UNSIGNED_BYTE && (format == GL_RGBA || format == GL_BGRA_EXT)) {
+			for (x = 0; x < w; x++)
+				if (s[x * 4 + 3] != 0xff)
+					return 1;
+		} else if (type == GL_UNSIGNED_BYTE && format == GL_LUMINANCE_ALPHA) {
+			for (x = 0; x < w; x++)
+				if (s[x * 2 + 1] != 0xff)
+					return 1;
+		} else if (type == GL_UNSIGNED_BYTE && format == GL_ALPHA) {
+			for (x = 0; x < w; x++)
+				if (s[x] != 0xff)
+					return 1;
+		} else if (type == GL_UNSIGNED_SHORT_4_4_4_4) {
+			for (x = 0; x < w; x++)
+				if ((s[x * 2] & 0xf) != 0xf)	/* little endian: A is the low nibble */
+					return 1;
+		} else if (type == GL_UNSIGNED_SHORT_5_5_5_1) {
+			for (x = 0; x < w; x++)
+				if (!(s[x * 2] & 1))
+					return 1;
+		} else {
+			return 0;		/* RGB, RGB565, LUMINANCE: no alpha channel */
+		}
+	}
+	return 0;
+}
+
 static void store_rect(struct gl_context *c, struct gl_texture *t, int level, int x0, int y0,
 		       int w, int h, GLenum format, GLenum type, const void *pixels)
 {
@@ -314,6 +350,8 @@ static void store_rect(struct gl_context *c, struct gl_texture *t, int level, in
 
 	if (repx < 1) repx = 1;
 	if (repy < 1) repy = 1;
+	if (!t->has_alpha)
+		t->has_alpha = image_has_alpha(format, type, src, w, h, row);
 	/* fast path: 8-bit RGBA/BGRA into a linear ARGB8888 store (streamed
 	 * frames, render targets): one row at a time, no per-pixel index maths.
 	 * ARGB8888 is 0xAARRGGBB, so B, G, R, A bytes in memory. */
@@ -594,6 +632,7 @@ int gl_tex_make_rt(struct gl_context *c, struct gl_texture *t)
 	t->fmt = BE_TEX_ARGB8888;
 	t->levels = 1;
 	t->rt = 1;
+	t->has_alpha = 1;	/* whatever gets rendered into it */
 	if (ops->tex_alloc(c->be, t)) {
 		free(keep);
 		t->store = NULL;

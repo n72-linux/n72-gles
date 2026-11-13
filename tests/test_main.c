@@ -1739,6 +1739,25 @@ static void sc_unlit_color(void)
 	glColorPointer(4, GL_UNSIGNED_BYTE, 0, vg_col);
 	glDrawElements(GL_TRIANGLES, vg_nidx, GL_UNSIGNED_SHORT, vg_idx);
 }
+/* the same mesh as a non-indexed list: six vertices a quad, as sprites and particles come */
+static GLfloat vq_pos[(GRID - 1) * (GRID - 1) * 6 * 3];
+static GLubyte vq_col[(GRID - 1) * (GRID - 1) * 6 * 4];
+
+static void sc_unlit_color_arrays(void)
+{
+	int i;
+
+	for (i = 0; i < vg_nidx; i++) {
+		memcpy(&vq_pos[i * 3], &vg_pos[vg_idx[i] * 3], 3 * sizeof(GLfloat));
+		memcpy(&vq_col[i * 4], &vg_col[vg_idx[i] * 4], 4);
+	}
+	vgp_camera();
+	glVertexPointer(3, GL_FLOAT, 0, vq_pos);
+	glEnableClientState(GL_COLOR_ARRAY);
+	glColorPointer(4, GL_UNSIGNED_BYTE, 0, vq_col);
+	glDrawArrays(GL_TRIANGLES, 0, vg_nidx);
+	glVertexPointer(3, GL_FLOAT, 0, vg_pos);
+}
 static void sc_unlit_const_strip(void)
 {
 	vgp_camera();
@@ -1920,6 +1939,7 @@ static void test_vgp(void)
 	static struct ta_scene vs;
 	static const struct { const char *name; void (*fn)(void); int vgp; int ins; uint32_t fmt; } scenes[] = {
 		{ "unlit colour array", sc_unlit_color, 1, 7, 0x503 },
+		{ "unlit colour array, non-indexed quads", sc_unlit_color_arrays, 1, 7, 0x503 },
 		{ "unlit constant colour strip", sc_unlit_const_strip, 1, 7, 0x3 },
 		{ "fan, float colours", sc_fan_colorf, 1, 7, 0x403 },
 		{ "textured", sc_textured, 1, 8, 0x2003 },
@@ -2051,6 +2071,30 @@ static void test_vgp(void)
 		CHECK(host_ta_words[k + 2] == fb(vg_pos[3 * vg_idx[0]]) && host_ta_words[k + 7] == fb(vg_pos[3 * vg_idx[1]]) &&
 		      host_ta_words[k + 12] == fb(vg_pos[3 * vg_idx[2]]) && host_ta_words[k + 17] == fb(vg_pos[3 * vg_idx[4]]),
 		      "strip order");
+		/* a non-indexed list of the same quads: found by comparing vertices, sent the same way */
+		glFinish();
+		{
+			int k0 = k, kq;
+			uint32_t first4[4] = { host_ta_words[k + 2], host_ta_words[k + 7], host_ta_words[k + 12], host_ta_words[k + 17] };
+
+			glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+			sc_unlit_color_arrays();
+			glFinish();
+			kq = find_word(0xf0020004, 0);
+			CHECK(kq > 0 && host_ta_words[kq - 1] == 0x48020000 && host_ta_words[kq + 1 + 4 * 5] == 2 &&
+			      host_ta_words[kq + 1 + (vg_nidx / 6) * 21 - 1] == 3,
+			      "non-indexed quads as four-vertex strips: %08x, separator %x", host_ta_words[kq - 1],
+			      host_ta_words[kq + 1 + 4 * 5]);
+			CHECK(host_ta_words[kq + 2] == first4[0] && host_ta_words[kq + 7] == first4[1] &&
+			      host_ta_words[kq + 12] == first4[2] && host_ta_words[kq + 17] == first4[3],
+			      "same strip order as the indexed draw");
+			setenv("N72_GLES_VGP_QUADS", "0", 1);
+			(void)k0;
+		}
+		unsetenv("N72_GLES_VGP_QUADS");
+		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+		glVertexPointer(3, GL_FLOAT, 0, vg_pos);
+		glColorPointer(4, GL_UNSIGNED_BYTE, 0, vg_col);
 		/* hardware culling: GL back faces (clockwise in GL, counter-clockwise in the y-down target) */
 		glEnable(GL_CULL_FACE);
 		glDrawElements(GL_TRIANGLES, vg_nidx, GL_UNSIGNED_SHORT, vg_idx);

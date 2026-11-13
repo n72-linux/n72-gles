@@ -997,6 +997,21 @@ static void draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 		dt[2] = dt_now();
 	if (c->state_dirty)
 		gl_update_bstate(c);
+	gl_state_stats(c, count);
+	{
+		/* N72_GLES_DBG, attributing GPU cost: 16 skips draws from render-target
+		 * textures, 32 draws of more than 100 vertices, 64 all others */
+		static int dbg = -1;
+
+		if (dbg < 0)
+			dbg = getenv("N72_GLES_DBG") ? (int)strtol(getenv("N72_GLES_DBG"), NULL, 0) : 0;
+		if (dbg & 0x70) {
+			int rt = (c->bstate.flags & BE_TEXTURE) && c->bstate.tex->rt;
+
+			if (rt ? (dbg & 16) : count > 100 ? (dbg & 32) : (dbg & 64))
+				return;
+		}
+	}
 	c->be->ops->state(c->be, &c->bstate);
 	if (dt_on)
 		dt[3] = dt_now();

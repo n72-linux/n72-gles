@@ -212,7 +212,9 @@ void gl_update_bstate(struct gl_context *c)
 	} else {
 		s->depth_func = 7;
 	}
-	if (c->depth_mask && c->target && c->target->depth_cpu)
+	/* GL: with the depth test disabled the depth buffer is not written either
+	 * (MBXGLEngine _SetupControlWords: ALWAYS | no depth write then) */
+	if (c->en_depth && c->depth_mask && c->target && c->target->depth_cpu)
 		s->flags |= BE_DEPTH_WRITE;
 	if (c->en_blend && !(c->blend_src == GL_ONE && c->blend_dst == GL_ZERO)) {
 		s->flags |= BE_BLEND;
@@ -267,7 +269,92 @@ void gl_update_bstate(struct gl_context *c)
 		s->scissor_w = c->sc_w;
 		s->scissor_h = c->sc_h;
 	}
+	{
+		/*
+		 * Debugging GPU cost: N72_GLES_DBG bits drop a feature from every
+		 * draw (1 blending, 2 texturing, 4 depth test and write, 8 alpha
+		 * test); compare render times with N72_GLES_STATS=1 N72_GLES_ASYNC=0.
+		 */
+		static int dbg = -1;
+
+		if (dbg < 0)
+			dbg = getenv("N72_GLES_DBG") ? (int)strtol(getenv("N72_GLES_DBG"), NULL, 0) : 0;
+		if (dbg & 1) {
+			s->flags &= ~BE_BLEND;
+			s->blend_src = 1;
+			s->blend_dst = 0;
+		}
+		if (dbg & 2)
+			s->flags &= ~BE_TEXTURE;
+		if (dbg & 4) {
+			s->flags &= ~(BE_DEPTH_TEST | BE_DEPTH_WRITE);
+			s->depth_func = 7;
+		}
+		if (dbg & 8)
+			s->flags &= ~BE_ALPHA_TEST;
+	}
 	c->state_dirty = 0;
+}
+
+/*
+ * N72_GLES_STATE_STATS=1: every 20000 draws, the draws and vertices by state
+ * (blend factors, alpha test, depth, texture format/size/layout/filter).
+ */
+static double *gl_state_stats_area;	/* the current draw's class (CPU path: area in pixels) */
+
+void gl_state_stats(struct gl_context *c, int count)
+{
+	static int on = -1;
+	static struct { char key[112]; unsigned long draws, verts; double area; } tab[64];
+	static unsigned long total;
+	const struct be_state *s = &c->bstate;
+	char key[112];
+	int i;
+
+	if (on < 0)
+		on = getenv("N72_GLES_STATE_STATS") != NULL;
+	if (!on)
+		return;
+	if (count < 0) {	/* from the CPU path: screen area of the triangles just drawn */
+		if (gl_state_stats_area)
+			*gl_state_stats_area += (double)(-count);
+		return;
+	}
+	if (s->flags & BE_TEXTURE)
+		snprintf(key, sizeof(key), "%s %d/%d %s d%s%s %s %s%s tex %dx%d f%d %s%s%s min %x env %d",
+			 s->flags & BE_BLEND ? "blend" : "opaque", s->blend_src, s->blend_dst,
+			 s->flags & BE_ALPHA_TEST ? "atest" : "-",
+			 s->flags & BE_DEPTH_TEST ? "T" : "-", s->flags & BE_DEPTH_WRITE ? "W" : "-",
+			 s->flags & BE_SMOOTH ? "sm" : "fl",
+			 s->tex->has_alpha ? "texA" : "TEXOPAQUE",
+			 c->va_color.enabled ? " colarray" : c->color[3] >= 1.f ? " a1" : " a<1",
+			 s->tex->w, s->tex->h, (int)s->tex->fmt, s->tex->twiddled ? "twid" : "LINEAR",
+			 s->tex->rt ? " RT" : "", s->tex->levels > 1 ? " mips" : "", s->tex->min_filter, s->tex_env);
+	else
+		snprintf(key, sizeof(key), "%s %d/%d %s d%s%s %s untextured",
+			 s->flags & BE_BLEND ? "blend" : "opaque", s->blend_src, s->blend_dst,
+			 s->flags & BE_ALPHA_TEST ? "atest" : "-",
+			 s->flags & BE_DEPTH_TEST ? "T" : "-", s->flags & BE_DEPTH_WRITE ? "W" : "-",
+			 s->flags & BE_SMOOTH ? "sm" : "fl");
+	for (i = 0; i < 64 && tab[i].key[0] && strcmp(tab[i].key, key); i++)
+		;
+	if (i < 64) {
+		if (!tab[i].key[0])
+			snprintf(tab[i].key, sizeof(tab[i].key), "%s", key);
+		tab[i].draws++;
+		tab[i].verts += (unsigned long)count;
+		gl_state_stats_area = &tab[i].area;
+	} else {
+		gl_state_stats_area = NULL;
+	}
+	if (++total % 20000 == 0) {
+		fprintf(stderr, "n72-gles state stats (20000 draws):\n");
+		for (i = 0; i < 64 && tab[i].key[0]; i++)
+			fprintf(stderr, "  %7lu draws %8lu verts %9.0f kpx  %s\n", tab[i].draws, tab[i].verts,
+				tab[i].area / 1000., tab[i].key);
+		memset(tab, 0, sizeof(tab));
+		gl_state_stats_area = NULL;
+	}
 }
 
 /* ------------------------------------------------------------- enables */

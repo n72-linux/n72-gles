@@ -38,6 +38,7 @@
  *                 vertices 0, then the words of v0, v1, v2, v3 as declared
  */
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -141,6 +142,9 @@ struct mbx_backend {
 	 * raised again while frames fit.
 	 */
 	uint32_t tl_budget, tl_frame_words, frame_words;
+	uint16_t *tl_idx;	/* indices made for a non-indexed list (tl_list_indices) */
+	int tl_idx_cap;
+	int opt_tl_quads, opt_state_stats;
 	int frame_splits;	/* scenes rendered early because the stream was full */
 	int splitting;		/* the flush under way is one of those */
 	int sc_x, sc_y, sc_w, sc_h, sc_sent;
@@ -727,6 +731,16 @@ static void mbx_draw(struct backend *b, enum be_prim prim, const struct be_verte
 	if (!b->frame_open)
 		return;
 	m->drew = 1;
+	if (prim == BE_TRIANGLES && m->opt_state_stats) {
+		/* screen area of this draw, for the state statistics */
+		double area = 0;
+
+		for (i = 0; i + 2 < n; i += 3)
+			area += fabs((double)(v[i + 1].x - v[i].x) * (v[i + 2].y - v[i].y) -
+				     (double)(v[i + 2].x - v[i].x) * (v[i + 1].y - v[i].y)) * 0.5;
+		if (area >= 1)
+			gl_state_stats(NULL, -(int)area);
+	}
 	switch (prim) {
 	case BE_TRIANGLES:
 		if (reserve(m, (uint32_t)n * vw + n / 3 * 4 + 8))
@@ -1111,6 +1125,61 @@ TL_STRIPS(tl_strips8_a, uint8_t, tl_vertex_a_call)
 TL_STRIPS(tl_strips16_u, uint16_t, tl_vertex_u_call)
 TL_STRIPS(tl_strips8_u, uint8_t, tl_vertex_u_call)
 
+/*
+ * A non-indexed triangle list (sprites and particles come as two triangles
+ * a quad, six vertices): indices that give a vertex equal to one of the
+ * previous triangle's that vertex's index, so the strip builder above sends
+ * a quad as four vertices instead of six. Vertices are compared by their
+ * array contents, position first (it nearly always decides). NULL when too
+ * few vertices repeat for strips to pay (a strip costs a word a triangle
+ * more than a list when nothing is shared), or the indices do not fit.
+ */
+static inline int tl_same_vertex(const struct tl_src *s, int ns, uint32_t a, uint32_t b)
+{
+	int i;
+
+	for (i = 0; i < ns; i++)
+		if (s[i].stride && memcmp(s[i].ptr + a * s[i].stride, s[i].ptr + b * s[i].stride, s[i].bytes))
+			return 0;
+	return 1;
+}
+
+static const uint16_t *tl_list_indices(struct mbx_backend *m, const struct tl_src *s, int ns, int first, int count)
+{
+	uint16_t *idx;
+	int i, k, j, shared = 0;
+
+	if (first < 0 || first + count > 65535 || count < 6)
+		return NULL;
+	if (m->tl_idx_cap < count) {
+		free(m->tl_idx);
+		m->tl_idx_cap = 0;
+		m->tl_idx = malloc((size_t)(count + 1024) * sizeof(*idx));
+		if (!m->tl_idx)
+			return NULL;
+		m->tl_idx_cap = count + 1024;
+	}
+	idx = m->tl_idx;
+	idx[0] = (uint16_t)first; idx[1] = (uint16_t)(first + 1); idx[2] = (uint16_t)(first + 2);
+	for (i = 3; i + 2 < count; i += 3) {
+		for (k = 0; k < 3; k++) {
+			uint32_t e = (uint32_t)(first + i + k);
+
+			idx[i + k] = (uint16_t)e;
+			for (j = 0; j < 3; j++)
+				if (tl_same_vertex(s, ns, e, idx[i - 3 + j])) {
+					idx[i + k] = idx[i - 3 + j];
+					shared++;
+					break;
+				}
+		}
+		/* decide early: the first triangles tell what kind of list this is */
+		if (i == 48 && shared < 8)
+			return NULL;
+	}
+	return shared * 6 >= count / 3 ? idx : NULL;
+}
+
 /* program, state block and constants of a draw: at most TL_SETUP_WORDS */
 #define TL_SETUP_WORDS	(3 + 2 * TL_MAX_INS + 16 + 5 * TL_NCONST)
 
@@ -1177,6 +1246,7 @@ static int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 	int lit = (tl->flags & BE_TL_LIT) != 0, textured = (tl->flags & BE_TL_TEX) != 0;
 	int tex_plain, nattr = 0, vw = 1, i, count = tl->count, strips, aligned = 1, start, step, chunk, drawn = 0;
 	uint32_t fmt, key, hdr, room, *w;
+	const uint16_t *idx16 = tl->idx16;
 
 	if (!b->frame_open || m->dest_unit >= 0 || !tl->pos.ptr)
 		return -1;
@@ -1212,6 +1282,9 @@ static int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 		    tl->tex_rows[6] == 0.f && tl->tex_rows[7] == 0.f;
 	key = tl_prog_key(tl, tex_plain);
 	strips = tl->mode == GL_TRIANGLES && (tl->idx16 || tl->idx8) && m->opt_tl_strips;	/* an indexed list as strips */
+	if (tl->mode == GL_TRIANGLES && !tl->idx16 && !tl->idx8 && m->opt_tl_strips && m->opt_tl_quads &&
+	    (idx16 = tl_list_indices(m, src, nattr, tl->first, count)) != NULL)
+		strips = 1;				/* a list of quads: the same, with indices made here */
 
 	/*
 	 * A scene holds max_words (the driver's limit): a draw that does not fit
@@ -1269,11 +1342,11 @@ static int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 		w = &m->words[m->nwords];
 		if (strips) {
 			if (aligned)
-				w = tl->idx16 ? tl_strips16_a(w, src, nattr, tl->idx16 + start, n)
-					      : tl_strips8_a(w, src, nattr, tl->idx8 + start, n);
+				w = idx16 ? tl_strips16_a(w, src, nattr, idx16 + start, n)
+					  : tl_strips8_a(w, src, nattr, tl->idx8 + start, n);
 			else
-				w = tl->idx16 ? tl_strips16_u(w, src, nattr, tl->idx16 + start, n)
-					      : tl_strips8_u(w, src, nattr, tl->idx8 + start, n);
+				w = idx16 ? tl_strips16_u(w, src, nattr, idx16 + start, n)
+					  : tl_strips8_u(w, src, nattr, tl->idx8 + start, n);
 		} else if (aligned && tl->idx16) {
 			for (i = 0; i < n; i++)
 				w = tl_vertex_a(w, src, nattr, tl->idx16[start + i]);
@@ -1523,6 +1596,7 @@ static void mbx_destroy(struct backend *b)
 	struct mbx_backend *m = (struct mbx_backend *)b;
 
 	free(m->words);
+	free(m->tl_idx);
 	free(m);
 }
 
@@ -1565,6 +1639,8 @@ struct backend *be_mbx_create(int fd)
 	m->opt_block_tris = env_int("N72_GLES_BLOCK_TRIS", 32);
 	m->opt_quad_strips = env_int("N72_GLES_QUAD_STRIPS", 1);
 	m->opt_tl_strips = env_int("N72_GLES_VGP_STRIPS", 1);	/* indexed lists: chain triangles that share an edge into strips */
+	m->opt_state_stats = getenv("N72_GLES_STATE_STATS") != NULL;
+	m->opt_tl_quads = env_int("N72_GLES_VGP_QUADS", 1);	/* non-indexed lists: repeated vertices found by comparing, then strips */
 	m->opt_tl_split = env_int("N72_GLES_VGP_SPLIT", 0);	/* 1: T&L draws may start new scenes (and go in pieces); no budget */
 	m->opt_blend_type = env_int("N72_GLES_BLEND_TYPE", 1);
 	{
