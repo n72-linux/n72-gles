@@ -14,6 +14,9 @@ uint32_t *host_ta_words;
 uint32_t host_ta_count;
 struct mbx_ta_frame host_ta_last;
 int host_ta_submits;
+uint32_t *host_ta_log;
+uint32_t host_ta_log_count;
+static uint32_t host_ta_log_cap;
 int host_ta_async, host_waits;
 uint32_t host_seq_sub, host_seq_waited;
 
@@ -54,6 +57,19 @@ int mbx_ta_submit(int fd, struct mbx_ta_frame *f)
 	if (host_ta_words) {
 		memcpy(host_ta_words, (const void *)(uintptr_t)f->words, (size_t)f->count * 4);
 		host_ta_count = f->count;
+	}
+	if (host_ta_log_count + f->count > host_ta_log_cap) {
+		uint32_t cap = (host_ta_log_count + f->count) * 2;
+		uint32_t *p = realloc(host_ta_log, (size_t)cap * 4);
+
+		if (p) {
+			host_ta_log = p;
+			host_ta_log_cap = cap;
+		}
+	}
+	if (host_ta_log_count + f->count <= host_ta_log_cap) {
+		memcpy(host_ta_log + host_ta_log_count, (const void *)(uintptr_t)f->words, (size_t)f->count * 4);
+		host_ta_log_count += f->count;
 	}
 	host_ta_last = *f;
 	host_ta_last.flags &= ~(1u << 8);	/* MBX_TA_ASYNC: counted, not compared */

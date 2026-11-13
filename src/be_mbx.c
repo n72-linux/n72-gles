@@ -53,7 +53,7 @@
 #endif
 
 #define TA_INITIAL_WORDS	(64 * 1024)
-#define TA_MAX_WORDS		(1024 * 1024)	/* 4 MiB; the driver copies the stream (N72_GLES_MAX_WORDS) */
+#define TA_MAX_WORDS		65536		/* apple-mbx refuses longer streams (MBX_TA_MAX_WORDS): the scene is split (N72_GLES_MAX_WORDS) */
 
 #define HDR_STRIP	0x48000000u
 #define HDR_LIST	0x78020000u
@@ -128,7 +128,7 @@ struct mbx_backend {
 	uint8_t tl_const_ok[TL_NCONST];
 	float tl_vp[6];
 	int tl_vp_ok;
-	int opt_tl_fans, opt_tl_block, opt_tl_strips;
+	int opt_tl_strips;
 	int sc_x, sc_y, sc_w, sc_h, sc_sent;
 	/* options */
 	int opt_quad_strips, block_strip;
@@ -944,27 +944,28 @@ struct tl_src {
 	const uint8_t *ptr;
 	uint32_t stride;
 	uint32_t words;		/* words in the stream */
-	uint32_t whole;		/* the element is exactly that many words (else: bytes, padded with fill) */
-	uint32_t bytes, fill;
+	uint32_t bytes, fill;	/* the element's bytes; what the last word holds beyond them */
 };
 
-/* A vertex: the word 0, then every input's words (the arrays may be unaligned). */
-static inline __attribute__((always_inline)) uint32_t *tl_vertex(uint32_t *w, const struct tl_src *s, int ns, uint32_t e)
+typedef uint32_t __attribute__((may_alias)) tl_u32;
+
+/*
+ * A vertex: the word 0, then every input's words. Two versions: word loads
+ * when every array is word aligned and made of whole words (the usual
+ * case), bytes otherwise (the toolchain turns unaligned word loads into
+ * four byte loads).
+ */
+static inline __attribute__((always_inline)) uint32_t *tl_vertex_a(uint32_t *w, const struct tl_src *s, int ns, uint32_t e)
 {
 	*w++ = 0;
 	do {
-		const uint8_t *p = s->ptr + e * s->stride;
-		uint32_t t;
+		const tl_u32 *p = (const tl_u32 *)(s->ptr + e * s->stride);
 
-		switch (s->whole) {
-		case 4: memcpy(&t, p + 12, 4); w[3] = t;	/* fall through */
-		case 3: memcpy(&t, p + 8, 4); w[2] = t;		/* fall through */
-		case 2: memcpy(&t, p + 4, 4); w[1] = t;		/* fall through */
-		case 1: memcpy(&t, p, 4); w[0] = t;
-			break;
-		default:
-			w[s->words - 1] = s->fill;
-			memcpy(w, p, s->bytes);
+		switch (s->words) {
+		case 4: w[3] = p[3];	/* fall through */
+		case 3: w[2] = p[2];	/* fall through */
+		case 2: w[1] = p[1];	/* fall through */
+		default: w[0] = p[0];
 			break;
 		}
 		w += s->words;
@@ -973,13 +974,36 @@ static inline __attribute__((always_inline)) uint32_t *tl_vertex(uint32_t *w, co
 	return w;
 }
 
+static inline __attribute__((always_inline)) uint32_t *tl_vertex_u(uint32_t *w, const struct tl_src *s, int ns, uint32_t e)
+{
+	*w++ = 0;
+	do {
+		w[s->words - 1] = s->fill;
+		memcpy(w, s->ptr + e * s->stride, s->bytes);
+		w += s->words;
+		s++;
+	} while (--ns);
+	return w;
+}
+
+/* (out of line where the strip builder calls them from many places) */
+static __attribute__((noinline)) uint32_t *tl_vertex_a_call(uint32_t *w, const struct tl_src *s, int ns, uint32_t e)
+{
+	return tl_vertex_a(w, s, ns, e);
+}
+
+static __attribute__((noinline)) uint32_t *tl_vertex_u_call(uint32_t *w, const struct tl_src *s, int ns, uint32_t e)
+{
+	return tl_vertex_u(w, s, ns, e);
+}
+
 /*
  * Indexed triangles as strips: a triangle that shares the strip's last edge
  * the right way round costs one vertex instead of three. The first triangle
  * of a strip is held back until the second one shows which of its edges
  * that is. Strip triangle k is (k, k + 1, k + 2), odd ones (k + 1, k, k + 2).
  */
-#define TL_STRIPS(NAME, TYPE) \
+#define TL_STRIPS(NAME, TYPE, VERTEX) \
 static uint32_t *NAME(uint32_t *w, const struct tl_src *s, int ns, const TYPE *idx, int count) \
 { \
 	uint32_t pend[3] = { 0, 0, 0 }, sa = 0, sb = 0; \
@@ -993,7 +1017,7 @@ static uint32_t *NAME(uint32_t *w, const struct tl_src *s, int ns, const TYPE *i
 			e1 = k & 1 ? sa : sb; \
 			if ((t0 == e0 && t1 == e1 && ((n = t2), 1)) || (t1 == e0 && t2 == e1 && ((n = t0), 1)) || \
 			    (t2 == e0 && t0 == e1 && ((n = t1), 1))) { \
-				w = tl_vertex(w, s, ns, n); \
+				w = VERTEX(w, s, ns, n); \
 				sa = sb; sb = n; k++; \
 				continue; \
 			} \
@@ -1008,10 +1032,10 @@ static uint32_t *NAME(uint32_t *w, const struct tl_src *s, int ns, const TYPE *i
 				    (t2 == c && t0 == b && ((n = t1), 1))) { \
 					if (any) \
 						*w++ = 2; \
-					w = tl_vertex(w, s, ns, a); \
-					w = tl_vertex(w, s, ns, b); \
-					w = tl_vertex(w, s, ns, c); \
-					w = tl_vertex(w, s, ns, n); \
+					w = VERTEX(w, s, ns, a); \
+					w = VERTEX(w, s, ns, b); \
+					w = VERTEX(w, s, ns, c); \
+					w = VERTEX(w, s, ns, n); \
 					sa = c; sb = n; k = 2; \
 					open = any = 1; \
 					have_pend = 0; \
@@ -1022,9 +1046,9 @@ static uint32_t *NAME(uint32_t *w, const struct tl_src *s, int ns, const TYPE *i
 				continue; \
 			if (any) \
 				*w++ = 2; \
-			w = tl_vertex(w, s, ns, pend[0]); \
-			w = tl_vertex(w, s, ns, pend[1]); \
-			w = tl_vertex(w, s, ns, pend[2]); \
+			w = VERTEX(w, s, ns, pend[0]); \
+			w = VERTEX(w, s, ns, pend[1]); \
+			w = VERTEX(w, s, ns, pend[2]); \
 			any = 1; \
 		} \
 		pend[0] = t0; pend[1] = t1; pend[2] = t2; \
@@ -1033,25 +1057,83 @@ static uint32_t *NAME(uint32_t *w, const struct tl_src *s, int ns, const TYPE *i
 	if (have_pend) { \
 		if (any) \
 			*w++ = 2; \
-		w = tl_vertex(w, s, ns, pend[0]); \
-		w = tl_vertex(w, s, ns, pend[1]); \
-		w = tl_vertex(w, s, ns, pend[2]); \
+		w = VERTEX(w, s, ns, pend[0]); \
+		w = VERTEX(w, s, ns, pend[1]); \
+		w = VERTEX(w, s, ns, pend[2]); \
 	} \
 	return w; \
 }
-TL_STRIPS(tl_strips16, uint16_t)
-TL_STRIPS(tl_strips8, uint8_t)
+TL_STRIPS(tl_strips16_a, uint16_t, tl_vertex_a_call)
+TL_STRIPS(tl_strips8_a, uint8_t, tl_vertex_a_call)
+TL_STRIPS(tl_strips16_u, uint16_t, tl_vertex_u_call)
+TL_STRIPS(tl_strips8_u, uint8_t, tl_vertex_u_call)
+
+/* program, state block and constants of a draw: at most TL_SETUP_WORDS */
+#define TL_SETUP_WORDS	(3 + 2 * TL_MAX_INS + 16 + 5 * TL_NCONST)
+
+static int tl_setup(struct mbx_backend *m, const struct be_tl *tl, uint32_t key, int tex_plain, uint32_t fmt)
+{
+	const float *mm = tl->mvp;
+	float c[4 * 6];
+	int i, k;
+
+	if (key != m->tl_key) {
+		struct tl_prog p;
+
+		tl_build(&p, tl, tex_plain);
+		if (p.err)
+			return -1;
+		put(m, VGP_SECTION_WORD(TL_SLOT));
+		put(m, VGP_SECTION_DEF(TL_ADDR, TL_ADDR + p.n - 1, 0, 1, p.page));
+		put(m, VGP_CODE_WORD(TL_ADDR, TL_ADDR + p.n - 1));
+		memcpy(&m->words[m->nwords], p.code, (size_t)p.n * 8);
+		m->nwords += (uint32_t)p.n * 2;
+		m->tl_key = key;
+	}
+	tl_state(m, fmt, tl->vp);
+
+	/* matrices: GL keeps columns, a constant register holds a row */
+	for (i = 0; i < 4; i++)
+		for (k = 0; k < 4; k++)
+			c[i * 4 + k] = mm[k * 4 + i];
+	for (k = 0; k < 4; k++) {
+		c[16 + k] = mm[k * 4 + 3] + mm[k * 4 + 2];
+		c[20 + k] = mm[k * 4 + 3] - mm[k * 4 + 2];
+	}
+	tl_consts(m, TL_C_MVP, c, 6);
+	if ((tl->flags & BE_TL_TEX) && !tex_plain)
+		tl_consts(m, TL_C_TEX, tl->tex_rows, 2);
+	c[0] = 0.f; c[1] = 256.f / 255.f; c[2] = 0.f; c[3] = 1.f;
+	tl_consts(m, TL_C_K, c, 1);
+	if (!(tl->flags & BE_TL_LIT)) {
+		if (!tl->col.ptr) {
+			c[0] = tl->color[2] * (256.f / 255.f); c[1] = tl->color[1] * (256.f / 255.f);
+			c[2] = tl->color[0] * (256.f / 255.f); c[3] = tl->color[3] * (256.f / 255.f);
+			tl_consts(m, TL_C_COLOR, c, 1);
+		}
+	} else {
+		tl_consts(m, TL_C_NMAT, tl->nmat, 3);
+		tl_consts(m, TL_C_BASE, tl->base, 1);
+		if (tl->flags & BE_TL_COLOR_MATERIAL)
+			tl_consts(m, TL_C_EMIS, tl->emission, 1);
+		if (tl->flags & BE_TL_SPECULAR) {
+			c[0] = tl->shininess; c[1] = c[2] = c[3] = 0.f;
+			tl_consts(m, TL_C_SHIN, c, 1);
+		}
+		for (i = 0; i < tl->nlights; i++)
+			tl_consts(m, TL_C_LIGHT + 4 * i, tl->light[i].dir, 4);
+	}
+	return 0;
+}
 
 static int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 {
 	struct mbx_backend *m = (struct mbx_backend *)b;
 	const struct be_tl_attr *attr[4];
 	struct tl_src src[4];
-	const float *mm = tl->mvp;
-	float c[4 * 8];
 	int lit = (tl->flags & BE_TL_LIT) != 0, textured = (tl->flags & BE_TL_TEX) != 0;
-	int tex_plain, nattr = 0, vw = 1, i, k, count = tl->count, retried = 0, fan_list, block, strips;
-	uint32_t fmt, key, hdr, need, nout, *w;
+	int tex_plain, nattr = 0, vw = 1, i, count = tl->count, strips, aligned = 1, start, step, chunk, drawn = 0;
+	uint32_t fmt, key, hdr, room, *w;
 
 	if (!b->frame_open || m->dest_unit >= 0 || !tl->pos.ptr)
 		return -1;
@@ -1078,119 +1160,82 @@ static int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 	for (i = 0; i < nattr; i++) {
 		src[i].ptr = attr[i]->ptr; src[i].stride = (uint32_t)attr[i]->stride;
 		src[i].words = attr[i]->words; src[i].bytes = attr[i]->bytes; src[i].fill = attr[i]->fill;
-		src[i].whole = attr[i]->bytes == attr[i]->words * 4 ? attr[i]->words : 0;
+		if (attr[i]->bytes != attr[i]->words * 4 || (((uintptr_t)attr[i]->ptr | (uintptr_t)attr[i]->stride) & 3))
+			aligned = 0;
 		vw += attr[i]->words;
 	}
 	tex_plain = textured && tl->tex_rows[0] == 1.f && tl->tex_rows[1] == 0.f && tl->tex_rows[2] == 0.f &&
 		    tl->tex_rows[3] == 0.f && tl->tex_rows[4] == 0.f && tl->tex_rows[5] == 1.f &&
 		    tl->tex_rows[6] == 0.f && tl->tex_rows[7] == 0.f;
 	key = tl_prog_key(tl, tex_plain);
-
-	fan_list = tl->mode == GL_TRIANGLE_FAN && !m->opt_tl_fans;	/* a fan as a list */
-	block = tl->mode == GL_TRIANGLES || fan_list ? m->opt_tl_block * 3 : 0;	/* vertices per list block */
 	strips = tl->mode == GL_TRIANGLES && (tl->idx16 || tl->idx8) && m->opt_tl_strips;	/* an indexed list as strips */
-	nout = fan_list ? (uint32_t)(count - 2) * 3 : (uint32_t)count;
-	/* program, state, constants, headers, the vertices (strips: a word between two), end of block */
-	need = 3 + 2 * TL_MAX_INS + 16 + 5 * TL_NCONST + 8 + nout * (uint32_t)vw + (block ? (nout / block + 1) * 3 : 0) +
-	       (strips ? nout / 3 : 0) + 8;
-again:
-	end_block(m);
-	if (reserve(m, need)) {
-		/* stream full: render what we have and continue in a new scene */
-		if (retried || !m->drew)
-			return -1;
-		retried = 1;
-		b->ops->flush(b);
-		mbx_state(b, &m->cur_state);
-		goto again;
-	}
-	if (key != m->tl_key) {
-		struct tl_prog p;
 
-		tl_build(&p, tl, tex_plain);
-		if (p.err)
-			return -1;
-		put(m, VGP_SECTION_WORD(TL_SLOT));
-		put(m, VGP_SECTION_DEF(TL_ADDR, TL_ADDR + p.n - 1, 0, 1, p.page));
-		put(m, VGP_CODE_WORD(TL_ADDR, TL_ADDR + p.n - 1));
-		memcpy(&m->words[m->nwords], p.code, (size_t)p.n * 8);
-		m->nwords += (uint32_t)p.n * 2;
-		m->tl_key = key;
-	}
-	tl_state(m, fmt, tl->vp);
-
-	/* matrices: GL keeps columns, a constant register holds a row */
-	for (i = 0; i < 4; i++)
-		for (k = 0; k < 4; k++)
-			c[i * 4 + k] = mm[k * 4 + i];
-	for (k = 0; k < 4; k++) {
-		c[16 + k] = mm[k * 4 + 3] + mm[k * 4 + 2];
-		c[20 + k] = mm[k * 4 + 3] - mm[k * 4 + 2];
-	}
-	tl_consts(m, TL_C_MVP, c, 6);
-	if (textured && !tex_plain)
-		tl_consts(m, TL_C_TEX, tl->tex_rows, 2);
-	c[0] = 0.f; c[1] = 256.f / 255.f; c[2] = 0.f; c[3] = 1.f;
-	tl_consts(m, TL_C_K, c, 1);
-	if (!lit) {
-		if (!tl->col.ptr) {
-			c[0] = tl->color[2] * (256.f / 255.f); c[1] = tl->color[1] * (256.f / 255.f);
-			c[2] = tl->color[0] * (256.f / 255.f); c[3] = tl->color[3] * (256.f / 255.f);
-			tl_consts(m, TL_C_COLOR, c, 1);
-		}
-	} else {
-		tl_consts(m, TL_C_NMAT, tl->nmat, 3);
-		tl_consts(m, TL_C_BASE, tl->base, 1);
-		if (tl->flags & BE_TL_COLOR_MATERIAL)
-			tl_consts(m, TL_C_EMIS, tl->emission, 1);
-		if (tl->flags & BE_TL_SPECULAR) {
-			c[0] = tl->shininess; c[1] = c[2] = c[3] = 0.f;
-			tl_consts(m, TL_C_SHIN, c, 1);
-		}
-		for (i = 0; i < tl->nlights; i++)
-			tl_consts(m, TL_C_LIGHT + 4 * i, tl->light[i].dir, 4);
-	}
-
+	/*
+	 * A scene holds max_words (the driver's limit): a draw that does not fit
+	 * the rest of this one starts a new scene, and one that would not fit an
+	 * empty scene goes in pieces (lists by triangles, strips overlapping by
+	 * two vertices; a fan that long is left to the CPU path).
+	 */
+	if (m->max_words < m->preamble_words + TL_SETUP_WORDS + 256)
+		return -1;
+	room = m->max_words - m->preamble_words - TL_SETUP_WORDS - 128;
+	if (tl->mode == GL_TRIANGLES)
+		chunk = (int)(room / (3 * (uint32_t)vw + 1)) * 3;	/* (strips: at worst a word after every triangle) */
+	else
+		chunk = (int)(room / (uint32_t)vw) & ~1;
+	if (chunk < 6 || (tl->mode == GL_TRIANGLE_FAN && count > chunk))
+		return -1;
 	hdr = (m->last_hdr & 0x0803ffffu) |
 	      (tl->flags & BE_TL_CULL_CCW ? 0x40000u : 0) | (tl->flags & BE_TL_CULL_CW ? 0x80000u : 0);
-	m->drew = 1;
-	if (strips) {
-		put(m, hdr | 0x40000000u);
-		put(m, vgp_enables(1u << TL_SLOT, 0));
-		w = &m->words[m->nwords];
-		w = tl->idx16 ? tl_strips16(w, src, nattr, tl->idx16, count) : tl_strips8(w, src, nattr, tl->idx8, count);
-	} else {
-		put(m, hdr | (tl->mode == GL_TRIANGLES || fan_list ? 0x70000000u :
-			      tl->mode == GL_TRIANGLE_STRIP ? 0x40000000u : 0x50000000u));
-		put(m, vgp_enables(1u << TL_SLOT, 0));
-		w = &m->words[m->nwords];
-		if (!block && !fan_list && tl->idx16) {
-			for (i = 0; i < count; i++)
-				w = tl_vertex(w, src, nattr, tl->idx16[i]);
-		} else if (!block && !fan_list && !tl->idx8) {
-			for (i = 0; i < count; i++)
-				w = tl_vertex(w, src, nattr, (uint32_t)(tl->first + i));
-		} else {
-			for (i = 0; i < (int)nout; i++) {
-				int j = i;
+	hdr |= strips || tl->mode == GL_TRIANGLE_STRIP ? 0x40000000u : tl->mode == GL_TRIANGLES ? 0x70000000u : 0x50000000u;
 
-				if (block && i && i % block == 0) {	/* a new list block */
-					*w++ = 3;
-					*w++ = hdr | 0x70000000u;
-					*w++ = vgp_enables(1u << TL_SLOT, 0);
-				}
-				if (fan_list)
-					j = i % 3 ? i / 3 + i % 3 : 0;
-				w = tl_vertex(w, src, nattr, tl->idx16 ? tl->idx16[j] : tl->idx8 ? tl->idx8[j] :
-					      (uint32_t)(tl->first + j));
+	for (start = 0; start + 2 < count; start += step) {
+		int n = count - start < chunk ? count - start : chunk;
+		uint32_t need = TL_SETUP_WORDS + (uint32_t)n * (uint32_t)vw + (strips ? (uint32_t)n / 3 : 0) + 16;
+
+		step = tl->mode == GL_TRIANGLE_STRIP && start + n < count ? n - 2 : n;
+		end_block(m);
+		if (reserve(m, need)) {
+			/* the scene is full: render what it holds and go on in a new one */
+			if (m->drew) {
+				b->ops->flush(b);
+				mbx_state(b, &m->cur_state);
+				end_block(m);
 			}
+			if (reserve(m, need))
+				return drawn ? 0 : -1;
 		}
+		if (tl_setup(m, tl, key, tex_plain, fmt))
+			return drawn ? 0 : -1;
+		m->drew = 1;
+		put(m, hdr);
+		put(m, vgp_enables(1u << TL_SLOT, 0));
+		w = &m->words[m->nwords];
+		if (strips) {
+			if (aligned)
+				w = tl->idx16 ? tl_strips16_a(w, src, nattr, tl->idx16 + start, n)
+					      : tl_strips8_a(w, src, nattr, tl->idx8 + start, n);
+			else
+				w = tl->idx16 ? tl_strips16_u(w, src, nattr, tl->idx16 + start, n)
+					      : tl_strips8_u(w, src, nattr, tl->idx8 + start, n);
+		} else if (aligned && tl->idx16) {
+			for (i = 0; i < n; i++)
+				w = tl_vertex_a(w, src, nattr, tl->idx16[start + i]);
+		} else if (aligned && !tl->idx8) {
+			for (i = 0; i < n; i++)
+				w = tl_vertex_a(w, src, nattr, (uint32_t)(tl->first + start + i));
+		} else {
+			for (i = 0; i < n; i++)
+				w = tl_vertex_u_call(w, src, nattr, tl->idx16 ? tl->idx16[start + i] :
+						     tl->idx8 ? tl->idx8[start + i] : (uint32_t)(tl->first + start + i));
+		}
+		*w++ = 3;
+		m->nwords = (uint32_t)(w - m->words);
+		m->block_tris = 0;
+		m->block_strip = 0;
+		drawn = 1;
 	}
 	b->stat_tris += tl->mode == GL_TRIANGLES ? count / 3 : count - 2;
-	*w++ = 3;
-	m->nwords = (uint32_t)(w - m->words);
-	m->block_tris = 0;
-	m->block_strip = 0;
 	return 0;
 }
 
@@ -1416,9 +1461,7 @@ struct backend *be_mbx_create(int fd)
 	m->opt_mipmap = env_int("N72_GLES_MIPMAP", 0);
 	m->opt_block_tris = env_int("N72_GLES_BLOCK_TRIS", 32);
 	m->opt_quad_strips = env_int("N72_GLES_QUAD_STRIPS", 1);
-	m->opt_tl_fans = env_int("N72_GLES_VGP_FANS", 1);	/* hardware fan primitives (else as lists) */
 	m->opt_tl_strips = env_int("N72_GLES_VGP_STRIPS", 1);	/* indexed lists: chain triangles that share an edge into strips */
-	m->opt_tl_block = env_int("N72_GLES_VGP_BLOCK_TRIS", 0);	/* triangles per list block; 0: one block per draw, as iOS */
 	m->opt_blend_type = env_int("N72_GLES_BLEND_TYPE", 1);
 	{
 		const char *e = getenv("N72_GLES_BLEND_MODE");

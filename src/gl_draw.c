@@ -985,27 +985,11 @@ static void draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 				return;
 			indices = (const uint8_t *)b->data + (uintptr_t)indices;
 		}
-		if (itype == GL_UNSIGNED_BYTE) {
+		if (itype == GL_UNSIGNED_BYTE)
 			idx8 = indices;
-			lo = hi = idx8[0];
-			for (i = 1; i < count; i++) {
-				if (idx8[i] < lo) lo = idx8[i];
-				if (idx8[i] > hi) hi = idx8[i];
-			}
-		} else {
+		else
 			idx16 = indices;
-			lo = hi = idx16[0];
-			for (i = 1; i < count; i++) {
-				if (idx16[i] < lo) lo = idx16[i];
-				if (idx16[i] > hi) hi = idx16[i];
-			}
-		}
-	} else {
-		lo = first;
-		hi = first + count - 1;
 	}
-	if (ensure_cap(c, hi - lo + 1))
-		GL_ERR(GL_OUT_OF_MEMORY);
 
 	gl_update_matrices(c);
 	gl_tex_unit0_prepare(c);
@@ -1024,6 +1008,26 @@ static void draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 				(unsigned)(dt_now() - dt[3]));
 		return;
 	}
+
+	/* the CPU path: the range of vertices the draw uses */
+	if (idx8) {
+		lo = hi = idx8[0];
+		for (i = 1; i < count; i++) {
+			if (idx8[i] < lo) lo = idx8[i];
+			if (idx8[i] > hi) hi = idx8[i];
+		}
+	} else if (idx16) {
+		lo = hi = idx16[0];
+		for (i = 1; i < count; i++) {
+			if (idx16[i] < lo) lo = idx16[i];
+			if (idx16[i] > hi) hi = idx16[i];
+		}
+	} else {
+		lo = first;
+		hi = first + count - 1;
+	}
+	if (ensure_cap(c, hi - lo + 1))
+		GL_ERR(GL_OUT_OF_MEMORY);
 
 	memset(&e, 0, sizeof(e));
 	e.c = c;

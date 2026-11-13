@@ -1410,10 +1410,10 @@ static void test_window_backed(void)
  */
 struct ta_vert { float x, y, z, u, v; uint32_t abgr; };
 struct ta_scene {
-	struct ta_vert v[4096];
+	struct ta_vert v[65536];
 	int nv;			/* vertices of triangles, three each */
 	int vgp_prims, pass_prims, vgp_verts, prog_loads, const_loads, vp_blocks, max_exec;
-	int bad, two_consts, parse_error;
+	int bad, two_consts, parse_error, scenes;
 	uint32_t last_fmt, last_enables, last_hdr;
 };
 
@@ -1428,8 +1428,8 @@ static uint32_t hw_col8(float c)
 static void ta_walk(struct ta_scene *s)
 {
 	static struct vgp_emu emu;
-	const uint32_t *w = host_ta_words;
-	uint32_t n = host_ta_count, i = 0, fmt = 0;
+	const uint32_t *w = host_ta_log;	/* every scene of the frame */
+	uint32_t n = host_ta_log_count, i = 0, fmt = 0;
 	float vp[6] = { 0 };
 
 	memset(s, 0, sizeof(*s));
@@ -1439,8 +1439,11 @@ static void ta_walk(struct ta_scene *s)
 	while (i < n) {
 		uint32_t h = w[i], top = h >> 28;
 
-		if (h == 0xf0000000)
-			break;
+		if (h == 0xf0000000) {	/* end of a scene: the next one starts over */
+			s->scenes++;
+			i++;
+			continue;
+		}
 		if (top == 1) {
 			static const int words[9] = { 1, 1, 3, 3, 1, 1, 1, 6, 1 };
 			int b, k;
@@ -1483,7 +1486,7 @@ static void ta_walk(struct ta_scene *s)
 			else
 				s->pass_prims++;
 			for (;;) {	/* primitives until the block ends */
-				struct ta_vert pv[2048];
+				static struct ta_vert pv[16384];
 				int np = 0, k;
 
 				while (w[i] == 0 && i < n) {
@@ -1513,10 +1516,12 @@ static void ta_walk(struct ta_scene *s)
 							  (uint32_t)(in[2][1] * 255.f + .5f) << 8 | (uint32_t)(in[2][0] * 255.f + .5f);
 						o->u = in[3][0]; o->v = in[3][1];
 					}
-					if (np < 2047)
+					if (np < 16383)
 						np++;
 				}
-#define EMIT(a, b, c) do { if (s->nv + 3 <= 4096) { s->v[s->nv++] = pv[a]; s->v[s->nv++] = pv[b]; s->v[s->nv++] = pv[c]; } } while (0)
+/* (not the scene preamble's dummy triangle at x = -2 nor the full-target clear, which reaches x = 2 W) */
+#define EMIT(a, b, c) do { if (s->nv + 3 <= 65536 && (vgp || (pv[a].x > -1.5f && pv[b].x < 1.5f * W))) { \
+		s->v[s->nv++] = pv[a]; s->v[s->nv++] = pv[b]; s->v[s->nv++] = pv[c]; } } while (0)
 				if (type == 7)
 					for (k = 0; k + 2 < np; k += 3)
 						EMIT(k, k + 1, k + 2);
@@ -1563,6 +1568,7 @@ static void vgp_compare(void (*scene)(void), struct ta_scene *vs, int expect_vgp
 		setup(1);
 		glClearColor(0, 0, 0, 1);
 		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+		host_ta_log_count = 0;
 		scene();
 		glFinish();
 		ta_walk(pass ? vs : &cs);
@@ -1583,7 +1589,6 @@ static void vgp_compare(void (*scene)(void), struct ta_scene *vs, int expect_vgp
 	CHECK(cs.nv == vs->nv && cs.nv >= 6, "%s: same triangles (%d CPU, %d VGP vertices)", vgp_scene_name, cs.nv, vs->nv);
 	if (cs.nv != vs->nv)
 		return;
-	/* (both start with the PRN739 dummy triangle and the clear: identical anyway) */
 	for (i = 0; i < cs.nv; i++) {
 		const struct ta_vert *a = &cs.v[i], *b = &vs->v[i];
 		int k, t = i - i % 3, rot;
@@ -1833,6 +1838,28 @@ static void sc_two_draws(void)	/* a second draw with other matrices and state: n
 	glColor4f(0.2f, 0.9f, 0.4f, 1);
 	glDrawArrays(GL_TRIANGLES, 0, 6);
 }
+/* more than a scene holds (N72_GLES_MAX_WORDS=30000 here): lists split by triangles, strips overlap by two vertices */
+#define NLONG 12000
+static GLfloat vg_long[NLONG * 3];
+static GLushort vg_long_idx[3000];
+static void sc_long(void)
+{
+	int i;
+
+	for (i = 0; i < NLONG; i++) {
+		vg_long[i * 3] = -0.9f + 1.8f * (float)(i / 2) / (NLONG / 2);
+		vg_long[i * 3 + 1] = (i & 1 ? 0.3f : -0.3f) + 0.2f * sinf(i * 0.05f);
+		vg_long[i * 3 + 2] = 0.1f * cosf(i * 0.03f);
+	}
+	for (i = 0; i < 3000; i++)
+		vg_long_idx[i] = (GLushort)((i * 7 + (i % 3) * 211) % NLONG);
+	vgp_camera();
+	glVertexPointer(3, GL_FLOAT, 0, vg_long);
+	glColor4f(0.3f, 0.6f, 0.9f, 1);
+	glDrawArrays(GL_TRIANGLE_STRIP, 0, NLONG);
+	glDrawElements(GL_TRIANGLES, 3000, GL_UNSIGNED_SHORT, vg_long_idx);
+	glDrawArrays(GL_TRIANGLES, 3, NLONG - 3);
+}
 static void sc_fog(void)
 {
 	static const GLfloat fc[] = { 0.5f, 0.5f, 0.5f, 1 };
@@ -1919,6 +1946,13 @@ static void test_vgp(void)
 		CHECK(vs.last_enables == 0xf0020004, "%s: enables word %08x", vgp_scene_name, vs.last_enables);
 		CHECK(vs.vp_blocks == 1, "%s: the window transform is sent once (%d)", vgp_scene_name, vs.vp_blocks);
 	}
+	/* draws longer than a scene */
+	setenv("N72_GLES_MAX_WORDS", "30000", 1);
+	vgp_scene_name = "draws longer than a scene";
+	vgp_compare(sc_long, &vs, 1);
+	CHECK(vs.scenes >= 3 && vs.vgp_prims >= 5, "%s: in pieces over %d scenes (%d primitives)", vgp_scene_name, vs.scenes,
+	      vs.vgp_prims);
+	unsetenv("N72_GLES_MAX_WORDS");
 	/* word-level checks on one stream: section definition, code load, state block with the window transform */
 	{
 		int k;
