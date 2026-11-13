@@ -842,6 +842,15 @@ static void tl_build(struct tl_prog *p, const struct be_tl *tl, int tex_plain)
 	int spec = (tl->flags & BE_TL_SPECULAR) != 0, i;
 
 	p->n = p->page = p->err = 0;
+	/*
+	 * Order: an instruction that reads what the one before it wrote stalls
+	 * the pipeline (24 to 46 ns, VGP.md), independent ones cost next to
+	 * nothing, so the normal goes first and the position's dot products
+	 * sit between it and its users.
+	 */
+	if (lit)	/* four components: (normal, 1) with the bias of normalised shorts in the fourth column */
+		for (i = 0; i < 3; i++)
+			tl_ins(p, VGP_DP4, VGP_TMP(1), 1 << i, nrm, VGP_C(TL_C_NMAT + i), 0);
 	for (i = 0; i < 4; i++)
 		tl_ins(p, VGP_DP4, VGP_OPOS, 1 << i, pos, VGP_C(TL_C_MVP + i), 0);
 	tl_ins(p, VGP_DP4, VGP_OCLIP, VGP_MX, pos, VGP_C(TL_C_NEAR), 0);
@@ -861,21 +870,22 @@ static void tl_build(struct tl_prog *p, const struct be_tl *tl, int tex_plain)
 			tl_ins(p, VGP_MOV, VGP_OD0, VGP_MALL, VGP_C(TL_C_COLOR), 0, 0);
 		return;
 	}
-	for (i = 0; i < 3; i++)	/* four components: (normal, 1) with the bias of normalised shorts in the fourth column */
-		tl_ins(p, VGP_DP4, VGP_TMP(1), 1 << i, nrm, VGP_C(TL_C_NMAT + i), 0);
-	if (tl->flags & BE_TL_NORMALIZE) {
-		tl_ins(p, VGP_DP3, VGP_TMP(5), VGP_MALL, n, n, 0);
-		tl_ins(p, VGP_RSQ, VGP_TMP(5), VGP_MALL, t5, 0, 0);
-		tl_ins(p, VGP_MUL, VGP_TMP(1), VGP_MX | VGP_MY | VGP_MZ, n, t5, 0);
-	}
+	if (tl->flags & BE_TL_NORMALIZE)
+		tl_ins(p, VGP_DP3, VGP_TMP(8), VGP_MALL, n, n, 0);
 	if (cm) {	/* colour * (scene + light ambient) + emission; alpha = the colour's */
 		tl_ins(p, VGP_MOV, VGP_TMP(5), VGP_MALL, VGP_C(TL_C_EMIS), 0, 0);
+		if (tl->flags & BE_TL_NORMALIZE)
+			tl_ins(p, VGP_RSQ, VGP_TMP(8), VGP_MALL, VGP_R(8), 0, 0);
 		tl_ins(p, VGP_MAD, VGP_TMP(2), VGP_MALL, col, VGP_C(TL_C_BASE), t5);
 	} else {
 		tl_ins(p, VGP_MOV, VGP_TMP(2), VGP_MALL, VGP_C(TL_C_BASE), 0, 0);
+		if (tl->flags & BE_TL_NORMALIZE)
+			tl_ins(p, VGP_RSQ, VGP_TMP(8), VGP_MALL, VGP_R(8), 0, 0);
 	}
 	if (spec)
 		tl_ins(p, VGP_MOV, VGP_TMP(6), VGP_MW, VGP_SWZ(VGP_C(TL_C_SHIN), VGP_XXXX), 0, 0);
+	if (tl->flags & BE_TL_NORMALIZE)
+		tl_ins(p, VGP_MUL, VGP_TMP(1), VGP_MX | VGP_MY | VGP_MZ, n, VGP_R(8), 0);
 	for (i = 0; i < tl->nlights; i++) {
 		int l = TL_C_LIGHT + 4 * i;
 		vgp_src dif = VGP_C(l + 2), d;
