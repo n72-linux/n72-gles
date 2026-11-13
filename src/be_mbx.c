@@ -128,7 +128,16 @@ struct mbx_backend {
 	uint8_t tl_const_ok[TL_NCONST];
 	float tl_vp[6];
 	int tl_vp_ok;
-	int opt_tl_strips;
+	int opt_tl_strips, opt_tl_split;
+	/*
+	 * Untransformed vertices take more words than the culled, clipped
+	 * triangles of the CPU path, and a scene holds max_words: a frame that
+	 * had to be split because of them costs a whole extra render. So T&L
+	 * draws get a budget of words per frame, cut when a frame was split and
+	 * raised again while frames fit.
+	 */
+	uint32_t tl_budget, tl_frame_words, frame_words;
+	int frame_splits;	/* scenes rendered early in this frame because the stream was full */
 	int sc_x, sc_y, sc_w, sc_h, sc_sent;
 	/* options */
 	int opt_quad_strips, block_strip;
@@ -777,6 +786,7 @@ static void mbx_draw(struct backend *b, enum be_prim prim, const struct be_verte
 full:
 	/* stream full: render what we have and continue in a new scene */
 	end_block(m);
+	m->frame_splits++;
 	b->ops->flush(b);
 	if (reserve(m, (uint32_t)n * 8 + 64) == 0) {
 		mbx_state(b, &m->cur_state);
@@ -1189,15 +1199,27 @@ static int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 	      (tl->flags & BE_TL_CULL_CCW ? 0x40000u : 0) | (tl->flags & BE_TL_CULL_CW ? 0x80000u : 0);
 	hdr |= strips || tl->mode == GL_TRIANGLE_STRIP ? 0x40000000u : tl->mode == GL_TRIANGLES ? 0x70000000u : 0x50000000u;
 
+	if (!m->opt_tl_split) {
+		/*
+		 * Never start a new scene for a T&L draw: when it does not fit the
+		 * rest of this one, or the frame's budget, the CPU path takes it
+		 * (fewer words; it splits the scene only when it has to).
+		 */
+		uint32_t need = TL_SETUP_WORDS + (uint32_t)count * (uint32_t)vw + (strips ? (uint32_t)count / 3 : 0) + 16;
+
+		if (count > chunk || m->nwords + need > m->max_words || m->tl_frame_words + need > m->tl_budget)
+			return -1;
+	}
 	for (start = 0; start + 2 < count; start += step) {
 		int n = count - start < chunk ? count - start : chunk;
-		uint32_t need = TL_SETUP_WORDS + (uint32_t)n * (uint32_t)vw + (strips ? (uint32_t)n / 3 : 0) + 16;
+		uint32_t need = TL_SETUP_WORDS + (uint32_t)n * (uint32_t)vw + (strips ? (uint32_t)n / 3 : 0) + 16, before;
 
 		step = tl->mode == GL_TRIANGLE_STRIP && start + n < count ? n - 2 : n;
 		end_block(m);
 		if (reserve(m, need)) {
 			/* the scene is full: render what it holds and go on in a new one */
 			if (m->drew) {
+				m->frame_splits++;
 				b->ops->flush(b);
 				mbx_state(b, &m->cur_state);
 				end_block(m);
@@ -1205,6 +1227,7 @@ static int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 			if (reserve(m, need))
 				return drawn ? 0 : -1;
 		}
+		before = m->nwords;
 		if (tl_setup(m, tl, key, tex_plain, fmt))
 			return drawn ? 0 : -1;
 		m->drew = 1;
@@ -1231,6 +1254,7 @@ static int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 		}
 		*w++ = 3;
 		m->nwords = (uint32_t)(w - m->words);
+		m->tl_frame_words += m->nwords - before;
 		m->block_tris = 0;
 		m->block_strip = 0;
 		drawn = 1;
@@ -1301,6 +1325,8 @@ static void mbx_begin(struct backend *b, struct be_target *t)
 	m->last_hdr = HDR_LIST;
 	m->dest_unit = -1;
 	m->blend_scene = 0;
+	m->frame_splits = 0;
+	m->tl_frame_words = m->frame_words = 0;
 	preamble(m);
 	b->stat_frames++;
 }
@@ -1373,6 +1399,7 @@ static int mbx_be_flush(struct backend *b)
 	}
 	b->stat_submits++;
 	b->stat_words += m->nwords;
+	m->frame_words += m->nwords;
 	b->stat_ta_us += fr.ta_us;
 	if (!(fr.flags & MBX_TA_ASYNC))
 		b->stat_render_us += fr.render_us;
@@ -1410,7 +1437,21 @@ static int mbx_finish(struct backend *b)
 
 static void mbx_end(struct backend *b)
 {
+	struct mbx_backend *m = (struct mbx_backend *)b;
+
 	mbx_be_flush(b);
+	if (m->tl_frame_words) {
+		if (m->frame_splits) {
+			/* the frame overflowed with T&L draws in it: give them less next time */
+			uint32_t used = m->tl_frame_words < m->tl_budget ? m->tl_frame_words : m->tl_budget;
+
+			m->tl_budget = used / 4 * 3;
+		} else if (m->frame_words < m->max_words / 4 * 3 && m->tl_budget < m->max_words) {
+			m->tl_budget += m->max_words / 16;
+		}
+	} else if (!m->frame_splits && m->frame_words < m->max_words / 2 && m->tl_budget < m->max_words) {
+		m->tl_budget += m->max_words / 16;	/* the frame had room: try again */
+	}
 	b->frame_open = 0;
 	b->target = NULL;
 	b->frame_id++;
@@ -1462,6 +1503,7 @@ struct backend *be_mbx_create(int fd)
 	m->opt_block_tris = env_int("N72_GLES_BLOCK_TRIS", 32);
 	m->opt_quad_strips = env_int("N72_GLES_QUAD_STRIPS", 1);
 	m->opt_tl_strips = env_int("N72_GLES_VGP_STRIPS", 1);	/* indexed lists: chain triangles that share an edge into strips */
+	m->opt_tl_split = env_int("N72_GLES_VGP_SPLIT", 0);	/* 1: T&L draws may start new scenes (and go in pieces); no budget */
 	m->opt_blend_type = env_int("N72_GLES_BLEND_TYPE", 1);
 	{
 		const char *e = getenv("N72_GLES_BLEND_MODE");
@@ -1493,6 +1535,7 @@ struct backend *be_mbx_create(int fd)
 	m->max_words = (uint32_t)env_int("N72_GLES_MAX_WORDS", TA_MAX_WORDS);
 	if (m->max_words < 4096)
 		m->max_words = 4096;
+	m->tl_budget = m->max_words;
 	if (m->opt_block_tris < 1)
 		m->opt_block_tris = 1;
 	if (reserve(m, 4096)) {

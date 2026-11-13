@@ -1856,9 +1856,19 @@ static void sc_long(void)
 	vgp_camera();
 	glVertexPointer(3, GL_FLOAT, 0, vg_long);
 	glColor4f(0.3f, 0.6f, 0.9f, 1);
-	glDrawArrays(GL_TRIANGLE_STRIP, 0, NLONG);
 	glDrawElements(GL_TRIANGLES, 3000, GL_UNSIGNED_SHORT, vg_long_idx);
+	glDrawArrays(GL_TRIANGLE_STRIP, 0, NLONG);
 	glDrawArrays(GL_TRIANGLES, 3, NLONG - 3);
+}
+static void sc_overflow(void)	/* six draws of which two fit a 30000-word scene as untransformed vertices */
+{
+	int i;
+
+	sc_long();
+	for (i = 0; i < 5; i++) {
+		glTranslatef(0.01f, 0.01f, 0);
+		glDrawElements(GL_TRIANGLES, 3000, GL_UNSIGNED_SHORT, vg_long_idx);
+	}
 }
 static void sc_fog(void)
 {
@@ -1948,10 +1958,41 @@ static void test_vgp(void)
 	}
 	/* draws longer than a scene */
 	setenv("N72_GLES_MAX_WORDS", "30000", 1);
+	setenv("N72_GLES_VGP_SPLIT", "1", 1);
 	vgp_scene_name = "draws longer than a scene";
 	vgp_compare(sc_long, &vs, 1);
 	CHECK(vs.scenes >= 3 && vs.vgp_prims >= 5, "%s: in pieces over %d scenes (%d primitives)", vgp_scene_name, vs.scenes,
 	      vs.vgp_prims);
+	unsetenv("N72_GLES_VGP_SPLIT");
+	/* the default: no new scene for a T&L draw; what does not fit goes to the CPU path, and the next frames get a budget */
+	vgp_scene_name = "frames longer than a scene";
+	vgp_compare(sc_overflow, &vs, 1);
+	CHECK(vs.vgp_prims >= 1 && vs.pass_prims > 2, "%s: T&L while it fits, then the CPU path (%d T&L, %d passthrough primitives)",
+	      vgp_scene_name, vs.vgp_prims, vs.pass_prims);
+	{
+		struct gl_context *c;
+		int f, first = 0, last = 0;
+
+		setenv("N72_GLES_VGP", "1", 1);
+		setup(1);
+		c = gl_cur;
+		for (f = 0; f < 6; f++) {
+			glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+			host_ta_log_count = 0;
+			sc_overflow();
+			eglSwapBuffers(dpy, surf);
+			ta_walk(&vs);
+			if (f == 0)
+				first = vs.vgp_verts;
+			last = vs.vgp_verts;
+		}
+		(void)c;
+		CHECK(first > 0 && last < first, "%s: the T&L budget shrinks after split frames (%d -> %d vertices)",
+		      vgp_scene_name, first, last);
+		glDisableClientState(GL_VERTEX_ARRAY);
+		teardown();
+		setenv("N72_GLES_VGP", "0", 1);
+	}
 	unsetenv("N72_GLES_MAX_WORDS");
 	/* word-level checks on one stream: section definition, code load, state block with the window transform */
 	{
