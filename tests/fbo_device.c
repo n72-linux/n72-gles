@@ -1,0 +1,201 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * n72-gles on the device: framebuffer objects on the MBX, offscreen (EGL
+ * pbuffer, no display needed). The same checks as the host test_fbo, through
+ * the TA backend: renderbuffer colour + depth, GL row order, depth test,
+ * CopyTexImage2D out of an FBO, render to a texture sampled upright, BGRA.
+ *
+ *   fbo_device            prints PASS/FAIL lines, exit status = failures
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <EGL/egl.h>
+#define GL_GLEXT_PROTOTYPES 1
+#include <GLES/gl.h>
+#include <GLES/glext.h>
+
+static int fails;
+static const int W = 64, H = 64;
+
+static void check(int ok, const char *what, unsigned v)
+{
+	printf("%s  %s (%08x)\n", ok ? "PASS" : "FAIL", what, v);
+	fails += !ok;
+}
+
+static unsigned pixel(int x, int y)
+{
+	unsigned char p[4];
+
+	glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p);
+	return (unsigned)p[3] << 24 | (unsigned)p[2] << 16 | (unsigned)p[1] << 8 | p[0];
+}
+
+static int near(unsigned v, int r, int g, int b)
+{
+	return abs((int)(v & 0xff) - r) <= 2 && abs((int)(v >> 8 & 0xff) - g) <= 2 &&
+	       abs((int)(v >> 16 & 0xff) - b) <= 2;
+}
+
+static void ortho(int w, int h)
+{
+	glViewport(0, 0, w, h);
+	glMatrixMode(GL_PROJECTION);
+	glLoadIdentity();
+	glOrthof(0, w, 0, h, -1, 1);
+	glMatrixMode(GL_MODELVIEW);
+	glLoadIdentity();
+}
+
+static void quad(float x0, float y0, float x1, float y1, float z)
+{
+	GLfloat v[] = { x0, y0, z, x1, y0, z, x1, y1, z, x0, y1, z };
+
+	glEnableClientState(GL_VERTEX_ARRAY);
+	glVertexPointer(3, GL_FLOAT, 0, v);
+	glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+}
+
+static void tex_quad(float x0, float y0, float x1, float y1)
+{
+	GLfloat v[] = { x0, y0, x1, y0, x1, y1, x0, y1 };
+	GLfloat tc[] = { 0, 0, 1, 0, 1, 1, 0, 1 };
+
+	glEnable(GL_TEXTURE_2D);
+	glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+	glEnableClientState(GL_VERTEX_ARRAY);
+	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+	glVertexPointer(2, GL_FLOAT, 0, v);
+	glTexCoordPointer(2, GL_FLOAT, 0, tc);
+	glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+	glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+	glDisable(GL_TEXTURE_2D);
+}
+
+int main(void)
+{
+	EGLint n, attribs[] = { EGL_RED_SIZE, 8, EGL_DEPTH_SIZE, 16, EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_NONE };
+	EGLint pb[] = { EGL_WIDTH, W, EGL_HEIGHT, H, EGL_NONE };
+	EGLConfig cfg;
+	EGLDisplay d = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+	EGLContext ctx;
+	EGLSurface s;
+	GLuint fb, rb[2], tex, tex2;
+	unsigned char img[8 * 8 * 4];
+	int i;
+
+	if (!eglInitialize(d, NULL, NULL) || !eglChooseConfig(d, attribs, &cfg, 1, &n) || n < 1) {
+		printf("FAIL  EGL init/config\n");
+		return 1;
+	}
+	ctx = eglCreateContext(d, cfg, EGL_NO_CONTEXT, NULL);
+	s = eglCreatePbufferSurface(d, cfg, pb);
+	if (!ctx || !s || !eglMakeCurrent(d, s, s, ctx)) {
+		printf("FAIL  EGL context/pbuffer\n");
+		return 1;
+	}
+	printf("      %s / %s\n      %s\n", glGetString(GL_RENDERER), glGetString(GL_VERSION),
+	       glGetString(GL_EXTENSIONS));
+	check(strstr((const char *)glGetString(GL_EXTENSIONS), "GL_OES_framebuffer_object") != NULL,
+	      "OES_framebuffer_object advertised", 0);
+	check(eglGetProcAddress("glGenFramebuffersOES") != NULL, "eglGetProcAddress finds the OES functions", 0);
+
+	ortho(W, H);
+	glClearColor(0.25f, 0.25f, 0.25f, 1);
+	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+	glGenFramebuffersOES(1, &fb);
+	glGenRenderbuffersOES(2, rb);
+	glBindFramebufferOES(GL_FRAMEBUFFER_OES, fb);
+	glBindRenderbufferOES(GL_RENDERBUFFER_OES, rb[0]);
+	glRenderbufferStorageOES(GL_RENDERBUFFER_OES, GL_RGBA8_OES, 32, 16);
+	glFramebufferRenderbufferOES(GL_FRAMEBUFFER_OES, GL_COLOR_ATTACHMENT0_OES, GL_RENDERBUFFER_OES, rb[0]);
+	glBindRenderbufferOES(GL_RENDERBUFFER_OES, rb[1]);
+	glRenderbufferStorageOES(GL_RENDERBUFFER_OES, GL_DEPTH_COMPONENT16_OES, 32, 16);
+	glFramebufferRenderbufferOES(GL_FRAMEBUFFER_OES, GL_DEPTH_ATTACHMENT_OES, GL_RENDERBUFFER_OES, rb[1]);
+	check(glCheckFramebufferStatusOES(GL_FRAMEBUFFER_OES) == GL_FRAMEBUFFER_COMPLETE_OES,
+	      "renderbuffer FBO complete", glCheckFramebufferStatusOES(GL_FRAMEBUFFER_OES));
+
+	ortho(32, 16);
+	glClearColor(1, 0, 0, 1);
+	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+	glColor4f(0, 1, 0, 1);
+	quad(0, 0, 8, 4, 0);
+	check(near(pixel(2, 1), 0, 255, 0), "MBX into an FBO: quad at the bottom-left", pixel(2, 1));
+	check(near(pixel(20, 12), 255, 0, 0), "MBX into an FBO: clear colour elsewhere", pixel(20, 12));
+	glEnable(GL_DEPTH_TEST);
+	glDepthFunc(GL_LESS);
+	glColor4f(1, 0, 1, 1);
+	quad(16, 0, 32, 16, 0.5f);	/* nearer */
+	glColor4f(0, 0, 1, 1);
+	quad(16, 0, 32, 16, -0.5f);
+	check(near(pixel(24, 8), 255, 0, 255), "FBO depth buffer on the MBX", pixel(24, 8));
+	glDisable(GL_DEPTH_TEST);
+	glEnable(GL_SCISSOR_TEST);
+	glScissor(0, 12, 4, 4);
+	glClearColor(0, 1, 1, 1);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glDisable(GL_SCISSOR_TEST);
+	check(near(pixel(1, 14), 0, 255, 255) && near(pixel(1, 2), 0, 255, 0),
+	      "scissored clear on GL rows", pixel(1, 14));
+
+	/* touchHLE's present path */
+	glGenTextures(1, &tex);
+	glBindTexture(GL_TEXTURE_2D, tex);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 0, 0, 32, 16, 0);
+	glBindFramebufferOES(GL_FRAMEBUFFER_OES, 0);
+	ortho(W, H);
+	check(near(pixel(40, 40), 64, 64, 64), "pbuffer untouched by FBO drawing", pixel(40, 40));
+	tex_quad(0, 0, 64, 32);
+	check(near(pixel(4, 2), 0, 255, 0), "CopyTexImage2D from the FBO: upright (green bottom-left)", pixel(4, 2));
+	check(near(pixel(2, 29), 0, 255, 255), "CopyTexImage2D from the FBO: cyan top-left", pixel(2, 29));
+
+	/* render to a texture */
+	glGenTextures(1, &tex2);
+	glBindTexture(GL_TEXTURE_2D, tex2);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 32, 32, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, NULL);
+	glBindFramebufferOES(GL_FRAMEBUFFER_OES, fb);
+	glFramebufferTexture2DOES(GL_FRAMEBUFFER_OES, GL_COLOR_ATTACHMENT0_OES, GL_TEXTURE_2D, tex2, 0);
+	glFramebufferRenderbufferOES(GL_FRAMEBUFFER_OES, GL_DEPTH_ATTACHMENT_OES, GL_RENDERBUFFER_OES, 0);
+	check(glCheckFramebufferStatusOES(GL_FRAMEBUFFER_OES) == GL_FRAMEBUFFER_COMPLETE_OES,
+	      "texture FBO complete", glCheckFramebufferStatusOES(GL_FRAMEBUFFER_OES));
+	ortho(32, 32);
+	glClearColor(0, 0, 1, 1);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glColor4f(1, 1, 1, 1);
+	quad(0, 0, 16, 16, 0);
+	check(near(pixel(4, 4), 255, 255, 255), "MBX into a texture: read back", pixel(4, 4));
+	glBindFramebufferOES(GL_FRAMEBUFFER_OES, 0);
+	ortho(W, H);
+	glBindTexture(GL_TEXTURE_2D, tex2);
+	tex_quad(0, 32, 64, 64);
+	check(near(pixel(8, 36), 255, 255, 255), "rendered texture sampled upright: white bottom-left", pixel(8, 36));
+	check(near(pixel(56, 60), 0, 0, 255), "rendered texture sampled upright: blue top-right", pixel(56, 60));
+
+	/* BGRA */
+	for (i = 0; i < 64; i++) {
+		img[i * 4] = 200;
+		img[i * 4 + 1] = 100;
+		img[i * 4 + 2] = 10;
+		img[i * 4 + 3] = 255;
+	}
+	glBindTexture(GL_TEXTURE_2D, tex);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_BGRA_EXT, 8, 8, 0, GL_BGRA_EXT, GL_UNSIGNED_BYTE, img);
+	tex_quad(0, 0, 64, 64);
+	check(near(pixel(32, 32), 10, 100, 200), "BGRA texture", pixel(32, 32));
+
+	glDeleteFramebuffersOES(1, &fb);
+	glDeleteRenderbuffersOES(2, rb);
+	glDeleteTextures(1, &tex);
+	glDeleteTextures(1, &tex2);
+	check(glGetError() == GL_NO_ERROR, "no GL error", glGetError());
+	eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+	eglTerminate(d);
+	printf("RESULT %d failure(s)\n", fails);
+	return fails;
+}
