@@ -60,8 +60,13 @@ void gl_context_init(struct gl_context *c)
 	c->va_color.size = 4; c->va_color.type = GL_FLOAT;
 	c->va_pointsize.size = 1; c->va_pointsize.type = GL_FLOAT;
 	c->client_active_texture = c->active_texture = GL_TEXTURE0;
-	c->next_buffer_name = 1;
-	c->next_tex_name = 1;
+	c->sh = calloc(1, sizeof(*c->sh));
+	if (c->sh) {
+		c->sh->refs = 1;
+		c->sh->next_buffer_name = 1;
+		c->sh->next_tex_name = 1;
+		c->sh->members[c->sh->nmembers++] = c;
+	}
 	c->en_dither = GL_TRUE;
 	c->en_multisample = GL_TRUE;
 	c->cull_face = GL_BACK;
@@ -97,11 +102,51 @@ void gl_context_init(struct gl_context *c)
 	c->vp_w = c->vp_h = 0;		/* set when a surface is made current */
 }
 
+static void share_leave(struct gl_context *c)
+{
+	struct gl_shared *sh = c->sh;
+	int m;
+
+	for (m = 0; m < sh->nmembers; m++)
+		if (sh->members[m] == c) {
+			sh->members[m] = sh->members[--sh->nmembers];
+			break;
+		}
+}
+
+int gl_context_share(struct gl_context *c, struct gl_context *with)
+{
+	struct gl_shared *own = c->sh;
+
+	if (!with->sh || with->sh->nmembers >= GLES_MAX_SHARE_MEMBERS)
+		return -1;
+	/* a new context: its own group is still empty */
+	share_leave(c);
+	free(own);
+	c->sh = with->sh;
+	c->sh->refs++;
+	c->sh->members[c->sh->nmembers++] = c;
+	return 0;
+}
+
 void gl_context_destroy(struct gl_context *c)
 {
 	gl_fbo_destroy_all(c);
-	gl_tex_destroy_all(c);
-	gl_buffers_destroy_all(c);
+	if (c->sh && c->sh->refs > 1) {
+		/* other contexts keep the objects; drop only this one's bindings */
+		int u;
+
+		for (u = 0; u < GLES_MAX_TEX_UNITS; u++)
+			c->bound[u] = NULL;
+		share_leave(c);
+		c->sh->refs--;
+		c->sh = NULL;
+	} else if (c->sh) {
+		gl_tex_destroy_all(c);
+		gl_buffers_destroy_all(c);
+		free(c->sh);
+		c->sh = NULL;
+	}
 	free(c->xv);
 	free(c->out);
 	c->xv = NULL;

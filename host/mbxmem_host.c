@@ -59,3 +59,10 @@ int mbx_ta_submit(int fd, struct mbx_ta_frame *f)
 	f->render_us = 3000;
 	return 0;
 }
+
+/* No 2D engine on the host: callers fall back to their CPU paths. */
+int mbx_submit_2d(int fd, const uint32_t *words, uint32_t count, uint32_t timeout_ms)
+{
+	(void)fd; (void)words; (void)count; (void)timeout_ms;
+	return -1;
+}

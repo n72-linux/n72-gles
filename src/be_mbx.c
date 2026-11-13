@@ -353,6 +353,25 @@ static void mbx_target_cpu_read(struct backend *b, struct be_target *t)
 		mbx_flush(m->fd, &buf, 0, t->stride * t->height);
 }
 
+/* 2D engine copy (GPU.md "2D copy"): the target into a render-target texture */
+static int mbx_copy_to_tex(struct backend *b, const struct be_target *src, int sx, int sy, int w, int h,
+			   struct gl_texture *t)
+{
+	struct mbx_backend *m = (struct mbx_backend *)b;
+	uint32_t dstride = (uint32_t)(t->sw < 16 ? 16 : t->sw) * 4;
+	uint32_t words[16] = {
+		0xa0000000 | MBX_FMT_ARGB8888 | dstride, t->gpu,
+		0x94000000 | MBX_FMT_ARGB8888 | src->stride, src->gpu,
+		0x30000000 | (uint32_t)sx << 14 | (uint32_t)sy, 0x60800200, 0x8000cccc, 0xffffffff,
+		0, (uint32_t)w << 16 | (uint32_t)h,
+		0x70000000, 0x70000000, 0x70000000, 0x70000000, 0x70000000, 0x70000000,
+	};
+
+	if (!t->rt || !t->gpu || !src->gpu || dstride > 0x7fff || src->stride > 0x7fff)
+		return -1;
+	return mbx_submit_2d(m->fd, words, 16, 0) < 0 ? -1 : 0;
+}
+
 static void mbx_tex_dirty(struct backend *b, struct gl_texture *t)
 {
 	struct mbx_backend *m = (struct mbx_backend *)b;
@@ -836,6 +855,7 @@ static const struct be_ops mbx_ops = {
 	.tex_free = mbx_tex_free,
 	.tex_dirty = mbx_tex_dirty,
 	.target_cpu_read = mbx_target_cpu_read,
+	.copy_to_tex = mbx_copy_to_tex,
 	.tex_index = mbx_tex_index,
 	.begin = mbx_begin,
 	.clear = mbx_clear,

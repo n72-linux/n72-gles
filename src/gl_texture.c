@@ -27,7 +27,7 @@ struct gl_texture *gl_tex_lookup(struct gl_context *c, GLuint name)
 {
 	struct gl_texture *t;
 
-	for (t = c->tex_hash[name & 63]; t; t = t->next)
+	for (t = c->sh->tex_hash[name & 63]; t; t = t->next)
 		if (t->name == name)
 			return t;
 	return NULL;
@@ -43,10 +43,10 @@ static struct gl_texture *tex_create(struct gl_context *c, GLuint name)
 	t->min_filter = GL_NEAREST_MIPMAP_LINEAR;
 	t->mag_filter = GL_LINEAR;
 	t->wrap_s = t->wrap_t = GL_REPEAT;
-	t->next = c->tex_hash[name & 63];
-	c->tex_hash[name & 63] = t;
-	if (name >= c->next_tex_name)
-		c->next_tex_name = name + 1;
+	t->next = c->sh->tex_hash[name & 63];
+	c->sh->tex_hash[name & 63] = t;
+	if (name >= c->sh->next_tex_name)
+		c->sh->next_tex_name = name + 1;
 	return t;
 }
 
@@ -63,18 +63,30 @@ static void tex_release_store(struct gl_context *c, struct gl_texture *t)
 
 static void tex_destroy(struct gl_context *c, struct gl_texture *t)
 {
-	struct gl_texture **pp = &c->tex_hash[t->name & 63];
+	struct gl_texture **pp = &c->sh->tex_hash[t->name & 63];
 	int u;
 
 	for (; *pp && *pp != t; pp = &(*pp)->next)
 		;
 	if (*pp)
 		*pp = t->next;
-	for (u = 0; u < GLES_MAX_TEX_UNITS; u++)
-		if (c->bound[u] == t)
-			c->bound[u] = NULL;
-	tex_release_store(c, t);
-	gl_fbo_texture_deleted(c, t);
+	{
+		int m;
+
+		/* every context of the share group may have it bound or attached */
+		for (m = 0; m < c->sh->nmembers; m++) {
+			struct gl_context *o = c->sh->members[m];
+
+			for (u = 0; u < GLES_MAX_TEX_UNITS; u++)
+				if (o->bound[u] == t) {
+					o->bound[u] = NULL;
+					o->state_dirty = 1;
+				}
+		}
+		tex_release_store(c, t);
+		for (m = 0; m < c->sh->nmembers; m++)
+			gl_fbo_texture_deleted(c->sh->members[m], t);
+	}
 	free(t);
 	c->state_dirty = 1;
 }
@@ -84,8 +96,8 @@ void gl_tex_destroy_all(struct gl_context *c)
 	int i, u;
 
 	for (i = 0; i < 64; i++)
-		while (c->tex_hash[i])
-			tex_destroy(c, c->tex_hash[i]);
+		while (c->sh->tex_hash[i])
+			tex_destroy(c, c->sh->tex_hash[i]);
 	for (u = 0; u < GLES_MAX_TEX_UNITS; u++)
 		tex_release_store(c, &c->default_tex[u]);
 }
@@ -158,7 +170,7 @@ GL_API void GL_APIENTRY glGenTextures(GLsizei n, GLuint *names)
 	if (n < 0)
 		GL_ERR(GL_INVALID_VALUE);
 	for (i = 0; i < n; i++)
-		names[i] = gl_cur->next_tex_name++;
+		names[i] = gl_cur->sh->next_tex_name++;
 }
 
 GL_API GLboolean GL_APIENTRY glIsTexture(GLuint name)
@@ -663,6 +675,35 @@ GL_API void GL_APIENTRY glCopyTexImage2D(GLenum target, GLint level, GLenum ifmt
 		GL_ERR(GL_INVALID_ENUM);
 	if (w < 0 || h < 0 || border)
 		GL_ERR(GL_INVALID_VALUE);
+	/* fast path: out of a framebuffer object (GL row order) into a linear
+	 * ARGB8888 texture on the GPU, no CPU copy (touchHLE copies every app
+	 * frame like this for composition) */
+	if (c->target && c->target->y_up && c->be && c->be->ops->copy_to_tex && level == 0 &&
+	    (ifmt == GL_RGBA || ifmt == GL_RGB) && w > 0 && h > 0 && x >= 0 && y >= 0 &&
+	    x + w <= (int)c->target->width && y + h <= (int)c->target->height) {
+		struct gl_texture *t = unit_tex(c, c->active_texture - GL_TEXTURE0);
+
+		if (!(t->store && t->rt && t->w == w && t->h == h)) {
+			glTexImage2D(target, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+			if (t->store && !t->rt)
+				gl_tex_make_rt(c, t);
+		}
+		if (t->store && t->rt && t->w == w && t->h == h) {
+			tex_before_modify(c, t);
+			if (c->frame_open) {
+				gl_draw_flush_out(c);
+				c->be->ops->finish(c->be);
+			}
+			if (c->be->ops->copy_to_tex(c->be, c->target, x, y, w, h, t) == 0) {
+				t->gl_format = ifmt;
+				t->texclass = ifmt == GL_RGB ? BE_TEXCLASS_RGB : BE_TEXCLASS_RGBA;
+				t->dirty = 0;
+				tex_check_complete(t);
+				c->state_dirty = 1;
+				return;
+			}
+		}
+	}
 	tmp = malloc((size_t)(w ? w : 1) * (h ? h : 1) * 4);
 	if (!tmp)
 		GL_ERR(GL_OUT_OF_MEMORY);

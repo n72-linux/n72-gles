@@ -820,8 +820,12 @@ EGLAPI EGLContext EGLAPIENTRY eglCreateContext(EGLDisplay d, EGLConfig config, E
 		}
 	}
 	if (share != EGL_NO_CONTEXT) {
-		egl_error = EGL_BAD_CONTEXT;	/* sharing not implemented */
-		return EGL_NO_CONTEXT;
+		struct egl_context *s = ctx_of(share);
+
+		if (!s || s->dpy != dp) {
+			egl_error = EGL_BAD_CONTEXT;
+			return EGL_NO_CONTEXT;
+		}
 	}
 	c = calloc(1, sizeof(*c));
 	if (!c) {
@@ -835,6 +839,13 @@ EGLAPI EGLContext EGLAPIENTRY eglCreateContext(EGLDisplay d, EGLConfig config, E
 	c->gl.rt_ops = &egl_rt_ops;	/* framebuffer object storage */
 	c->gl.rt_opaque = &dp->plat;
 	c->gl.be = dp->be;
+	/* share texture and buffer objects (EGL 1.4 share_context) */
+	if (share != EGL_NO_CONTEXT && gl_context_share(&c->gl, &ctx_of(share)->gl)) {
+		gl_context_destroy(&c->gl);
+		free(c);
+		egl_error = EGL_BAD_ALLOC;
+		return EGL_NO_CONTEXT;
+	}
 	return c;
 }
 

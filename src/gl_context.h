@@ -127,6 +127,10 @@ struct be_ops {
 	void (*end)(struct backend *);		/* finish + unbind */
 	/* the CPU is about to read t's colour buffer (after finish): make it coherent; may be NULL */
 	void (*target_cpu_read)(struct backend *, struct be_target *);
+	/* copy w x h pixels at (sx, sy) of an ARGB8888 target into level 0 of a
+	 * linear ARGB8888 texture (t->rt), rows as stored; 0 done, -1 not here */
+	int (*copy_to_tex)(struct backend *, const struct be_target *src, int sx, int sy, int w, int h,
+			   struct gl_texture *t);
 	void (*destroy)(struct backend *);
 };
 
@@ -237,6 +241,22 @@ struct gl_framebuffer {
 	struct gl_framebuffer *next;
 };
 
+/* -------------------------------------------- shared objects (share groups) */
+
+/* Texture and buffer objects of a share group (EGL share_context). Every
+ * member context is listed so that deleting an object can clear all their
+ * bindings to it. */
+#define GLES_MAX_SHARE_MEMBERS 8
+struct gl_shared {
+	int refs;
+	struct gl_texture *tex_hash[64];
+	GLuint next_tex_name;
+	struct gl_buffer *buffers[64];	/* hash */
+	GLuint next_buffer_name;
+	struct gl_context *members[GLES_MAX_SHARE_MEMBERS];
+	int nmembers;
+};
+
 /* ---------------------------------------------------------- the context */
 
 struct gl_context {
@@ -282,8 +302,6 @@ struct gl_context {
 	struct gl_array va_vertex, va_normal, va_color, va_tex[GLES_MAX_TEX_UNITS], va_pointsize;
 	GLuint array_buffer, element_buffer;
 	GLenum client_active_texture, active_texture;
-	struct gl_buffer *buffers[64];	/* hash */
-	GLuint next_buffer_name;
 
 	/* enables */
 	GLboolean en_lighting, en_cull, en_depth, en_blend, en_alpha, en_scissor,
@@ -329,8 +347,7 @@ struct gl_context {
 	float point_size_min, point_size_max, point_fade_threshold, point_att[3];
 
 	/* textures */
-	struct gl_texture *tex_hash[64];
-	GLuint next_tex_name;
+	struct gl_shared *sh;		/* texture and buffer objects (shared between contexts) */
 	struct gl_texture *bound[GLES_MAX_TEX_UNITS];	/* NULL = default texture 0 */
 	struct gl_texture default_tex[GLES_MAX_TEX_UNITS];
 	GLenum tex_env_mode[GLES_MAX_TEX_UNITS];
@@ -373,7 +390,8 @@ extern struct gl_context *gl_cur;
 void gl_set_error(GLenum e);
 #define GL_ERR(e) do { gl_set_error(e); return; } while (0)
 #define GL_ERR_RET(e, v) do { gl_set_error(e); return (v); } while (0)
-void gl_context_init(struct gl_context *c);
+void gl_context_init(struct gl_context *c);	/* with a share group of its own */
+int gl_context_share(struct gl_context *c, struct gl_context *with);	/* join with's group; 0 or -1 */
 /* gl_fbo.c */
 void gl_set_window_target(struct gl_context *c, struct be_target *t);
 void gl_fbo_destroy_all(struct gl_context *c);

@@ -63,6 +63,22 @@ static void sw_tex_free(struct backend *b, struct gl_texture *t)
 
 static void sw_tex_dirty(struct backend *b, struct gl_texture *t) { (void)b; (void)t; }
 
+/* the MBX's 2D copy, in software (same layouts) */
+static int sw_copy_to_tex(struct backend *b, const struct be_target *src, int sx, int sy, int w, int h,
+			  struct gl_texture *t)
+{
+	uint32_t dstride = (uint32_t)(t->sw < 16 ? 16 : t->sw) * 4;
+	int j;
+
+	(void)b;
+	if (!t->rt || !src->cpu)
+		return -1;
+	for (j = 0; j < h; j++)
+		memcpy((uint8_t *)t->store + (size_t)j * dstride,
+		       (const uint8_t *)src->cpu + (size_t)(sy + j) * src->stride + (size_t)sx * 4, (size_t)w * 4);
+	return 0;
+}
+
 /* ------------------------------------------------------------- sampling */
 
 static inline uint32_t fetch_texel(const struct gl_texture *t, int level, int x, int y)
@@ -422,6 +438,7 @@ static const struct be_ops sw_ops = {
 	.tex_alloc = sw_tex_alloc,
 	.tex_free = sw_tex_free,
 	.tex_dirty = sw_tex_dirty,
+	.copy_to_tex = sw_copy_to_tex,
 	.tex_index = sw_tex_index,
 	.begin = sw_begin,
 	.clear = sw_clear,

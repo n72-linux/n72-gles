@@ -122,7 +122,7 @@ struct gl_buffer *gl_buffer_lookup(struct gl_context *c, GLuint name)
 {
 	struct gl_buffer *b;
 
-	for (b = c->buffers[name & 63]; b; b = b->next)
+	for (b = c->sh->buffers[name & 63]; b; b = b->next)
 		if (b->name == name)
 			return b;
 	return NULL;
@@ -146,14 +146,14 @@ void gl_buffers_destroy_all(struct gl_context *c)
 	int i;
 
 	for (i = 0; i < 64; i++) {
-		struct gl_buffer *b = c->buffers[i], *n;
+		struct gl_buffer *b = c->sh->buffers[i], *n;
 
 		for (; b; b = n) {
 			n = b->next;
 			free(b->data);
 			free(b);
 		}
-		c->buffers[i] = NULL;
+		c->sh->buffers[i] = NULL;
 	}
 }
 
@@ -164,7 +164,7 @@ GL_API void GL_APIENTRY glGenBuffers(GLsizei n, GLuint *names)
 	if (n < 0)
 		GL_ERR(GL_INVALID_VALUE);
 	for (i = 0; i < n; i++)
-		names[i] = gl_cur->next_buffer_name++;
+		names[i] = gl_cur->sh->next_buffer_name++;
 }
 
 GL_API GLboolean GL_APIENTRY glIsBuffer(GLuint name)
@@ -185,10 +185,10 @@ GL_API void GL_APIENTRY glBindBuffer(GLenum target, GLuint name)
 			GL_ERR(GL_OUT_OF_MEMORY);
 		b->name = name;
 		b->usage = GL_STATIC_DRAW;
-		b->next = c->buffers[name & 63];
-		c->buffers[name & 63] = b;
-		if (name >= c->next_buffer_name)
-			c->next_buffer_name = name + 1;
+		b->next = c->sh->buffers[name & 63];
+		c->sh->buffers[name & 63] = b;
+		if (name >= c->sh->next_buffer_name)
+			c->sh->next_buffer_name = name + 1;
 	}
 	if (target == GL_ARRAY_BUFFER)
 		c->array_buffer = name;
@@ -204,7 +204,7 @@ GL_API void GL_APIENTRY glDeleteBuffers(GLsizei n, const GLuint *names)
 	if (n < 0)
 		GL_ERR(GL_INVALID_VALUE);
 	for (i = 0; i < n; i++) {
-		struct gl_buffer **pp = &c->buffers[names[i] & 63], *b;
+		struct gl_buffer **pp = &c->sh->buffers[names[i] & 63], *b;
 
 		if (!names[i])
 			continue;
