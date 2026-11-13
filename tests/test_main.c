@@ -1586,8 +1586,16 @@ static void vgp_compare(void (*scene)(void), struct ta_scene *vs, int expect_vgp
 	/* (both start with the PRN739 dummy triangle and the clear: identical anyway) */
 	for (i = 0; i < cs.nv; i++) {
 		const struct ta_vert *a = &cs.v[i], *b = &vs->v[i];
-		int k;
+		int k, t = i - i % 3, rot;
 
+		/* the strip builder may have turned the triangle: (a b c) -> (b c a) or (c a b) */
+		for (rot = 0; rot < 3; rot++)
+			if (fabsf(cs.v[t].x - vs->v[t + rot].x) < 0.01f && fabsf(cs.v[t].y - vs->v[t + rot].y) < 0.01f &&
+			    fabsf(cs.v[t + 1].x - vs->v[t + (rot + 1) % 3].x) < 0.01f &&
+			    fabsf(cs.v[t + 1].y - vs->v[t + (rot + 1) % 3].y) < 0.01f)
+				break;
+		if (rot < 3)
+			b = &vs->v[t + (i % 3 + rot) % 3];
 		if (fabsf(a->x - b->x) > dpos) dpos = fabsf(a->x - b->x);
 		if (fabsf(a->y - b->y) > dpos) dpos = fabsf(a->y - b->y);
 		if (fabsf(a->z - b->z) > dz) dz = fabsf(a->z - b->z);
@@ -1917,6 +1925,7 @@ static void test_vgp(void)
 
 		vgp_scene_name = "words";
 		setenv("N72_GLES_VGP", "1", 1);
+		setenv("N72_GLES_VGP_STRIPS", "0", 1);
 		setup(1);
 		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 		sc_unlit_color();
@@ -1943,14 +1952,31 @@ static void test_vgp(void)
 		      host_ta_words[k + 2] == fb(vg_pos[0]) && host_ta_words[k + 5] == 0xff00fa28 &&
 		      host_ta_words[k + 6] == 0, "list header, enables, raw vertex 0, x y z colour (%d)", k);
 		CHECK(host_ta_words[k + 1 + 5 * vg_nidx] == 3, "one block for the whole draw, ended by 3");
+		/* the same draw with the strip builder: every two triangles of the grid share an edge -> a b c d, 2 */
+		glFinish();
+		teardown();
+		unsetenv("N72_GLES_VGP_STRIPS");
+		setup(1);
+		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+		sc_unlit_color();
+		glFinish();
+		k = find_word(0xf0020004, 0);
+		CHECK(k > 0 && host_ta_words[k - 1] == 0x48020000 && host_ta_words[k + 1 + 4 * 5] == 2 &&
+		      host_ta_words[k + 1 + (vg_nidx / 6) * 21 - 1] == 3,
+		      "indexed list as four-vertex strips: %08x, separator %x, end %x", host_ta_words[k - 1],
+		      host_ta_words[k + 1 + 4 * 5], host_ta_words[k + 1 + (vg_nidx / 6) * 21 - 1]);
+		/* a b c | b d c  ->  strip a b c d: second vertex of the first triangle first */
+		CHECK(host_ta_words[k + 2] == fb(vg_pos[3 * vg_idx[0]]) && host_ta_words[k + 7] == fb(vg_pos[3 * vg_idx[1]]) &&
+		      host_ta_words[k + 12] == fb(vg_pos[3 * vg_idx[2]]) && host_ta_words[k + 17] == fb(vg_pos[3 * vg_idx[4]]),
+		      "strip order");
 		/* hardware culling: GL back faces (clockwise in GL, counter-clockwise in the y-down target) */
 		glEnable(GL_CULL_FACE);
 		glDrawElements(GL_TRIANGLES, vg_nidx, GL_UNSIGNED_SHORT, vg_idx);
 		glFrontFace(GL_CW);
 		glDrawElements(GL_TRIANGLES, vg_nidx, GL_UNSIGNED_SHORT, vg_idx);
 		glFinish();
-		CHECK(find_word(0x78060000, 0) > 0 && find_word(0x780a0000, 0) > find_word(0x78060000, 0),
-		      "cull bits in the list header: 0x40000 then 0x80000");
+		CHECK(find_word(0x48060000, 0) > 0 && find_word(0x480a0000, 0) > find_word(0x48060000, 0),
+		      "cull bits in the primitive header: 0x40000 then 0x80000");
 		glDisableClientState(GL_VERTEX_ARRAY);
 		teardown();
 		setenv("N72_GLES_VGP", "0", 1);

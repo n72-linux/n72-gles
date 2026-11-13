@@ -68,13 +68,14 @@ static void make_sphere(void)
 			idx[k++] = (GLushort)a; idx[k++] = (GLushort)(a + 1); idx[k++] = (GLushort)b;
 			idx[k++] = (GLushort)(a + 1); idx[k++] = (GLushort)(b + 1); idx[k++] = (GLushort)b;
 		}
-	/* one ring as a strip */
+	/* every ring as a strip (front faces outside, like the list) */
 	nstrip = 2 * (segs + 1);
-	strip = malloc((size_t)nstrip * 2);
-	for (s = 0; s <= segs; s++) {
-		strip[2 * s] = (GLushort)((rings / 2 + 1) * (segs + 1) + s);
-		strip[2 * s + 1] = (GLushort)((rings / 2) * (segs + 1) + s);
-	}
+	strip = malloc((size_t)nstrip * 2 * rings);
+	for (r = 0; r < rings; r++)
+		for (s = 0; s <= segs; s++) {
+			strip[r * nstrip + 2 * s] = (GLushort)((r + 1) * (segs + 1) + s);
+			strip[r * nstrip + 2 * s + 1] = (GLushort)(r * (segs + 1) + s);
+		}
 }
 
 static GLuint make_texture(void)
@@ -197,9 +198,47 @@ static void draw_mesh(void)
 	}
 }
 
+/* the sphere as one strip per ring, culled by the hardware: odd strip triangles must count as turned */
+static void draw_rings(void)
+{
+	int r;
+
+	for (r = 0; r < rings; r++)
+		glDrawElements(GL_TRIANGLE_STRIP, nstrip, GL_UNSIGNED_SHORT, strip + r * nstrip);
+}
+
+/* draws the vertex processor cannot take between ones it can: the state has to switch back and forth */
+static void draw_mixed(void)
+{
+	static const GLfloat fc[] = { 0.5f, 0.5f, 0.5f, 1 };
+
+	glDrawElements(GL_TRIANGLES, nidx, GL_UNSIGNED_SHORT, idx);		/* VGP, unlit */
+	glPushMatrix();
+	glTranslatef(0.9f, 0.9f, -0.5f);
+	glScalef(0.5f, 0.5f, 0.5f);
+	glDrawArrays(GL_LINE_STRIP, 0, nverts);					/* CPU: lines */
+	glTranslatef(-3.6f, 0, 0);
+	glEnable(GL_FOG);
+	glFogfv(GL_FOG_COLOR, fc);
+	glFogf(GL_FOG_MODE, GL_LINEAR);
+	glFogf(GL_FOG_START, 2.f);
+	glFogf(GL_FOG_END, 5.f);
+	glDrawElements(GL_TRIANGLES, nidx, GL_UNSIGNED_SHORT, idx);		/* CPU: fog */
+	glDisable(GL_FOG);
+	glTranslatef(0, -3.6f, 0);
+	glDisableClientState(GL_COLOR_ARRAY);
+	light0();
+	glDrawElements(GL_TRIANGLES, nidx, GL_UNSIGNED_SHORT, idx);		/* VGP, lit: another program */
+	glDisable(GL_LIGHTING);
+	glTranslatef(3.6f, 0, 0);
+	colors();
+	glDrawArrays(GL_TRIANGLE_STRIP, 0, nverts);				/* VGP, unlit again */
+	glPopMatrix();
+}
+
 static void draw_strip_fan(void)
 {
-	glDrawElements(GL_TRIANGLE_STRIP, nstrip, GL_UNSIGNED_SHORT, strip);
+	glDrawElements(GL_TRIANGLE_STRIP, nstrip, GL_UNSIGNED_SHORT, strip + (rings / 2) * nstrip);
 	/* the cap around the pole as a fan: pole vertex, then the first ring */
 	glDrawArrays(GL_TRIANGLE_FAN, segs, segs + 2);
 	/* and a non-indexed strip zig-zagging nowhere useful but deterministic */
@@ -221,6 +260,9 @@ static const struct scene {
 	{ "clip_lit", su_clip_lit, draw_mesh, 3000 },
 	{ "front_cull", su_front_cull, draw_mesh, 600 },
 	{ "strip_fan", su_strip_fan, draw_strip_fan, 600 },
+	{ "ring_cull", su_unlit, draw_rings, 600 },
+	{ "ring_front", su_front_cull, draw_rings, 600 },
+	{ "mixed", su_unlit, draw_mixed, 1500 },
 };
 
 struct result {
@@ -350,7 +392,8 @@ int main(int argc, char **argv)
 			if (d > 8) big++;
 			if (d > maxd) maxd = d;
 		}
-		nv = sc->draw == draw_mesh ? nidx * copies : nstrip + 2 * segs + 3;
+		nv = sc->draw == draw_mesh ? nidx * copies : sc->draw == draw_rings ? nstrip * rings :
+		     sc->draw == draw_mixed ? 3 * nidx + 2 * nverts : nstrip + 2 * segs + 3;
 		printf("%-10s  CPU path: %6u words, draw calls %7.0f us (%.2f us/vertex), TA %6u us, render %5u us, %6d px\n",
 		       sc->name, r[0].words, r[0].cpu_us, r[0].cpu_us / nv, r[0].ta_us, r[0].render_us, cov[0]);
 		printf("%-10s  VGP path: %6u words, draw calls %7.0f us (%.2f us/vertex), TA %6u us, render %5u us, %6d px\n",
