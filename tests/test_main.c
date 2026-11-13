@@ -623,7 +623,7 @@ static void test_errors_and_gets(void)
 	glBlendFunc(GL_DST_COLOR, GL_SRC_COLOR);
 	CHECK(glGetError() == GL_NO_ERROR, "valid factors");
 	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 3, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-	CHECK(glGetError() == GL_INVALID_VALUE, "non power of two");
+	CHECK(glGetError() == GL_NO_ERROR, "non power of two at level 0 (limited NPOT)");
 	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
 	CHECK(glGetError() == GL_INVALID_OPERATION, "internalformat != format");
 	glGetIntegerv(GL_MAX_TEXTURE_SIZE, i);
@@ -1111,6 +1111,54 @@ static void test_bgra(void)
 	teardown();
 }
 
+/* Non-power-of-two textures (limited, like APPLE_texture_2D_limited_npot). */
+static void test_npot(void)
+{
+	GLuint tex;
+	static uint8_t img[40 * 24 * 4];
+	int x, y;
+
+	printf("NPOT textures\n");
+	setup(0);
+	for (y = 0; y < 24; y++)
+		for (x = 0; x < 40; x++) {
+			uint8_t *p = img + (y * 40 + x) * 4;
+
+			p[0] = x < 20 ? 255 : 0;	/* left half red, right half green */
+			p[1] = x < 20 ? 0 : 255;
+			p[2] = y < 12 ? 0 : 255;	/* top half (higher t) gets blue */
+			p[3] = 255;
+		}
+	glGenTextures(1, &tex);
+	glBindTexture(GL_TEXTURE_2D, tex);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 40, 24, 0, GL_RGBA, GL_UNSIGNED_BYTE, img);
+	CHECK(glGetError() == GL_NO_ERROR, "40x24 texture accepted");
+	ortho_pixels();
+	{
+		GLfloat vtx[] = { 0, 0, 64, 0, 64, 64, 0, 64 };
+		GLfloat tc[] = { 0, 0, 1, 0, 1, 1, 0, 1 };
+
+		glEnable(GL_TEXTURE_2D);
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+		glEnableClientState(GL_VERTEX_ARRAY);
+		glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+		glVertexPointer(2, GL_FLOAT, 0, vtx);
+		glTexCoordPointer(2, GL_FLOAT, 0, tc);
+		glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+		glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+		glDisable(GL_TEXTURE_2D);
+	}
+	CHECK(near_rgb(pixel(8, 8), 255, 0, 0, 1), "NPOT: red at the bottom-left %08x", pixel(8, 8));
+	CHECK(near_rgb(pixel(56, 8), 0, 255, 0, 1), "NPOT: green at the bottom-right %08x", pixel(56, 8));
+	CHECK(near_rgb(pixel(56, 56), 0, 255, 255, 1), "NPOT: whole image spans the quad %08x", pixel(56, 56));
+	glTexImage2D(GL_TEXTURE_2D, 1, GL_RGBA, 20, 12, 0, GL_RGBA, GL_UNSIGNED_BYTE, img);
+	CHECK(glGetError() == GL_INVALID_VALUE, "NPOT mip levels refused");
+	glDeleteTextures(1, &tex);
+	teardown();
+}
+
 int main(void)
 {
 	test_pixmap();
@@ -1128,6 +1176,7 @@ int main(void)
 	test_errors_and_gets();
 	test_fbo();
 	test_bgra();
+	test_npot();
 	test_ta_stream();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures != 0;

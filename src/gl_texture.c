@@ -5,6 +5,15 @@
 #include "gl_context.h"
 #include "pixfmt.h"
 
+static int pow2_at_least(int v)
+{
+	int p = 1;
+
+	while (p < v)
+		p <<= 1;
+	return p;
+}
+
 static int log2i(int v)
 {
 	int l = 0;
@@ -351,7 +360,14 @@ GL_API void GL_APIENTRY glTexImage2D(GLenum target, GLint level, GLint internalf
 	if ((GLenum)internalformat != format)
 		GL_ERR(GL_INVALID_OPERATION);
 	if (level < 0 || level > 10 || border != 0 || w < 0 || h < 0 || w > GLES_MAX_TEX_SIZE ||
-	    h > GLES_MAX_TEX_SIZE || (w & (w - 1)) || (h & (h - 1)))
+	    h > GLES_MAX_TEX_SIZE)
+		GL_ERR(GL_INVALID_VALUE);
+	/* Non-power-of-two sizes (level 0 only) are accepted like
+	 * APPLE_texture_2D_limited_npot: stored in the next power-of-two size
+	 * with scaled texture coordinates, no mipmaps; only clamp-to-edge
+	 * wrapping is right. touchHLE's compositor and present path use
+	 * 320x480 textures. */
+	if (level > 0 && ((w & (w - 1)) || (h & (h - 1))))
 		GL_ERR(GL_INVALID_VALUE);
 	if (!c->be)
 		return;
@@ -364,7 +380,7 @@ GL_API void GL_APIENTRY glTexImage2D(GLenum target, GLint level, GLint internalf
 		return;
 	}
 	if (level == 0) {
-		int sw = w < 8 ? 8 : w, sh = h < 8 ? 8 : h, i;
+		int sw = pow2_at_least(w < 8 ? 8 : w), sh = pow2_at_least(h < 8 ? 8 : h), i;
 
 		tex_before_modify(c, t);
 		if (t->store && (t->w != w || t->h != h || (t->fmt != fmt && !(t->rt && w && h))))
