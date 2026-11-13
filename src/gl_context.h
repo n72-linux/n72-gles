@@ -179,6 +179,8 @@ struct be_ops {
 	void (*target_cpu_read)(struct backend *, struct be_target *);
 	/* wait until no frame is rendering any more (asynchronous backends); may be NULL */
 	void (*sync)(struct backend *);
+	/* before the display scans out the buffer at gpu; may be NULL (then sync) */
+	void (*sync_scanout)(struct backend *, uint32_t gpu);
 	/* copy w x h pixels at (sx, sy) of an ARGB8888 target into level 0 of a
 	 * linear ARGB8888 texture (t->rt), rows as stored; 0 done, -1 not here */
 	int (*copy_to_tex)(struct backend *, const struct be_target *src, int sx, int sy, int w, int h,

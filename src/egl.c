@@ -1040,7 +1040,11 @@ EGLAPI EGLBoolean EGLAPIENTRY eglSwapBuffers(EGLDisplay d, EGLSurface surface)
 		return fail(EGL_BAD_SURFACE);
 	gl_end_frame(&s->ctx->gl, 0);
 	if (s->is_window) {
-		gl_gpu_sync(&s->ctx->gl);	/* the display must not scan out a frame still rendering */
+		/* the display must not scan out a frame still rendering (a fenced one waits in the kernel) */
+		if (s->ctx->gl.be && s->ctx->gl.be->ops->sync_scanout)
+			s->ctx->gl.be->ops->sync_scanout(s->ctx->gl.be, s->target.gpu);
+		else
+			gl_gpu_sync(&s->ctx->gl);
 		dump_frame(s);
 		s->present.ops->present(&s->present, s->cur_buf, s->swap_interval);
 		surface_set_buffer(s, s->present.ops->acquire(&s->present));

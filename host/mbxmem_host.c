@@ -72,7 +72,7 @@ int mbx_ta_submit(int fd, struct mbx_ta_frame *f)
 		host_ta_log_count += f->count;
 	}
 	host_ta_last = *f;
-	host_ta_last.flags &= ~(1u << 8);	/* MBX_TA_ASYNC: counted, not compared */
+	host_ta_last.flags &= ~(3u << 8);	/* MBX_TA_ASYNC, MBX_TA_FENCE: counted, not compared */
 	host_ta_submits++;
 	f->ta_us = 100;
 	if (f->flags & (1u << 8)) {

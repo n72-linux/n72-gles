@@ -51,6 +51,10 @@
 #ifndef MBX_TA_ASYNC
 #define MBX_TA_ASYNC		(1 << 8)	/* apple-mbx: return once the render phase starts; seq in render_us */
 #endif
+#ifndef MBX_TA_FENCE
+#define MBX_TA_FENCE		(1 << 9)	/* apple-mbx: write fence on the target's GEM object */
+#define MBX_TA_STATUS_FENCED	(1u << 31)
+#endif
 
 #define TA_INITIAL_WORDS	(64 * 1024)
 #define TA_MAX_WORDS		65536		/* apple-mbx refuses longer streams (MBX_TA_MAX_WORDS): the scene is split (N72_GLES_MAX_WORDS) */
@@ -417,6 +421,8 @@ static void mbx_tex_free(struct backend *b, struct gl_texture *t)
 static int async_fd = -1;
 static uint32_t async_seq;	/* the job still rendering, 0: none */
 static int async_off;		/* the kernel has no MBX_TA_ASYNC */
+static int fence_off;		/* ... or no MBX_TA_FENCE */
+static uint32_t async_fenced_gpu;	/* the running job's target, fenced for the display (0: not) */
 
 static void mbx_gpu_sync(void)
 {
@@ -429,6 +435,20 @@ static void mbx_gpu_sync(void)
 	if (mbx_wait_jobs(async_fd, &w))
 		fprintf(stderr, "be_mbx: waiting for frame %u failed: %s\n", async_seq, strerror(errno));
 	async_seq = 0;
+	async_fenced_gpu = 0;
+}
+
+/*
+ * About to present the buffer at @gpu: a frame still rendering into it has
+ * a write fence the display waits for (MBX_TA_FENCE), so only an unfenced
+ * one is waited for here. Overlaps a frame's render with the next one's CPU.
+ */
+static void mbx_be_sync_scanout(struct backend *b, uint32_t gpu)
+{
+	(void)b;
+	if (async_seq && async_fenced_gpu && async_fenced_gpu == gpu && !getenv("N72_GLES_NO_FENCE_PRESENT"))
+		return;
+	mbx_gpu_sync();
 }
 
 static void mbx_target_cpu_read(struct backend *b, struct be_target *t)
@@ -1415,11 +1435,16 @@ static int mbx_be_flush(struct backend *b)
 				fprintf(stderr, "  ta[%4u] = %08x\n", i, m->words[i]);
 	}
 	if (m->opt_async && !async_off)
-		fr.flags |= MBX_TA_ASYNC;
+		fr.flags |= MBX_TA_ASYNC | (fence_off ? 0 : MBX_TA_FENCE);
 	t_sub = m->opt_stats ? now_us() : 0;
 	ret = mbx_ta_submit(m->fd, &fr);
+	if (ret && errno == EINVAL && (fr.flags & MBX_TA_FENCE)) {
+		fence_off = 1;		/* an older kernel: no fences */
+		fr.flags &= ~MBX_TA_FENCE;
+		ret = mbx_ta_submit(m->fd, &fr);
+	}
 	if (ret && errno == EINVAL && (fr.flags & MBX_TA_ASYNC)) {
-		async_off = 1;		/* an older kernel: synchronous frames */
+		async_off = 1;		/* ... nor asynchronous frames */
 		fr.flags &= ~MBX_TA_ASYNC;
 		ret = mbx_ta_submit(m->fd, &fr);
 	}
@@ -1459,6 +1484,7 @@ static int mbx_be_flush(struct backend *b)
 	if (!ret && (fr.flags & MBX_TA_ASYNC)) {
 		async_fd = m->fd;
 		async_seq = fr.render_us;	/* seq */
+		async_fenced_gpu = (fr.status & MBX_TA_STATUS_FENCED) ? fr.dst_gpu : 0;
 	}
 	m->submitted++;
 	preamble(m);
@@ -1502,6 +1528,7 @@ static const struct be_ops mbx_ops = {
 	.tex_dirty = mbx_tex_dirty,
 	.target_cpu_read = mbx_target_cpu_read,
 	.sync = mbx_be_sync,
+	.sync_scanout = mbx_be_sync_scanout,
 	.copy_to_tex = mbx_copy_to_tex,
 	.tex_index = mbx_tex_index,
 	.begin = mbx_begin,
