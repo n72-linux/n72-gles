@@ -107,6 +107,54 @@ struct be_target {
 	int cached;		/* colour buffer mapped CPU-cached: flush before the CPU reads it */
 };
 
+/*
+ * Hardware transform & lighting (optional; MBX: the VGP, see n72-ramboot/VGP.md).
+ * The front end hands over the client arrays as they are plus the matrices
+ * and light constants; the backend clips, culls and lights. Triangles only.
+ */
+struct be_tl_attr {
+	const uint8_t *ptr;	/* element 0 (NULL: attribute not used) */
+	int stride;		/* bytes between elements (0: one value for every vertex) */
+	uint8_t type;		/* VGP input type: 1-4 floats, 5 four normalised ubytes, 7/8 two/four shorts, 9-12 one to four 16.16 */
+	uint8_t bytes;		/* bytes of an element */
+	uint8_t words;		/* words it takes in the stream */
+	uint32_t fill;		/* value of the last word before the element is copied over it (padding) */
+};
+
+struct be_tl_light {
+	float dir[4];		/* eye space, normalised, towards the light (w = 0) */
+	float half[4];		/* normalised dir + (0, 0, 1): viewer at infinity */
+	float diffuse[4];	/* light diffuse (colour material) or material * light; w = 0 */
+	float specular[4];	/* material specular * light specular; w = 0 */
+};
+
+#define BE_TL_LIT		(1u << 0)	/* lighting: nrm, nmat, base, lights */
+#define BE_TL_COLOR_MATERIAL	(1u << 1)	/* lit: ambient and diffuse material = the colour array */
+#define BE_TL_NORMALIZE		(1u << 2)
+#define BE_TL_SPECULAR		(1u << 3)
+#define BE_TL_TEX		(1u << 4)	/* texture coordinates for unit 0 */
+#define BE_TL_CULL_CW		(1u << 5)	/* cull triangles that are clockwise in the target */
+#define BE_TL_CULL_CCW		(1u << 6)
+
+struct be_tl {
+	uint32_t flags;
+	const float *mvp;		/* column major */
+	float nmat[9];			/* eye normal = nmat (three rows) * normal */
+	float vp[6];			/* window transform: x offset, x scale, y offset, y scale, z offset, z scale */
+	float color[4];			/* unlit without a colour array */
+	float tex_rows[8];		/* u = row 0 . (s t r q), v = row 1 . (s t r q); storage scale included */
+	float base[4];			/* lit: colour before the lights, alpha (colour material: scene + light ambient, 1) */
+	float emission[4];		/* colour material: added to colour * base; w = 0 */
+	float shininess;
+	int nlights;
+	struct be_tl_light light[GLES_MAX_LIGHTS];
+	struct be_tl_attr pos, nrm, col, tex;
+	GLenum mode;			/* GL_TRIANGLES, GL_TRIANGLE_STRIP, GL_TRIANGLE_FAN */
+	int first, count;
+	const uint8_t *idx8;
+	const uint16_t *idx16;
+};
+
 struct backend;
 
 struct be_ops {
@@ -131,6 +179,8 @@ struct be_ops {
 	 * linear ARGB8888 texture (t->rt), rows as stored; 0 done, -1 not here */
 	int (*copy_to_tex)(struct backend *, const struct be_target *src, int sx, int sy, int w, int h,
 			   struct gl_texture *t);
+	/* hardware transform & lighting (after state()); 0 drawn, -1 not possible: use draw(); may be NULL */
+	int (*draw_tl)(struct backend *, const struct be_tl *);
 	void (*destroy)(struct backend *);
 };
 
@@ -433,6 +483,10 @@ void gl_buffers_destroy_all(struct gl_context *c);
 
 /* gl_draw.c */
 void gl_draw_flush_out(struct gl_context *c);
+
+/* gl_vgp.c: 1 = the draw went to the backend's transform & lighting path */
+int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
+		const uint8_t *idx8, const uint16_t *idx16);
 
 /* helpers */
 static inline uint32_t pack_abgr(float r, float g, float b, float a)
