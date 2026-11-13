@@ -9,15 +9,14 @@
  * CPU path in gl_draw.c.
  *
  * Goes to the hardware: triangles, strips and fans; smooth shading (or one
- * colour); positions as float / fixed / short; float or fixed normals;
+ * colour); positions as float / fixed / short; float, fixed or short normals;
  * ubyte, float or fixed colours; float / fixed / short texture coordinates
  * with an affine texture matrix; lighting with directional lights (ambient,
  * diffuse, specular with the viewer at infinity), colour material, normalize
  * and rescale; back-face culling; depth range; a viewport covering the
  * target. Stays on the CPU: fog, the user clip plane, scissor without the
  * hardware scissor, flat shading with varying colours, positional and spot
- * lights, byte arrays, short normals, projective texture coordinates,
- * points and lines.
+ * lights, byte arrays, projective texture coordinates, points and lines.
  */
 #include <math.h>
 #include <stdlib.h>
@@ -136,12 +135,28 @@ int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 
 		if (c->en_color_material && !ca->enabled)
 			ma = md = c->color;	/* the current colour is the material */
+		float bias = 0.f;
+
 		if (na->enabled) {
-			if (na->type != GL_FLOAT && na->type != GL_FIXED)
+			const uint8_t *p = gl_array_ptr(c, na);
+
+			if (!p)
 				return 0;
-			if (attr(&tl.nrm, c, na, 0))
-				return 0;
-			tl.nrm.type = na->type == GL_FLOAT ? 3 : 11; tl.nrm.bytes = 12; tl.nrm.words = 3;
+			tl.nrm.ptr = p; tl.nrm.stride = na->real_stride; tl.nrm.bytes = 12; tl.nrm.words = 3;
+			switch (na->type) {
+			case GL_FLOAT: tl.nrm.type = 3; break;
+			case GL_FIXED: tl.nrm.type = 11; break;
+			case GL_SHORT:
+				/*
+				 * (2 n + 1) / 65535, as MBXGLEngine does it: the scale and
+				 * the bias go into the matrix, the fourth short the input
+				 * register needs (after the three of the array) is 1.
+				 */
+				tl.nrm.type = 8; tl.nrm.bytes = 6; tl.nrm.words = 2; tl.nrm.fill = 0x00010000;
+				s = 2.f / 65535.f; bias = 0.5f;
+				break;
+			default: return 0;
+			}
 		} else {
 			tl.nrm.ptr = (const uint8_t *)c->normal;
 			tl.nrm.stride = 0; tl.nrm.type = 3; tl.nrm.bytes = 12; tl.nrm.words = 3;
@@ -149,9 +164,12 @@ int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 		if (c->en_normalize)
 			tl.flags |= BE_TL_NORMALIZE;
 		else if (c->en_rescale)
-			s = c->mv_scale;
-		for (i = 0; i < 9; i++)
-			tl.nmat[i] = m3[i] * s;
+			s *= c->mv_scale;
+		for (i = 0; i < 3; i++) {
+			tl.nmat[i * 4] = m3[i * 3] * s; tl.nmat[i * 4 + 1] = m3[i * 3 + 1] * s;
+			tl.nmat[i * 4 + 2] = m3[i * 3 + 2] * s;
+			tl.nmat[i * 4 + 3] = (tl.nmat[i * 4] + tl.nmat[i * 4 + 1] + tl.nmat[i * 4 + 2]) * bias;
+		}
 		amb[0] = c->light_model_ambient[0]; amb[1] = c->light_model_ambient[1]; amb[2] = c->light_model_ambient[2];
 		for (i = 0; i < GLES_MAX_LIGHTS; i++) {
 			const struct gl_light *l = &c->light[i];

@@ -850,8 +850,8 @@ static void tl_build(struct tl_prog *p, const struct be_tl *tl, int tex_plain)
 			tl_ins(p, VGP_MOV, VGP_OD0, VGP_MALL, VGP_C(TL_C_COLOR), 0, 0);
 		return;
 	}
-	for (i = 0; i < 3; i++)
-		tl_ins(p, VGP_DP3, VGP_TMP(1), 1 << i, nrm, VGP_C(TL_C_NMAT + i), 0);
+	for (i = 0; i < 3; i++)	/* four components: (normal, 1) with the bias of normalised shorts in the fourth column */
+		tl_ins(p, VGP_DP4, VGP_TMP(1), 1 << i, nrm, VGP_C(TL_C_NMAT + i), 0);
 	if (tl->flags & BE_TL_NORMALIZE) {
 		tl_ins(p, VGP_DP3, VGP_TMP(5), VGP_MALL, n, n, 0);
 		tl_ins(p, VGP_RSQ, VGP_TMP(5), VGP_MALL, t5, 0, 0);
@@ -1048,11 +1048,7 @@ again:
 			tl_consts(m, TL_C_COLOR, c, 1);
 		}
 	} else {
-		for (i = 0; i < 3; i++) {
-			c[i * 4] = tl->nmat[i * 3]; c[i * 4 + 1] = tl->nmat[i * 3 + 1];
-			c[i * 4 + 2] = tl->nmat[i * 3 + 2]; c[i * 4 + 3] = 0.f;
-		}
-		tl_consts(m, TL_C_NMAT, c, 3);
+		tl_consts(m, TL_C_NMAT, tl->nmat, 3);
 		tl_consts(m, TL_C_BASE, tl->base, 1);
 		if (tl->flags & BE_TL_COLOR_MATERIAL)
 			tl_consts(m, TL_C_EMIS, tl->emission, 1);

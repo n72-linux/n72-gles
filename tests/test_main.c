@@ -1607,7 +1607,7 @@ static void vgp_compare(void (*scene)(void), struct ta_scene *vs, int expect_vgp
 #define GRID 6
 static GLfloat vg_pos[GRID * GRID * 3], vg_nrm[GRID * GRID * 3], vg_tex[GRID * GRID * 2], vg_colf[GRID * GRID * 4];
 static GLfixed vg_posx[GRID * GRID * 3], vg_nrmx[GRID * GRID * 3], vg_texx[GRID * GRID * 2];
-static GLshort vg_poss[GRID * GRID * 3], vg_texs[GRID * GRID * 2];
+static GLshort vg_poss[GRID * GRID * 3], vg_texs[GRID * GRID * 2], vg_nrms[GRID * GRID * 3];
 static GLubyte vg_col[GRID * GRID * 4];
 static GLushort vg_idx[(GRID - 1) * (GRID - 1) * 6];
 static GLubyte vg_idx8[(GRID - 1) * (GRID - 1) * 6];
@@ -1635,6 +1635,7 @@ static void vgp_mesh(void)	/* a bumpy patch around the origin, about 2 x 2 x 0.6
 				vg_posx[i * 3 + (int)l] = (GLfixed)(vg_pos[i * 3 + (int)l] * 65536.f);
 				vg_nrmx[i * 3 + (int)l] = (GLfixed)(vg_nrm[i * 3 + (int)l] * 65536.f);
 				vg_poss[i * 3 + (int)l] = (GLshort)(vg_pos[i * 3 + (int)l] * 100.f);
+				vg_nrms[i * 3 + (int)l] = (GLshort)(vg_nrm[i * 3 + (int)l] * 32767.f);
 			}
 			vg_texx[i * 2] = (GLfixed)(vg_tex[i * 2] * 65536.f); vg_texx[i * 2 + 1] = (GLfixed)(vg_tex[i * 2 + 1] * 65536.f);
 			vg_texs[i * 2] = (GLshort)(x * 51); vg_texs[i * 2 + 1] = (GLshort)(y * 40);
@@ -1786,6 +1787,13 @@ static void sc_lit_specular_2(void)
 	glNormalPointer(GL_FIXED, 0, vg_nrmx);
 	glDrawElements(GL_TRIANGLES, vg_nidx, GL_UNSIGNED_SHORT, vg_idx);
 }
+static void sc_lit_short_normals(void)
+{
+	vgp_camera();
+	vgp_light0();
+	glNormalPointer(GL_SHORT, 0, vg_nrms);
+	glDrawElements(GL_TRIANGLES, vg_nidx, GL_UNSIGNED_SHORT, vg_idx);
+}
 static void sc_lit_colormat_normalize(void)
 {
 	vgp_camera();
@@ -1868,6 +1876,7 @@ static void test_vgp(void)
 		{ "one directional light", sc_lit, 1, 14, 0x33 },
 		{ "lit textured strip", sc_lit_textured_strip, 1, 15, 0x2033 },
 		{ "two lights, specular, fixed normals", sc_lit_specular_2, 1, 22, 0xb3 },
+		{ "short normals", sc_lit_short_normals, 1, 14, 0x83 },
 		{ "colour material, normalize, specular", sc_lit_colormat_normalize, 1, 28, 0x533 },
 		{ "colour material from the current colour, rescale", sc_lit_colormat_current_rescale, 1, 14, 0x33 },
 		{ "several draws", sc_two_draws, 1, 7, 0x3 },

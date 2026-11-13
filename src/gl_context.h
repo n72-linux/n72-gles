@@ -141,7 +141,7 @@ struct be_tl_light {
 struct be_tl {
 	uint32_t flags;
 	const float *mvp;		/* column major */
-	float nmat[9];			/* eye normal = nmat (three rows) * normal */
+	float nmat[12];			/* eye normal = nmat (three rows of four) * (normal, 1): the fourth column is the bias of normalised shorts */
 	float vp[6];			/* window transform: x offset, x scale, y offset, y scale, z offset, z scale */
 	float color[4];			/* unlit without a colour array */
 	float tex_rows[8];		/* u = row 0 . (s t r q), v = row 1 . (s t r q); storage scale included */
