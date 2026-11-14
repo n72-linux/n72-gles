@@ -180,7 +180,7 @@ struct mbx_backend {
 	 * raised again while frames fit.
 	 */
 	uint32_t tl_budget, tl_frame_words, frame_words;
-	int opt_tl_quads, opt_state_stats;
+	int opt_tl_quads, opt_tl_mesh, opt_state_stats;
 	int frame_splits;	/* scenes rendered early because the stream was full */
 	int splitting;		/* the flush under way is one of those */
 	int sc_x, sc_y, sc_w, sc_h, sc_sent;
@@ -1499,6 +1499,245 @@ static int tl_setup(struct mbx_backend *m, const struct be_tl *tl, uint32_t key,
 	return 0;
 }
 
+/*
+ * A big non-indexed list (a game's model: Spore's creature is 658 triangles
+ * as 1974 vertices of which 397 differ, drawn twice a frame): its triangles
+ * in an order in which each shares an edge with the one before, with every
+ * vertex replaced by the first one equal to it, as an index list. The strip
+ * builder (TL_STRIPS) then sends 720 vertices where the pairs of triangles
+ * the windows find make 1316.
+ *
+ * The order is found once per mesh and kept. Every draw checks that it
+ * still holds, i.e. that each vertex still equals the one it stands for
+ * (the game animates the arrays in place, the equal ones stay equal): one
+ * pass over the arrays, as the windows make, ended by the first difference.
+ * A mesh that turns out different is laid out anew; when that happens draw
+ * after draw the lists go back to the windows for a while.
+ *
+ * Which triangle follows which decides only how long the strips get: the
+ * strip builder checks every step itself, so no order can draw a triangle
+ * wrongly, twice or turned over.
+ */
+#define TL_MESH_MIN	600		/* vertices; shorter lists: the windows */
+#define TL_MESH_MAX	16384
+#define TL_MESH_SLOTS	4
+
+struct tl_mesh {
+	int count, first, ns;		/* what it was made for */
+	uint32_t stride[4], bytes[4];
+	uint16_t *rep;			/* [count]: the first vertex equal to vertex i (i: none before) */
+	uint16_t *idx;			/* the triangles in strip order, three elements each */
+	int nidx;			/* 0: not worth it (too few shared vertices) */
+	uint32_t used, skipped;
+};
+
+static struct tl_mesh tl_meshes[TL_MESH_SLOTS];
+static uint32_t tl_mesh_clock, tl_mesh_draws, tl_mesh_builds, tl_mesh_off;
+
+static int tl_mesh_valid(const struct tl_mesh *me, const struct tl_src *s, int ns, int words_ok)
+{
+	uint32_t first = (uint32_t)me->first;
+	int i, k;
+
+	for (i = 0; i < me->count; i++) {
+		uint32_t r = me->rep[i];
+
+		if (!(i & 7))
+			for (k = 0; k < ns; k++)
+				__builtin_prefetch(s[k].ptr + (first + (uint32_t)i + 24) * s[k].stride);
+		if (r != (uint32_t)i && !tl_same_vertex(s, ns, first + (uint32_t)i, first + r, words_ok))
+			return 0;
+	}
+	return 1;
+}
+
+/* the triangle with the directed edge a -> b (edge table: key + 1, triangle), or -1 */
+static int tl_mesh_edge(const uint32_t *ekey, const uint16_t *etri, uint32_t emask, uint32_t a, uint32_t b)
+{
+	uint32_t key = (a << 16 | b) + 1, h = (key * 2654435761u) >> 12 & emask;
+
+	while (ekey[h]) {
+		if (ekey[h] == key)
+			return etri[h];
+		h = (h + 1) & emask;
+	}
+	return -1;
+}
+
+static void tl_mesh_build(struct tl_mesh *me, const struct tl_src *s, int ns, int words_ok, int first, int count)
+{
+	uint32_t hsize = 64, emask, i, k, uniq = 0, ntri = (uint32_t)count / 3, nout = 0;
+	uint16_t *htab, *rep, *idx, *etri;
+	uint32_t *ekey;
+	uint8_t *used;
+
+	me->count = count; me->first = first; me->ns = ns;
+	for (i = 0; i < 4; i++) {
+		me->stride[i] = (int)i < ns ? s[i].stride : 0;
+		me->bytes[i] = (int)i < ns ? s[i].bytes : 0;
+	}
+	me->nidx = 0;
+	me->skipped = 0;
+	while (hsize < (uint32_t)count * 2)
+		hsize <<= 1;
+	rep = realloc(me->rep, (size_t)count * sizeof(*rep));
+	if (rep)
+		me->rep = rep;
+	idx = realloc(me->idx, (size_t)count * sizeof(*idx));
+	if (idx)
+		me->idx = idx;
+	htab = malloc(hsize * sizeof(*htab));
+	ekey = calloc(hsize * 2, sizeof(*ekey));
+	etri = malloc(hsize * 2 * sizeof(*etri));
+	used = calloc(ntri ? ntri : 1, 1);
+	if (!rep || !idx || !htab || !ekey || !etri || !used)
+		goto out;
+	/* the first vertex equal to each */
+	memset(htab, 0xff, hsize * sizeof(*htab));
+	for (i = 0; i < (uint32_t)count; i++) {
+		uint32_t h = 2166136261u, e = (uint32_t)first + i;
+		int a;
+
+		for (a = 0; a < ns; a++) {
+			const uint8_t *p = s[a].ptr + e * s[a].stride;
+
+			if (s[a].stride)
+				for (k = 0; k < s[a].bytes; k++)
+					h = (h ^ p[k]) * 16777619u;
+		}
+		h &= hsize - 1;
+		while (htab[h] != 0xffff && !tl_same_vertex(s, ns, (uint32_t)first + htab[h], e, words_ok))
+			h = (h + 1) & (hsize - 1);
+		if (htab[h] == 0xffff) {
+			htab[h] = (uint16_t)i;
+			uniq++;
+		}
+		rep[i] = htab[h];
+	}
+	if (uniq * 2 > (uint32_t)count)
+		goto out;		/* less than a vertex in two is shared: the windows do as well */
+	/* directed edges of the triangles that have an area */
+	emask = hsize * 2 - 1;
+	for (i = 0; i < ntri; i++) {
+		uint32_t t[3] = { rep[i * 3], rep[i * 3 + 1], rep[i * 3 + 2] };
+
+		if (t[0] == t[1] || t[1] == t[2] || t[0] == t[2]) {
+			used[i] = 1;	/* (left out) */
+			continue;
+		}
+		for (k = 0; k < 3; k++) {
+			uint32_t key = (t[k] << 16 | t[(k + 1) % 3]) + 1, h = (key * 2654435761u) >> 12 & emask;
+
+			while (ekey[h] && ekey[h] != key)
+				h = (h + 1) & emask;
+			if (!ekey[h]) {
+				ekey[h] = key;
+				etri[h] = (uint16_t)i;
+			}
+		}
+	}
+#define TL_MESH_EMIT(tri) do { \
+		idx[nout++] = (uint16_t)((uint32_t)first + rep[(tri) * 3]); \
+		idx[nout++] = (uint16_t)((uint32_t)first + rep[(tri) * 3 + 1]); \
+		idx[nout++] = (uint16_t)((uint32_t)first + rep[(tri) * 3 + 2]); \
+		used[tri] = 1; \
+	} while (0)
+/* the vertex of triangle tri that is not on its edge x -> y */
+#define TL_MESH_THIRD(tri, x, y) \
+	(rep[(tri) * 3] == (x) && rep[(tri) * 3 + 1] == (y) ? rep[(tri) * 3 + 2] : \
+	 rep[(tri) * 3 + 1] == (x) && rep[(tri) * 3 + 2] == (y) ? rep[(tri) * 3] : rep[(tri) * 3 + 1])
+	/* strips, grown the way TL_STRIPS follows them */
+	for (i = 0; i < ntri; i++) {
+		int r, u = -1;
+		uint32_t sa = 0, sb = 0, kk;
+
+		if (used[i])
+			continue;
+		for (r = 0; r < 3 && u < 0; r++) {
+			uint32_t b = rep[i * 3 + (uint32_t)(r + 1) % 3], c = rep[i * 3 + (uint32_t)(r + 2) % 3];
+
+			u = tl_mesh_edge(ekey, etri, emask, c, b);
+			if (u >= 0 && (used[u] || (uint32_t)u == i))
+				u = -1;
+			if (u >= 0) {
+				sa = c;
+				sb = TL_MESH_THIRD((uint32_t)u, c, b);
+			}
+		}
+		TL_MESH_EMIT(i);
+		if (u < 0)
+			continue;
+		TL_MESH_EMIT((uint32_t)u);
+		for (kk = 2;; kk++) {
+			uint32_t e0 = kk & 1 ? sb : sa, e1 = kk & 1 ? sa : sb, n;
+			int v = tl_mesh_edge(ekey, etri, emask, e0, e1);
+
+			if (v < 0 || used[v])
+				break;
+			n = TL_MESH_THIRD((uint32_t)v, e0, e1);
+			TL_MESH_EMIT((uint32_t)v);
+			sa = sb;
+			sb = n;
+		}
+	}
+#undef TL_MESH_EMIT
+#undef TL_MESH_THIRD
+	me->nidx = (int)nout;
+out:
+	free(htab);
+	free(ekey);
+	free(etri);
+	free(used);
+}
+
+/* The index list for this draw's arrays, or NULL: the windows take it. */
+static const struct tl_mesh *tl_mesh_get(const struct tl_src *s, int ns, int words_ok, int first, int count)
+{
+	struct tl_mesh *me, *victim = &tl_meshes[0];
+	int i, k;
+
+	if (tl_mesh_off) {
+		tl_mesh_off--;
+		return NULL;
+	}
+	if (++tl_mesh_draws >= 64) {
+		/* laid out anew again and again: these arrays do not keep a mesh */
+		if (tl_mesh_builds > 8)
+			tl_mesh_off = 2048;
+		tl_mesh_draws = tl_mesh_builds = 0;
+	}
+	tl_mesh_clock++;
+	for (i = 0; i < TL_MESH_SLOTS; i++) {
+		me = &tl_meshes[i];
+		if (me->used < victim->used)
+			victim = me;
+		if (!me->rep || me->count != count || me->first != first || me->ns != ns)
+			continue;
+		for (k = 0; k < ns; k++)
+			if (me->stride[k] != s[k].stride || me->bytes[k] != s[k].bytes)
+				break;
+		if (k < ns)
+			continue;
+		if (!me->nidx) {
+			/* nothing to gain last time: look again now and then */
+			if (++me->skipped < 512) {
+				me->used = tl_mesh_clock;
+				return NULL;
+			}
+			victim = me;
+			break;
+		}
+		if (tl_mesh_valid(me, s, ns, words_ok)) {
+			me->used = tl_mesh_clock;
+			return me;
+		}
+	}
+	tl_mesh_builds++;
+	tl_mesh_build(victim, s, ns, words_ok, first, count);
+	victim->used = tl_mesh_clock;
+	return victim->nidx ? victim : NULL;
+}
+
 static int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 {
 	struct mbx_backend *m = (struct mbx_backend *)b;
@@ -1506,7 +1745,7 @@ static int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 	struct tl_src src[4];
 	int lit = (tl->flags & BE_TL_LIT) != 0, textured = (tl->flags & BE_TL_TEX) != 0;
 	int tex_plain, nattr = 0, vw = 1, i, count = tl->count, strips, quads = 0, aligned = 1, start, step, chunk, drawn = 0;
-	uint32_t fmt, key, hdr, room, *w;
+	uint32_t fmt, key, hdr, room, *w, words_before = 0;
 	const uint16_t *idx16 = tl->idx16;
 	uint16_t win0[TL_WIN];		/* the indices of a list that fits one window (win0_n of them; -1: not made) */
 	int win0_n = -1;
@@ -1546,8 +1785,18 @@ static int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 	key = tl_prog_key(tl, tex_plain);
 	strips = tl->mode == GL_TRIANGLES && (tl->idx16 || tl->idx8) && m->opt_tl_strips;	/* an indexed list as strips */
 	if (tl->mode == GL_TRIANGLES && !tl->idx16 && !tl->idx8 && m->opt_tl_strips && m->opt_tl_quads) {
+		const struct tl_mesh *me = NULL;
+
+		if (m->opt_tl_mesh && count >= TL_MESH_MIN && count <= TL_MESH_MAX && tl->first >= 0 &&
+		    tl->first + count <= 65535)
+			me = tl_mesh_get(src, nattr, aligned, tl->first, count);
 		/* a list of quads: the same, with indices made here */
-		if (count <= TL_WIN && count >= 6 && tl->first >= 0 && tl->first + count <= 65535) {
+		if (me) {
+			/* a mesh: its own index list, in strip order */
+			idx16 = me->idx;
+			count = me->nidx;
+			strips = 1;
+		} else if (count <= TL_WIN && count >= 6 && tl->first >= 0 && tl->first + count <= 65535) {
 			/*
 			 * One window (most draws: a sprite or a few): its indices are
 			 * made here, once, and say whether strips pay; the draw below
@@ -1595,6 +1844,7 @@ static int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 		if (count > chunk || m->nwords + need > m->max_words || m->tl_frame_words + need > m->tl_budget)
 			return -1;
 	}
+	words_before = m->nwords;
 	for (start = 0; start + 2 < count; start += step) {
 		int n = count - start < chunk ? count - start : chunk;
 		uint32_t need = TL_SETUP_WORDS + (uint32_t)n * (uint32_t)vw + (strips ? (uint32_t)n / 3 : 0) + 16, before;
@@ -1684,6 +1934,7 @@ static int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 
 		if (min < 0)
 			min = env_int("N72_GLES_LOG_BIG", 0);
+		count = tl->count;
 		if (min > 0 && count >= min && left > 0 && src[0].stride && aligned) {
 			left--;
 			fprintf(stderr, "n72-gles big draw: mode %#x, %d vertices from %d, %s, %d attributes, strides",
@@ -1691,7 +1942,9 @@ static int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 				nattr);
 			for (i = 0; i < nattr; i++)
 				fprintf(stderr, " %u", src[i].stride);
-			fprintf(stderr, "; as %s; positions:", quads ? "quad strips" : strips ? "strips" : "sent as it is");
+			fprintf(stderr, "; as %s, %u words in the stream; positions:",
+				idx16 && !tl->idx16 ? "strips from its mesh order" : quads ? "quad strips" : strips ? "strips" : "sent as it is",
+				m->nwords - words_before);
 			for (i = 0; i < 36 && i < count; i++) {
 				const float *p = (const float *)(src[0].ptr + (uint32_t)(tl->first + i) * src[0].stride);
 
@@ -2072,6 +2325,7 @@ struct backend *be_mbx_create(int fd)
 	m->opt_tl_strips = env_int("N72_GLES_VGP_STRIPS", 1);	/* indexed lists: chain triangles that share an edge into strips */
 	m->opt_state_stats = getenv("N72_GLES_STATE_STATS") != NULL;
 	tl_pld_ahead = env_int("N72_GLES_PLD", 18);
+	m->opt_tl_mesh = env_int("N72_GLES_VGP_MESH", 1);	/* big non-indexed lists: one index list per mesh, in strip order */
 	m->opt_tl_quads = env_int("N72_GLES_VGP_QUADS", 1);	/* non-indexed lists: repeated vertices found by comparing, then strips */
 	m->opt_tl_split = env_int("N72_GLES_VGP_SPLIT", 0);	/* 1: T&L draws may start new scenes (and go in pieces); no budget */
 	m->opt_blend_type = env_int("N72_GLES_BLEND_TYPE", 1);

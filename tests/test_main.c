@@ -2497,6 +2497,140 @@ static void sc_small_viewport(void)
 	glDrawElements(GL_TRIANGLES, vg_nidx, GL_UNSIGNED_SHORT, vg_idx);
 }
 
+/*
+ * A model as games send it: a non-indexed triangle list, its triangles in no
+ * particular order, every vertex repeated in each triangle that uses it.
+ * A grid of MG x MG points; @seed shuffles the triangles.
+ */
+#define MG 14
+#define MG_VERTS ((MG - 1) * (MG - 1) * 6)
+static GLfloat mg_pos[MG_VERTS * 3], mg_nrm[MG_VERTS * 3], mg_tex[MG_VERTS * 2];
+static float mg_bump = 0.3f;
+
+static void mg_build(unsigned seed)
+{
+	static int order[MG_VERTS / 3];
+	int ntri = MG_VERTS / 3, i, k;
+
+	for (i = 0; i < ntri; i++)
+		order[i] = i;
+	for (i = ntri - 1; i > 0; i--) {
+		int j, t;
+
+		seed = seed * 1664525u + 1013904223u;
+		j = (int)((seed >> 8) % (unsigned)(i + 1));
+		t = order[i]; order[i] = order[j]; order[j] = t;
+	}
+	for (i = 0; i < ntri; i++) {
+		int q = order[i] / 2, x = q % (MG - 1), y = q / (MG - 1);
+		/* the cell's corners, two triangles (a b c) (a c d), counter-clockwise */
+		static const int cx[2][3] = { { 0, 1, 1 }, { 0, 1, 0 } }, cy[2][3] = { { 0, 0, 1 }, { 0, 1, 1 } };
+
+		for (k = 0; k < 3; k++) {
+			int gx = x + cx[order[i] & 1][k], gy = y + cy[order[i] & 1][k];
+			float fx = gx / (float)(MG - 1), fy = gy / (float)(MG - 1);
+			float nx = 0.4f * sinf(5.f * fx), ny = 0.3f * cosf(4.f * fy), nz = 1.f, l = sqrtf(nx * nx + ny * ny + nz * nz);
+			GLfloat *p = &mg_pos[(i * 3 + k) * 3], *n = &mg_nrm[(i * 3 + k) * 3], *t = &mg_tex[(i * 3 + k) * 2];
+
+			p[0] = 2 * fx - 1; p[1] = 2 * fy - 1; p[2] = mg_bump * sinf(3 * fx + 2 * fy);
+			n[0] = nx / l; n[1] = ny / l; n[2] = nz / l;
+			t[0] = fx * 1.5f; t[1] = fy * 0.75f + 0.1f;
+		}
+	}
+}
+
+static void sc_model(void)
+{
+	vgp_camera();
+	vgp_light0();
+	glVertexPointer(3, GL_FLOAT, 0, mg_pos);
+	glEnableClientState(GL_NORMAL_ARRAY);
+	glNormalPointer(GL_FLOAT, 0, mg_nrm);
+	glDrawArrays(GL_TRIANGLES, 0, MG_VERTS);
+	glDisableClientState(GL_NORMAL_ARRAY);
+	glVertexPointer(3, GL_FLOAT, 0, vg_pos);
+}
+
+/* the scene's triangles in an order of their own: each turned to start at its least vertex, then sorted */
+static int tri_cmp(const void *pa, const void *pb)
+{
+	const struct ta_vert *a = pa, *b = pb;
+	int i;
+
+	for (i = 0; i < 3; i++) {
+		long ax = lroundf(a[i].x * 8), bx = lroundf(b[i].x * 8), ay = lroundf(a[i].y * 8), by = lroundf(b[i].y * 8);
+
+		if (ax != bx)
+			return ax < bx ? -1 : 1;
+		if (ay != by)
+			return ay < by ? -1 : 1;
+	}
+	return 0;
+}
+
+static void tri_canon(struct ta_scene *s)
+{
+	int t, k;
+
+	for (t = 0; t + 2 < s->nv; t += 3) {
+		struct ta_vert *v = &s->v[t], c[3];
+		int least = 0;
+
+		for (k = 1; k < 3; k++)
+			if (lroundf(v[k].x * 8) < lroundf(v[least].x * 8) ||
+			    (lroundf(v[k].x * 8) == lroundf(v[least].x * 8) && lroundf(v[k].y * 8) < lroundf(v[least].y * 8)))
+				least = k;
+		for (k = 0; k < 3; k++)
+			c[k] = v[(least + k) % 3];
+		memcpy(v, c, sizeof(c));
+	}
+	qsort(s->v, (size_t)(s->nv / 3), 3 * sizeof(s->v[0]), tri_cmp);
+}
+
+/* CPU path against VGP path when the VGP path draws the triangles in another order */
+static void vgp_compare_unordered(void (*scene)(void), struct ta_scene *vs)
+{
+	static struct ta_scene cs;
+	int pass, i, col = 0;
+	float dpos = 0, dz = 0;
+
+	for (pass = 0; pass < 2; pass++) {
+		setenv("N72_GLES_VGP", pass ? "1" : "0", 1);
+		setup(1);
+		glClearColor(0, 0, 0, 1);
+		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+		host_ta_log_count = 0;
+		scene();
+		glFinish();
+		ta_walk(pass ? vs : &cs);
+		glDisableClientState(GL_VERTEX_ARRAY);
+		teardown();
+	}
+	setenv("N72_GLES_VGP", "0", 1);
+	CHECK(!cs.parse_error && !vs->parse_error && vs->vgp_prims > 0, "%s: streams parse, on the VGP (%d %d, %d primitives)",
+	      vgp_scene_name, cs.parse_error, vs->parse_error, vs->vgp_prims);
+	CHECK(cs.nv == vs->nv && cs.nv >= 6, "%s: as many triangles (%d CPU, %d VGP vertices)", vgp_scene_name, cs.nv, vs->nv);
+	if (cs.nv != vs->nv)
+		return;
+	tri_canon(&cs);
+	tri_canon(vs);
+	for (i = 0; i < cs.nv; i++) {
+		const struct ta_vert *a = &cs.v[i], *b = &vs->v[i];
+		int k;
+
+		if (fabsf(a->x - b->x) > dpos) dpos = fabsf(a->x - b->x);
+		if (fabsf(a->y - b->y) > dpos) dpos = fabsf(a->y - b->y);
+		if (fabsf(a->z - b->z) > dz) dz = fabsf(a->z - b->z);
+		for (k = 0; k < 32; k += 8) {
+			int d = abs((int)(a->abgr >> k & 255) - (int)(b->abgr >> k & 255));
+
+			if (d > col) col = d;
+		}
+	}
+	CHECK(dpos < 0.01f && dz < 1e-4f, "%s: the same triangles, each the same way round (%.4f px, z %.6f)", vgp_scene_name, dpos, dz);
+	CHECK(col <= 1, "%s: colours match (largest difference %d/255)", vgp_scene_name, col);
+}
+
 static void test_vgp(void)
 {
 	static struct ta_scene vs;
@@ -2598,6 +2732,37 @@ static void test_vgp(void)
 		glDisableClientState(GL_VERTEX_ARRAY);
 		teardown();
 		setenv("N72_GLES_VGP", "0", 1);
+	}
+	/* a model as a shuffled non-indexed list: long strips from its own index list */
+	{
+		int list_verts = MG_VERTS, first, again, moved, other, off;
+
+		vgp_scene_name = "model as a non-indexed list";
+		mg_bump = 0.3f;
+		mg_build(1);
+		vgp_compare_unordered(sc_model, &vs);
+		first = vs.vgp_verts;
+		CHECK(first * 10 < list_verts * 6, "%s: %d vertices sent for a list of %d (strips over the whole mesh)",
+		      vgp_scene_name, first, list_verts);
+		vgp_compare_unordered(sc_model, &vs);
+		again = vs.vgp_verts;
+		CHECK(again == first, "%s: the same again from the kept order (%d)", vgp_scene_name, again);
+		/* animated in place: the same mesh with other positions keeps its order */
+		mg_bump = 0.5f;
+		mg_build(1);
+		vgp_compare_unordered(sc_model, &vs);
+		moved = vs.vgp_verts;
+		CHECK(moved == first, "%s: moved vertices, same triangles: the kept order still holds (%d)", vgp_scene_name, moved);
+		/* another list of the same length: found out by the check, laid out anew */
+		mg_build(77);
+		vgp_compare_unordered(sc_model, &vs);
+		other = vs.vgp_verts;
+		CHECK(other * 10 < list_verts * 6, "%s: triangles in another order: laid out anew (%d vertices)", vgp_scene_name, other);
+		setenv("N72_GLES_VGP_MESH", "0", 1);
+		vgp_compare_unordered(sc_model, &vs);
+		off = vs.vgp_verts;
+		unsetenv("N72_GLES_VGP_MESH");
+		CHECK(off > first, "%s: N72_GLES_VGP_MESH=0: the windows' pairs (%d vertices against %d)", vgp_scene_name, off, first);
 	}
 	/* programs stay loaded, each in a section of its own, until the sections run out */
 	vgp_scene_name = "six kinds of draw";
