@@ -96,7 +96,7 @@ void gl_context_init(struct gl_context *c)
 	/* options */
 	c->opt_hw_cull = env_int("N72_GLES_HW_CULL", 0);
 	c->opt_hw_scissor = env_int("N72_GLES_HW_SCISSOR", 0);
-	c->opt_vp_scissor = env_int("N72_GLES_VP_SCISSOR", 0);
+	c->opt_vp_scissor = env_int("N72_GLES_VP_SCISSOR", 2);
 	c->opt_vgp = env_int("N72_GLES_VGP", 0);
 	c->opt_fast2d = env_int("N72_GLES_FAST2D", 1);
 	c->opt_hw_lines = env_int("N72_GLES_HW_LINES", 0);
@@ -292,19 +292,22 @@ void gl_update_bstate(struct gl_context *c)
 		}
 	}
 	c->scissor_empty = 0;
-	if (c->target && ((c->opt_hw_scissor && c->en_scissor) || c->opt_vp_scissor)) {
+	if (c->target && ((c->opt_hw_scissor && c->en_scissor) || gl_vp_scissor(c))) {
 		/*
 		 * The hardware's scissor (a draw mask): GL's scissor box
-		 * (N72_GLES_HW_SCISSOR=1) and, with N72_GLES_VP_SCISSOR=1, the
-		 * viewport when it does not cover the target: the vertex processor
-		 * clips to the target only, so without the mask such draws are
-		 * clipped on the CPU (gl_vgp_draw). Both work on the hardware
-		 * (tests/vgp_device.c "viewport") and both are off by default: the
-		 * mask is two objects, one of them covering the whole target, and
-		 * every tile of the target then costs the GPU time. Spore draws
-		 * thirty sprites a frame into a 32 x 48 corner of a 512 x 512
-		 * texture; with the mask its frames took 5 ms longer on the GPU,
-		 * for 1 ms less on the CPU.
+		 * (N72_GLES_HW_SCISSOR=1) and the viewport when it does not cover
+		 * the target (N72_GLES_VP_SCISSOR): the vertex processor clips to
+		 * the target only, so without the mask such draws are clipped on
+		 * the CPU (gl_vgp_draw). Both work on the hardware
+		 * (tests/vgp_device.c "viewport"). The mask is two objects, one of
+		 * them covering the whole frame, and every tile of the frame then
+		 * costs the GPU time: Spore draws thirty sprites a frame into a
+		 * 32 x 48 corner of a 512 x 512 texture, and as a frame of the
+		 * whole texture that took 5 ms longer on the GPU for 1 ms less on
+		 * the CPU. So GL's scissor stays on the CPU, and the viewport gets
+		 * the mask where the scene is a frame of its corner only (small
+		 * frames: six tiles in Spore's case; there the game ran 24.3 FPS
+		 * against 21.7, two pairs of runs, with no more GPU time).
 		 */
 		int tw = (int)c->target->width, th = (int)c->target->height;
 		int x0 = 0, y0 = 0, x1 = tw, y1 = th;	/* GL window coordinates */
@@ -315,7 +318,7 @@ void gl_update_bstate(struct gl_context *c)
 			if (c->sc_x + c->sc_w < x1) x1 = c->sc_x + c->sc_w;
 			if (c->sc_y + c->sc_h < y1) y1 = c->sc_y + c->sc_h;
 		}
-		if (c->opt_vp_scissor) {
+		if (gl_vp_scissor(c)) {
 			if (c->vp_x > x0) x0 = c->vp_x;
 			if (c->vp_y > y0) y0 = c->vp_y;
 			if (c->vp_x + c->vp_w < x1) x1 = c->vp_x + c->vp_w;

@@ -223,6 +223,7 @@ struct backend {
 	 * of the target in memory order. 0: anywhere.
 	 */
 	uint32_t ext_w, ext_h;
+	int small_frames;	/* a scene that changes a corner of a texture is submitted as a frame of that corner */
 	/* statistics for demos */
 	uint32_t stat_frames, stat_submits, stat_tris, stat_words, stat_retries;
 	uint32_t stat_ta_us, stat_render_us;
@@ -463,7 +464,8 @@ struct gl_context {
 
 	/* options (env N72_GLES_*) */
 	int opt_hw_cull, opt_hw_scissor, opt_hw_lines, opt_fog_pass, opt_fast2d;
-	int opt_vp_scissor;		/* a viewport that does not cover the target: hardware scissor to it, draws stay on the VGP */
+	int opt_vp_scissor;		/* a viewport that does not cover the target: hardware scissor to it, draws stay on the
+					 * VGP. 0 never, 1 always, 2 where the mask is cheap (gl_vp_scissor) */
 	int scissor_empty;		/* the hardware scissor leaves nothing: draws are dropped (set with bstate) */
 	int opt_vgp;			/* N72_GLES_VGP: hardware transform & lighting where the backend has it */
 	float guard_band;
@@ -519,6 +521,19 @@ void gl_context_destroy(struct gl_context *c);
 void gl_make_none_current(void);
 void gl_update_bstate(struct gl_context *c);
 void gl_viewport_update(struct gl_context *c);
+
+/*
+ * The hardware scissor for a viewport smaller than the target
+ * (N72_GLES_VP_SCISSOR, see gl_update_bstate): by default where the scene is
+ * submitted as a frame of the viewport's corner, so the mask covers a few
+ * tiles and not the whole target.
+ */
+static inline int gl_vp_scissor(const struct gl_context *c)
+{
+	return c->opt_vp_scissor == 1 ||
+	       (c->opt_vp_scissor == 2 && c->be && c->be->small_frames && c->target && c->target->ext &&
+		!c->target->depth_cpu);
+}
 int gl_begin_frame(struct gl_context *c);	/* opens a backend frame on c->target */
 void gl_end_frame(struct gl_context *c, int wait);
 

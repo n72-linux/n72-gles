@@ -2094,6 +2094,7 @@ struct backend *be_mbx_create(int fd)
 	}
 	m->opt_depth_load = env_int("N72_GLES_DEPTH_LOAD", 0);
 	m->opt_small_frames = env_int("N72_GLES_SMALL_FRAMES", 1);
+	m->b.small_frames = m->opt_small_frames;
 	m->opt_no_depth_clear = env_int("N72_GLES_NO_DEPTH_CLEAR", 0);
 	m->opt_taflags = (uint32_t)env_int("N72_GLES_TAFLAGS", 0);
 	m->opt_combine0 = getenv("N72_GLES_COMBINE0") ? strtol(getenv("N72_GLES_COMBINE0"), NULL, 0) : -1;

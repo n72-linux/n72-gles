@@ -2568,6 +2568,37 @@ static void test_vgp(void)
 		CHECK(vs.pass_prims >= 2, "viewport smaller than the target, scissored: the mask's two rectangles are there (%d passthrough primitives)",
 		      vs.pass_prims);
 	}
+	/* by default: the same in a texture, whose scene is a frame of the viewport's corner; not in a window (above) */
+	{
+		GLuint fb, tex;
+
+		setenv("N72_GLES_VGP", "1", 1);
+		setup(1);
+		glGenTextures(1, &tex);
+		glBindTexture(GL_TEXTURE_2D, tex);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		glBindTexture(GL_TEXTURE_2D, 0);
+		glGenFramebuffersOES(1, &fb);
+		glBindFramebufferOES(GL_FRAMEBUFFER_OES, fb);
+		glFramebufferTexture2DOES(GL_FRAMEBUFFER_OES, GL_COLOR_ATTACHMENT0_OES, GL_TEXTURE_2D, tex, 0);
+		host_ta_log_count = 0;
+		vgp_camera();
+		glViewport(0, 0, 20, 30);
+		glDrawElements(GL_TRIANGLES, vg_nidx, GL_UNSIGNED_SHORT, vg_idx);
+		glFinish();
+		ta_walk(&vs);
+		CHECK(!vs.parse_error && vs.vgp_prims == 1 && vs.pass_prims >= 2,
+		      "viewport smaller than a texture target: on the VGP behind the mask by default (%d VGP, %d passthrough primitives)",
+		      vs.vgp_prims, vs.pass_prims);
+		CHECK(host_ta_last.width == 32 && host_ta_last.height == 32, "... as a frame of the corner (%u x %u)",
+		      host_ta_last.width, host_ta_last.height);
+		glBindFramebufferOES(GL_FRAMEBUFFER_OES, 0);
+		glDeleteFramebuffersOES(1, &fb);
+		glDeleteTextures(1, &tex);
+		glDisableClientState(GL_VERTEX_ARRAY);
+		teardown();
+		setenv("N72_GLES_VGP", "0", 1);
+	}
 	/* programs stay loaded, each in a section of its own, until the sections run out */
 	vgp_scene_name = "six kinds of draw";
 	vgp_compare(sc_program_kinds, &vs, 1);

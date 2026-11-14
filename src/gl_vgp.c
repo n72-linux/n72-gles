@@ -132,7 +132,7 @@ int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 	if (c->shade_model != GL_SMOOTH && (lit || ca->enabled))
 		CPU(R_FLAT);
 	/* the hardware clips to the target, GL to the viewport (N72_GLES_VP_SCISSOR: the scissor mask does that) */
-	if (!c->opt_vp_scissor && (c->vp_x > 0 || c->vp_y > 0 || c->vp_x + c->vp_w < (int)c->target->width ||
+	if (!gl_vp_scissor(c) && (c->vp_x > 0 || c->vp_y > 0 || c->vp_x + c->vp_w < (int)c->target->width ||
 				   c->vp_y + c->vp_h < (int)c->target->height))
 		CPU(R_VIEWPORT);
 	if (c->en_cull && c->cull_face == GL_FRONT_AND_BACK)
