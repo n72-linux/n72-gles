@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * n72-gles on the device: hardware transform & lighting (N72_GLES_VGP=1)
+ * n72-gles on the device: hardware transform & lighting (default on)
  * against the CPU path, offscreen (EGL pbuffer, nothing shown).
  *
  * Every scene is rendered by two contexts, one with the CPU transforming,
@@ -280,6 +280,57 @@ static void draw_kinds(void)
 }
 
 /* a viewport inside the target, the sphere larger than it: clipped by the scissor mask on the VGP path */
+/*
+ * The sphere as games send a model: a plain triangle list without indices,
+ * the triangles in no particular order (every vertex repeated in each
+ * triangle that uses it). The VGP path sends it as long strips from an
+ * order it keeps per mesh (be_mbx.c tl_mesh_get); the picture must be the
+ * CPU path's. Drawn twice: the second draw uses the kept order.
+ */
+static struct vert *mverts;
+
+static void draw_model(void)
+{
+	int k;
+
+	if (!mverts) {
+		int ntri = nidx / 3, i, *order = malloc((size_t)ntri * sizeof(int));
+		unsigned seed = 99;
+
+		mverts = malloc((size_t)nidx * sizeof(*mverts));
+		for (i = 0; i < ntri; i++)
+			order[i] = i;
+		for (i = ntri - 1; i > 0; i--) {
+			int j, t;
+
+			seed = seed * 1664525u + 1013904223u;
+			j = (int)((seed >> 8) % (unsigned)(i + 1));
+			t = order[i]; order[i] = order[j]; order[j] = t;
+		}
+		for (i = 0; i < ntri; i++)
+			for (k = 0; k < 3; k++)
+				mverts[i * 3 + k] = verts[idx[order[i] * 3 + k]];
+		free(order);
+	}
+	glVertexPointer(3, GL_FLOAT, sizeof(struct vert), mverts[0].p);
+	glNormalPointer(GL_FLOAT, sizeof(struct vert), mverts[0].n);
+	glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(struct vert), mverts[0].c);
+	glTexCoordPointer(2, GL_FLOAT, sizeof(struct vert), mverts[0].t);
+	for (k = 0; k < 2; k++) {
+		if (k) {
+			glPushMatrix();
+			glTranslatef(0.4f, 0.3f, -0.5f);
+		}
+		glDrawArrays(GL_TRIANGLES, 0, nidx);
+		if (k)
+			glPopMatrix();
+	}
+	glVertexPointer(3, GL_FLOAT, sizeof(struct vert), verts[0].p);
+	glNormalPointer(GL_FLOAT, sizeof(struct vert), verts[0].n);
+	glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(struct vert), verts[0].c);
+	glTexCoordPointer(2, GL_FLOAT, sizeof(struct vert), verts[0].t);
+}
+
 static void su_viewport(void)
 {
 	camera(3.2f);
@@ -308,6 +359,8 @@ static const struct scene {
 	{ "mixed", su_unlit, draw_mixed, 1500 },
 	{ "kinds", su_unlit, draw_kinds, 3000 },
 	{ "viewport", su_viewport, draw_mesh, 1500 },
+	{ "model", su_lit_tex, draw_model, 4000 },
+	{ "model_unlit", su_unlit, draw_model, 600 },
 };
 
 struct result {
