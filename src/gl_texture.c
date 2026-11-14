@@ -79,6 +79,7 @@ static void tex_release_store(struct gl_context *c, struct gl_texture *t)
 	t->complete = 0;
 	t->has_alpha = 0;
 	t->rt = 0;		/* re-laid-out again if it is still attached (gl_tex_make_rt) */
+	t->ext.valid = 0;
 	t->linear = 0;
 }
 
@@ -168,6 +169,7 @@ static void tex_before_modify(struct gl_context *c, struct gl_texture *t)
 		c->be->ops->flush(c->be);
 	}
 	tex_sync(c, t);
+	t->ext.valid = 0;	/* (as a render target: no longer what the scenes left) */
 }
 
 /* The texture of unit 0 is about to be used: push pending CPU writes. */
@@ -808,6 +810,7 @@ GL_API void GL_APIENTRY glTexImage2D(GLenum target, GLint level, GLint internalf
 			for (i = 0; i + 1 < t->levels; i++)
 				gen_mip_level(c, t, i);
 		t->dirty = 1;
+		t->ext.valid = 0;
 		tex_check_complete(t);
 		c->state_dirty = 1;
 		if (realloced)
@@ -824,6 +827,7 @@ GL_API void GL_APIENTRY glTexImage2D(GLenum target, GLint level, GLint internalf
 	if (pixels)
 		store_rect(c, t, level, 0, 0, w, h, format, type, pixels);
 	t->dirty = 1;
+	t->ext.valid = 0;
 	tex_check_complete(t);
 }
 
@@ -861,6 +865,7 @@ GL_API void GL_APIENTRY glTexSubImage2D(GLenum target, GLint level, GLint x, GLi
 			gen_mip_level(c, t, i);
 	}
 	t->dirty = 1;
+	t->ext.valid = 0;
 }
 
 GL_API void GL_APIENTRY glCompressedTexImage2D(GLenum target, GLint level, GLenum ifmt, GLsizei w,
@@ -887,6 +892,7 @@ void gl_tex_generate_mipmap(struct gl_context *c, struct gl_texture *t)
 	for (i = 0; i + 1 < t->levels; i++)
 		gen_mip_level(c, t, i);
 	t->dirty = 1;
+	t->ext.valid = 0;
 	c->state_dirty = 1;
 }
 
@@ -935,6 +941,7 @@ int gl_tex_make_rt(struct gl_context *c, struct gl_texture *t)
 	free(keep);
 	t->texclass = oldclass == BE_TEXCLASS_RGB || oldclass == BE_TEXCLASS_L ? BE_TEXCLASS_RGB : BE_TEXCLASS_RGBA;
 	t->dirty = 1;
+	t->ext.valid = 0;
 	tex_check_complete(t);
 	c->state_dirty = 1;
 	return 0;
@@ -981,6 +988,7 @@ static int gl_tex_make_linear(struct gl_context *c, struct gl_texture *t)
 		       keep + (size_t)y * t->sw * bpp, (size_t)t->sw * bpp);
 	free(keep);
 	t->dirty = 1;
+	t->ext.valid = 0;
 	c->state_dirty = 1;
 	return 0;
 }

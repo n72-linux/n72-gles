@@ -270,6 +270,27 @@ void gl_update_bstate(struct gl_context *c)
 
 		s->flags |= cull_cw ? BE_CULL_CW : BE_CULL_CCW;
 	}
+	if (c->target && c->be) {
+		/* where draws can land (be->ext_w/h): the viewport, and the scissor box inside it */
+		int tw = (int)c->target->width, th = (int)c->target->height;
+		int x1 = c->vp_x + c->vp_w, gy0 = c->vp_y, gy1 = c->vp_y + c->vp_h, y1;
+
+		if (c->en_scissor) {
+			if (c->sc_x + c->sc_w < x1) x1 = c->sc_x + c->sc_w;
+			if (c->sc_y > gy0) gy0 = c->sc_y;
+			if (c->sc_y + c->sc_h < gy1) gy1 = c->sc_y + c->sc_h;
+		}
+		uint32_t ew, eh;
+
+		y1 = c->target->y_up ? gy1 : th - gy0;
+		ew = x1 < 1 ? 1 : x1 > tw ? (uint32_t)tw : (uint32_t)x1;
+		eh = y1 < 1 ? 1 : y1 > th ? (uint32_t)th : (uint32_t)y1;
+		if (ew != c->be->ext_w || eh != c->be->ext_h) {
+			gl_draw_flush_out(c);	/* triangles still held back were clipped to the old box */
+			c->be->ext_w = ew;
+			c->be->ext_h = eh;
+		}
+	}
 	c->scissor_empty = 0;
 	if (c->target && ((c->opt_hw_scissor && c->en_scissor) || c->opt_vp_scissor)) {
 		/*

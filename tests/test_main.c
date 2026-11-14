@@ -884,6 +884,138 @@ static void test_ta_stream(void)
 	CHECK(k > 0 && host_ta_words[k + 1] == (4u << 29 | 5u << 26 | 0x2000000 | 0x600000 | 0x2000 | 7u << 9 | 0x80),
 	      "translucent ISP with depth forced off: %08x", k > 0 ? host_ta_words[k + 1] : 0);
 	be->ops->destroy(be);
+
+	/* small frames: a scene in a corner of a texture is a frame of that corner */
+	setenv("N72_GLES_BLEND_SCENE", "none", 1);
+	{
+		struct be_extent ext = { 0, 0, 0, 0 };
+		int n0;
+
+#define SMALL_SCENE(clear_abgr, do_clear, ew, eh) do { \
+		be->ops->begin(be, &t); \
+		if (do_clear) \
+			be->ops->clear(be, GL_COLOR_BUFFER_BIT, clear_abgr, 1.f, 0, 0, 512, 512); \
+		be->ext_w = ew; be->ext_h = eh; \
+		be->ops->state(be, &s); \
+		be->ops->draw(be, BE_TRIANGLES, v, 3, 0); \
+		be->ops->end(be); \
+	} while (0)
+#define FRAME_IS(w, h, fl, what) \
+		CHECK(host_ta_last.width == (w) && host_ta_last.height == (h) && host_ta_last.flags == (fl) && \
+		      host_ta_last.stride == 2048 && host_ta_last.dst_gpu == 0x400000, \
+		      what ": %u x %u, flags %#x", host_ta_last.width, host_ta_last.height, host_ta_last.flags)
+
+		be = be_mbx_create(1000);
+		memset(&t, 0, sizeof(t));
+		t.width = 512; t.height = 512; t.stride = 2048; t.gpu = 0x400000; t.y_up = 1;
+		t.ext = &ext;
+		memset(&s, 0, sizeof(s));
+		s.flags = BE_COLOR_WRITE | BE_SMOOTH;
+		s.depth_func = 7; s.blend_src = 1;
+
+		SMALL_SCENE(0xff000000, 1, 32, 48);
+		FRAME_IS(512, 512, MBX_TA_DISCARD, "first clear of a texture: all of it");
+		CHECK(ext.valid && ext.w == 32 && ext.h == 48 && ext.abgr == 0xff000000, "extent after it: %u x %u", ext.w, ext.h);
+		SMALL_SCENE(0xff000000, 1, 32, 48);
+		FRAME_IS(32, 48, MBX_TA_DISCARD, "the same clear and corner again: the corner only");
+		SMALL_SCENE(0xff000000, 1, 100, 20);
+		FRAME_IS(112, 48, MBX_TA_DISCARD, "another corner: both, in whole tiles");
+		CHECK(ext.valid && ext.w == 100 && ext.h == 20, "extent after it: %u x %u", ext.w, ext.h);
+		SMALL_SCENE(0, 0, 40, 40);
+		FRAME_IS(48, 48, 0, "no clear: what the draws can reach, old contents loaded");
+		CHECK(ext.valid && ext.w == 100 && ext.h == 40, "extent grows by what it drew to: %u x %u", ext.w, ext.h);
+		SMALL_SCENE(0xff000000, 1, 8, 8);
+		FRAME_IS(112, 48, MBX_TA_DISCARD, "clear again: everything drawn to since the last one");
+		SMALL_SCENE(0xff0000ff, 1, 8, 8);
+		FRAME_IS(512, 512, MBX_TA_DISCARD, "a clear to another colour: all of the texture");
+		SMALL_SCENE(0xff0000ff, 1, 8, 8);
+		FRAME_IS(16, 16, MBX_TA_DISCARD, "then the corner");
+		ext.valid = 0;			/* (the texture was written otherwise) */
+		SMALL_SCENE(0xff0000ff, 1, 8, 8);
+		FRAME_IS(512, 512, MBX_TA_DISCARD, "contents no longer known: all of the texture");
+
+		/* a clear of part of the target, a full clear later in the scene, wide points */
+		be->ops->begin(be, &t);
+		be->ops->clear(be, GL_COLOR_BUFFER_BIT, 0xff00ff00, 1.f, 64, 100, 10, 30);
+		be->ops->end(be);
+		FRAME_IS(80, 144, 0, "a clear of a box: the box");
+		CHECK(ext.valid && ext.w == 74 && ext.h == 130, "extent after it: %u x %u", ext.w, ext.h);
+		be->ops->begin(be, &t);
+		be->ext_w = 8; be->ext_h = 8;
+		be->ops->state(be, &s);
+		be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
+		be->ops->clear(be, GL_COLOR_BUFFER_BIT, 0xff0000ff, 1.f, 0, 0, 512, 512);
+		be->ops->end(be);
+		FRAME_IS(512, 512, 0, "a full clear after a draw: all of the texture");
+		CHECK(ext.valid && ext.w == 512 && ext.h == 512, "extent after it: everything (%u x %u)", ext.w, ext.h);
+		SMALL_SCENE(0xff0000ff, 1, 8, 8);
+		SMALL_SCENE(0xff0000ff, 1, 8, 8);
+		FRAME_IS(16, 16, MBX_TA_DISCARD, "(back to a corner)");
+		be->ops->begin(be, &t);
+		be->ext_w = 8; be->ext_h = 8;
+		be->ops->state(be, &s);
+		be->ops->draw(be, BE_POINTS, v, 1, 4.f);
+		be->ops->end(be);
+		FRAME_IS(512, 512, 0, "points: all of the texture");
+		be->ops->begin(be, &t);
+		be->ext_w = 0; be->ext_h = 0;
+		be->ops->state(be, &s);
+		be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
+		be->ops->end(be);
+		FRAME_IS(512, 512, 0, "a front end that does not say where draws land: all of it");
+
+		/* two scenes in a frame: each its own size (no depth buffer) */
+		SMALL_SCENE(0xff0000ff, 1, 8, 8);
+		n0 = host_ta_submits;
+		be->ops->begin(be, &t);
+		be->ops->clear(be, GL_COLOR_BUFFER_BIT, 0xff0000ff, 1.f, 0, 0, 512, 512);
+		be->ext_w = 20; be->ext_h = 8;
+		be->ops->state(be, &s);
+		be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
+		be->ops->flush(be);
+		FRAME_IS(32, 16, MBX_TA_DISCARD, "first scene of two");
+		be->ext_w = 8; be->ext_h = 40;
+		be->ops->state(be, &s);
+		be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
+		be->ops->end(be);
+		FRAME_IS(16, 48, 0, "second scene of two");
+		CHECK(host_ta_submits == n0 + 2 && ext.valid && ext.w == 20 && ext.h == 40, "extent after both: %u x %u", ext.w, ext.h);
+
+		/* with a depth buffer (laid out by the frame's tiles): only a frame of one scene */
+		t.depth_gpu = 0x900000; t.depth_cpu = (void *)1;
+		SMALL_SCENE(0xff0000ff, 1, 8, 8);
+		SMALL_SCENE(0xff0000ff, 1, 8, 8);
+		FRAME_IS(16, 16, MBX_TA_DISCARD | MBX_TA_DEPTH, "depth buffer, one scene: small");
+		be->ops->begin(be, &t);
+		be->ops->clear(be, GL_COLOR_BUFFER_BIT, 0xff0000ff, 1.f, 0, 0, 512, 512);
+		be->ext_w = 8; be->ext_h = 8;
+		be->ops->state(be, &s);
+		be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
+		be->ops->flush(be);
+		FRAME_IS(512, 512, MBX_TA_DISCARD | MBX_TA_DEPTH, "depth buffer, first scene of two: all of it");
+		be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
+		be->ops->end(be);
+		FRAME_IS(512, 512, MBX_TA_DEPTH | MBX_TA_DEPTH_LOAD, "depth buffer, second scene of two: all of it");
+		CHECK(ext.valid && ext.w == 8 && ext.h == 8, "the extent is kept all the same: %u x %u", ext.w, ext.h);
+		t.depth_gpu = 0; t.depth_cpu = NULL;
+
+		/* a target without the record (a window), and the switch */
+		t.ext = NULL;
+		SMALL_SCENE(0xff0000ff, 1, 8, 8);
+		FRAME_IS(512, 512, MBX_TA_DISCARD, "no extent record: all of the target");
+		be->ops->destroy(be);
+		setenv("N72_GLES_SMALL_FRAMES", "0", 1);
+		be = be_mbx_create(1000);
+		t.ext = &ext;
+		ext.valid = 0;
+		SMALL_SCENE(0xff0000ff, 1, 8, 8);
+		SMALL_SCENE(0xff0000ff, 1, 8, 8);
+		FRAME_IS(512, 512, MBX_TA_DISCARD, "N72_GLES_SMALL_FRAMES=0: all of the target");
+		unsetenv("N72_GLES_SMALL_FRAMES");
+		be->ops->destroy(be);
+#undef SMALL_SCENE
+#undef FRAME_IS
+	}
 	unsetenv("N72_GLES_BLEND_SCENE");
 	unsetenv("N72_GLES_TWIDDLE");
 }
@@ -1107,7 +1239,40 @@ static void test_fbo(void)
 	glClear(GL_COLOR_BUFFER_BIT);
 	glColor4f(1, 1, 1, 1);
 	draw_quad(0, 0, 8, 8, 0);		/* white bottom-left quarter */
+	{
+		/* what the backend is told about where draws land (small frames) */
+		struct backend *be = gl_cur->be;
+		struct be_extent *e = gl_cur->target->ext;
+		uint8_t texel[4] = { 255, 255, 255, 255 };
+
+		CHECK(e != NULL, "a texture target carries its extent record");
+		CHECK(be->ext_w == 16 && be->ext_h == 16, "draw extent: the viewport (%u x %u)", be->ext_w, be->ext_h);
+		glViewport(0, 0, 8, 4);
+		draw_quad(0, 0, 2, 2, 0);
+		CHECK(be->ext_w == 8 && be->ext_h == 4, "draw extent: a smaller viewport, rows as stored (%u x %u)", be->ext_w, be->ext_h);
+		glEnable(GL_SCISSOR_TEST);
+		glScissor(2, 1, 3, 2);
+		draw_quad(0, 0, 2, 2, 0);
+		CHECK(be->ext_w == 5 && be->ext_h == 3, "draw extent: the scissor box inside it (%u x %u)", be->ext_w, be->ext_h);
+		glDisable(GL_SCISSOR_TEST);
+		glViewport(-4, -4, 100, 100);
+		draw_quad(0, 0, 0.1f, 0.1f, 0);
+		CHECK(be->ext_w == 16 && be->ext_h == 16, "draw extent: never past the target (%u x %u)", be->ext_w, be->ext_h);
+		glViewport(0, 0, 16, 16);
+		if (e) {
+			e->valid = 1;
+			glBindTexture(GL_TEXTURE_2D, tex2);
+			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, texel);
+			CHECK(!e->valid, "an upload into the texture ends what is known about its contents");
+			glBindTexture(GL_TEXTURE_2D, 0);
+		}
+	}
 	glBindFramebufferOES(GL_FRAMEBUFFER_OES, 0);
+	glViewport(0, 0, 16, 16);
+	draw_quad(0, 0, 0.5f, 0.5f, 0);		/* (grey on grey? no: the window's corner, drawn over below) */
+	CHECK(gl_cur->target && !gl_cur->target->ext, "the window has no extent record");
+	CHECK(gl_cur->be->ext_w == 16 && gl_cur->be->ext_h == (uint32_t)H, "draw extent in a window: rows from the top (%u x %u)",
+	      gl_cur->be->ext_w, gl_cur->be->ext_h);
 	glViewport(0, 0, W, H);
 	ortho_pixels();
 	glBindTexture(GL_TEXTURE_2D, tex2);
@@ -1609,7 +1774,11 @@ static void test_uploads_mbx(void)
 		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 224, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, frame);
 		CHECK(host_waits == w0 + 1, "... once");
 
-		/* frame 2 draws `tex`, frame 3 draws `other`: when 3 is in flight, 2 is complete */
+		/*
+		 * Frame 2 draws `tex`, frame 3 draws `other`. The kernel queues
+		 * frames (three of them): with 3 submitted, 2 may not even have
+		 * been tiled yet, so `tex` still waits.
+		 */
 		glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
 		eglSwapBuffers(dpy, surf);
 		glBindTexture(GL_TEXTURE_2D, other);
@@ -1618,7 +1787,21 @@ static void test_uploads_mbx(void)
 		w0 = host_waits;
 		glBindTexture(GL_TEXTURE_2D, tex);
 		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 224, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, frame);
-		CHECK(host_waits == w0, "a texture last drawn by an earlier, finished frame: no wait");
+		CHECK(host_waits == w0 + 1, "a texture drawn by a frame that may still be queued: wait (%d)", host_waits - w0);
+		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 224, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, frame);
+		CHECK(host_waits == w0 + 1, "... once: nothing is pending after it");
+		/* drawn again, then eight frames with the other texture: its frame has left any queue */
+		glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+		eglSwapBuffers(dpy, surf);
+		glBindTexture(GL_TEXTURE_2D, other);
+		for (i = 0; i < 8; i++) {
+			glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+			eglSwapBuffers(dpy, surf);
+		}
+		w0 = host_waits;
+		glBindTexture(GL_TEXTURE_2D, tex);
+		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 224, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, frame);
+		CHECK(host_waits == w0, "a texture last drawn eight frames ago: no wait (%d)", host_waits - w0);
 		glDeleteTextures(1, &tex);
 		CHECK(host_waits == w0, "... nor to delete it");
 		glBindTexture(GL_TEXTURE_2D, other);

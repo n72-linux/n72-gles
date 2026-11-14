@@ -131,6 +131,16 @@ struct mbx_backend {
 	int submitted;		/* scenes already rendered for this frame (later ones load the buffers) */
 	int drew;		/* something after the preamble */
 	int full_clear_first;	/* the first thing in the scene is a full colour clear */
+	/*
+	 * Small frames (N72_GLES_SMALL_FRAMES, mbx_be_flush): what the scene can
+	 * have changed is [0, bb_w) x [0, bb_h) of the target, apart from a full
+	 * colour clear it opened with (clear_first, to clear_abgr).
+	 */
+	uint32_t bb_w, bb_h;
+	int clear_first;
+	uint32_t clear_abgr;
+	int ending;		/* the flush is end()'s: the frame's last scene */
+	int opt_small_frames;
 	uint32_t block_tris;	/* triangles in the open list block */
 	/* last emitted state */
 	uint32_t last_isp, last_tsp, last_fmt, last_tex[6], last_hdr;
@@ -274,6 +284,8 @@ static void preamble(struct mbx_backend *m)
 	m->block_strip = 0;
 	m->sc_sent = 0;
 	m->full_clear_first = 0;
+	m->bb_w = m->bb_h = 0;
+	m->clear_first = 0;
 	m->vp_sent = 0;
 	/* nothing is known about the vertex processor's program and constants in a new scene */
 	memset(m->tl_slot, 0, sizeof(m->tl_slot));
@@ -362,6 +374,30 @@ static void mask_rect(struct mbx_backend *m, int enable, float x, float y, float
 	}
 	put(m, 3);
 	m->have_state = 0;	/* the mask's state block replaced ours */
+}
+
+/* Small frames: the scene changes pixels in [0, w) x [0, h) ... */
+static inline void bb_add(struct mbx_backend *m, uint32_t w, uint32_t h)
+{
+	if (w > m->bb_w)
+		m->bb_w = w;
+	if (h > m->bb_h)
+		m->bb_h = h;
+}
+
+/* ... or anywhere */
+static inline void bb_all(struct mbx_backend *m)
+{
+	m->bb_w = m->bb_h = ~0u;
+}
+
+/* triangles the front end clipped to its viewport and scissor box */
+static inline void bb_draw(struct mbx_backend *m)
+{
+	if (!m->b.ext_w || m->dest_unit >= 0)
+		bb_all(m);
+	else
+		bb_add(m, m->b.ext_w, m->b.ext_h);
 }
 
 static void apply_scissor(struct mbx_backend *m, const struct be_state *s)
@@ -455,7 +491,16 @@ static void mbx_tex_free(struct backend *b, struct gl_texture *t)
  */
 static int async_fd = -1;
 static uint32_t async_seq;	/* the job still rendering, 0: none */
-static uint32_t async_frame;	/* ... and the frame (backend.frame_id) it belongs to */
+/*
+ * The frames (backend.frame_id) of the last submissions: the kernel queues
+ * asynchronous frames (apple-mbx: MBX_TA_QUEUE, three of them) and a
+ * submission waits for a free slot, so a frame submitted longer ago than
+ * that is complete; twice as many are remembered here, to be on the safe
+ * side of a kernel with a longer queue. 0: none.
+ */
+#define ASYNC_FRAMES	8
+static uint32_t async_frames[ASYNC_FRAMES];
+static unsigned async_frames_at;
 static int async_off;		/* the kernel has no MBX_TA_ASYNC */
 static int fence_off;		/* ... or no MBX_TA_FENCE */
 static uint32_t async_fenced_gpu;	/* the running job's target, fenced for the display (0: not) */
@@ -472,6 +517,7 @@ static void mbx_gpu_sync(void)
 		fprintf(stderr, "be_mbx: waiting for frame %u failed: %s\n", async_seq, strerror(errno));
 	async_seq = 0;
 	async_fenced_gpu = 0;
+	memset(async_frames, 0, sizeof(async_frames));
 }
 
 /*
@@ -488,19 +534,29 @@ static uint32_t next_frame_id(void)
 }
 
 /*
- * The CPU is about to write or free a texture's store. Only the frame that
- * is still rendering can be reading it, and the kernel finishes a job before
- * it starts the next (apple-mbx.h: "At most one job runs at a time; the next
- * GPU call waits for it"), so that is the last one submitted: every earlier
- * frame is complete. A texture that frame did not use needs no wait.
- * Render-target textures are also written by the GPU (as a frame's target,
- * by 2D copies): those wait for whatever is running.
+ * The CPU is about to write or free a texture's store. Only frames the
+ * kernel has not finished can still read it: those are among the last few
+ * submitted (async_frames: queued ones have not even been tiled yet). A
+ * texture none of them used needs no wait. Render-target textures are also
+ * written by the GPU (as a frame's target, by 2D copies): those wait for
+ * whatever is queued or running.
  */
 static void mbx_tex_sync(struct backend *b, struct gl_texture *t)
 {
+	unsigned i;
+
 	(void)b;
-	if (async_seq && (t->rt || t->used_frame == async_frame))
+	if (!async_seq)
+		return;
+	if (t->rt) {
 		mbx_gpu_sync();
+		return;
+	}
+	for (i = 0; i < ASYNC_FRAMES; i++)
+		if (async_frames[i] && async_frames[i] == t->used_frame) {
+			mbx_gpu_sync();
+			return;
+		}
 }
 
 /*
@@ -792,6 +848,10 @@ static void mbx_draw(struct backend *b, enum be_prim prim, const struct be_verte
 	if (!b->frame_open)
 		return;
 	m->drew = 1;
+	if (prim == BE_TRIANGLES)
+		bb_draw(m);
+	else
+		bb_all(m);	/* wide lines and points reach past the box their centres are clipped to */
 	if (prim == BE_TRIANGLES && m->opt_state_stats) {
 		/* screen area of this draw, for the state statistics */
 		double area = 0;
@@ -1556,6 +1616,7 @@ static int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 		if (tl_setup(m, tl, key, tex_plain, fmt))
 			return drawn ? 0 : -1;
 		m->drew = 1;
+		bb_draw(m);
 		put(m, hdr);
 		put(m, vgp_enables(1u << m->tl_cur_slot, 0));
 		w = &m->words[m->nwords];
@@ -1638,6 +1699,29 @@ static int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 					src[0].words > 2 ? (double)p[2] : 0.);
 			}
 			fprintf(stderr, "\n");
+			if (getenv("N72_GLES_DUMP_BIG")) {
+				/* the whole arrays, for looking at the mesh offline: count, attributes, then per
+				 * attribute its element size and count elements */
+				char name[256];
+				FILE *f;
+
+				snprintf(name, sizeof(name), "%s/big_%d_%d.bin", getenv("N72_GLES_DUMP_BIG"), count, left);
+				f = fopen(name, "wb");
+				if (f) {
+					uint32_t hdr2[2] = { (uint32_t)count, (uint32_t)nattr };
+					int a;
+
+					fwrite(hdr2, 4, 2, f);
+					for (a = 0; a < nattr; a++) {
+						uint32_t bytes = src[a].words * 4;
+
+						fwrite(&bytes, 4, 1, f);
+						for (i = 0; i < count; i++)
+							fwrite(src[a].ptr + (uint32_t)(tl->first + i) * src[a].stride, 1, bytes, f);
+					}
+					fclose(f);
+				}
+			}
 		}
 	}
 	return 0;
@@ -1667,6 +1751,16 @@ static void mbx_clear(struct backend *b, uint32_t mask, uint32_t abgr, float dep
 	}
 	if (!m->drew && (mask & GL_COLOR_BUFFER_BIT) && !(mask & BE_CLEAR_MASKED) && full && !m->submitted)
 		m->full_clear_first = 1;
+	if (mask & GL_COLOR_BUFFER_BIT) {
+		if (!m->drew && !(mask & BE_CLEAR_MASKED) && full) {
+			m->clear_first = 1;
+			m->clear_abgr = abgr;
+		} else if (full) {
+			bb_all(m);
+		} else {
+			bb_add(m, (uint32_t)(x + w), (uint32_t)(y + h));
+		}
+	}
 	m->drew = 1;
 	end_block(m);
 	reserve(m, 48);
@@ -1757,6 +1851,41 @@ static int mbx_be_flush(struct backend *b)
 	fr.dst_gpu = t->gpu;
 	fr.width = t->width;
 	fr.height = t->height;
+	if (t->ext) {
+		/*
+		 * A scene that changes a corner of a texture only (Spore: thirty
+		 * sprites a frame in 32 x 48 pixels of a 512 x 512 one, after a
+		 * clear of all of it) is rendered as a frame of that size: the
+		 * hardware then sets up and renders 6 tiles instead of 1024. The
+		 * clear is left to the pixels that may not hold its colour yet:
+		 * those the scenes since the last such clear could draw to
+		 * (t->ext). Whole 16-pixel tiles, as the hardware writes them.
+		 *
+		 * The depth buffer is laid out by the frame's tiles, so a scene
+		 * that loads it must have the size of the one that stored it: with
+		 * a depth buffer only a frame of one scene is made smaller.
+		 */
+		const struct be_extent *e = t->ext;
+		uint32_t bw = m->bb_w < t->width ? m->bb_w : t->width, bh = m->bb_h < t->height ? m->bb_h : t->height;
+		uint32_t nw = bw, nh = bh;
+
+		if (m->clear_first) {
+			if (e->valid && e->abgr == m->clear_abgr) {
+				if (e->w > nw) nw = e->w;
+				if (e->h > nh) nh = e->h;
+			} else {
+				nw = t->width;
+				nh = t->height;
+			}
+		}
+		if (m->opt_small_frames &&
+		    (!t->depth_gpu || (m->ending && !m->submitted && !m->opt_depth_load))) {
+			nw = (nw + 15) & ~15u;
+			nh = (nh + 15) & ~15u;
+			fr.width = !nw ? 16 : nw < t->width ? nw : t->width;
+			fr.height = !nh ? 16 : nh < t->height ? nh : t->height;
+		}
+	}
 	fr.stride = t->stride;
 	fr.timeout_ms = m->timeout_ms;
 	if (t->depth_gpu && !(m->blend_scene && m->opt_blend_scene == 2)) {
@@ -1775,8 +1904,8 @@ static int mbx_be_flush(struct backend *b)
 	if (m->opt_verbose) {
 		uint32_t i;
 
-		fprintf(stderr, "be_mbx: scene %u words, target %ux%u stride %u at %08x, depth %08x, flags %#x\n",
-			m->nwords, t->width, t->height, t->stride, t->gpu, fr.depth_gpu, fr.flags);
+		fprintf(stderr, "be_mbx: scene %u words, target %ux%u (frame %ux%u) stride %u at %08x, depth %08x, flags %#x\n",
+			m->nwords, t->width, t->height, fr.width, fr.height, t->stride, t->gpu, fr.depth_gpu, fr.flags);
 		if (m->opt_verbose > 1)
 			for (i = 0; i < m->nwords; i++)
 				fprintf(stderr, "  ta[%4u] = %08x\n", i, m->words[i]);
@@ -1833,10 +1962,33 @@ static int mbx_be_flush(struct backend *b)
 			(unsigned)(t_sub - m->t_scene));
 	if (!ret)
 		t->undefined = 0;
+	if (t->ext) {
+		struct be_extent *e = t->ext;
+
+		if (ret) {
+			e->valid = 0;
+		} else if (m->clear_first) {
+			/* all of the frame has the clear's colour but what was drawn after it */
+			e->valid = 1;
+			e->abgr = m->clear_abgr;
+			e->w = m->bb_w < t->width ? m->bb_w : t->width;
+			e->h = m->bb_h < t->height ? m->bb_h : t->height;
+		} else if (e->valid) {
+			/* what it drew to; all of its tiles when it did not load the old contents */
+			uint32_t gw = m->bb_w < t->width ? m->bb_w : t->width, gh = m->bb_h < t->height ? m->bb_h : t->height;
+
+			if (fr.flags & MBX_TA_DISCARD) {
+				gw = fr.width;
+				gh = fr.height;
+			}
+			if (gw > e->w) e->w = gw;
+			if (gh > e->h) e->h = gh;
+		}
+	}
 	if (!ret && (fr.flags & MBX_TA_ASYNC)) {
 		async_fd = m->fd;
 		async_seq = fr.render_us;	/* seq */
-		async_frame = b->frame_id;
+		async_frames[async_frames_at++ % ASYNC_FRAMES] = b->frame_id;
 		async_fenced_gpu = (fr.status & MBX_TA_STATUS_FENCED) ? fr.dst_gpu : 0;
 	}
 	m->submitted++;
@@ -1860,7 +2012,11 @@ static int mbx_finish(struct backend *b)
 
 static void mbx_end(struct backend *b)
 {
+	struct mbx_backend *m = (struct mbx_backend *)b;
+
+	m->ending = 1;
 	mbx_be_flush(b);
+	m->ending = 0;
 	b->frame_open = 0;
 	b->target = NULL;
 	b->frame_id = next_frame_id();
@@ -1937,6 +2093,7 @@ struct backend *be_mbx_create(int fd)
 		m->opt_blend_scene = e && !strcmp(e, "nodepth") ? 2 : e && !strcmp(e, "load") ? 1 : 0;
 	}
 	m->opt_depth_load = env_int("N72_GLES_DEPTH_LOAD", 0);
+	m->opt_small_frames = env_int("N72_GLES_SMALL_FRAMES", 1);
 	m->opt_no_depth_clear = env_int("N72_GLES_NO_DEPTH_CLEAR", 0);
 	m->opt_taflags = (uint32_t)env_int("N72_GLES_TAFLAGS", 0);
 	m->opt_combine0 = getenv("N72_GLES_COMBINE0") ? strtol(getenv("N72_GLES_COMBINE0"), NULL, 0) : -1;

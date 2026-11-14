@@ -96,6 +96,17 @@ enum be_texfmt {
 #define BE_TEXCLASS_RGB	3
 #define BE_TEXCLASS_RGBA 4
 
+/*
+ * What a buffer holds outside the part scenes have drawn into: every pixel
+ * outside [0, w) x [0, h) (memory order) has the colour abgr, as a full clear
+ * left it. Lets a scene be rendered at the size of what it changes (be_mbx,
+ * N72_GLES_SMALL_FRAMES); whoever writes the buffer otherwise clears valid.
+ */
+struct be_extent {
+	int valid;
+	uint32_t w, h, abgr;
+};
+
 /* A render target as the backend sees it. */
 struct be_target {
 	void *cpu;		/* CPU mapping (uncached) of the colour buffer */
@@ -108,6 +119,7 @@ struct be_target {
 	int cached;		/* colour buffer mapped CPU-cached: flush before the CPU reads it */
 	int undefined;		/* colour contents undefined (swapped, discarded, new): the next scene need not load them */
 	int sync;		/* submit synchronously: an external pixmap its owner reads back at once */
+	struct be_extent *ext;	/* NULL: every scene covers the target (windows, pixmaps, renderbuffers) */
 	/*
 	 * Window surfaces that take their colour buffer when a frame begins
 	 * (present_ops.late_acquire): called before a frame opens on the window;
@@ -205,6 +217,12 @@ struct backend {
 	struct be_target *target;
 	int frame_open;
 	uint32_t frame_id;	/* id of the open (or next) frame, never 0; textures record it in used_frame */
+	/*
+	 * Where triangles can put pixels, from the front end (the viewport and
+	 * the scissor box, both of which it clips to): [0, ext_w) x [0, ext_h)
+	 * of the target in memory order. 0: anywhere.
+	 */
+	uint32_t ext_w, ext_h;
 	/* statistics for demos */
 	uint32_t stat_frames, stat_submits, stat_tris, stat_words, stat_retries;
 	uint32_t stat_ta_us, stat_render_us;
@@ -236,6 +254,7 @@ struct gl_texture {
 	int twiddled;
 	int has_alpha;			/* some texel uploaded so far is not fully opaque (or unknown: render targets) */
 	int rt;				/* attached to a framebuffer object: linear ARGB8888, uncached */
+	struct be_extent ext;		/* as a render target (be_target.ext) */
 	int linear;			/* a stream kept in rows (N72_GLES_STREAM_LINEAR): the backend must not twiddle it */
 	int uploads;			/* level-0 re-uploads into the same storage (streamed textures) */
 	uint32_t used_frame;		/* backend frame number that last referenced it */

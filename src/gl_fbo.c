@@ -182,6 +182,7 @@ static void compose(struct gl_context *c, struct gl_framebuffer *f)
 		t->gpu = tex->gpu;
 		t->handle = tex->handle;
 		t->stride = (uint32_t)(tex->sw < 16 ? 16 : tex->sw) * 4;
+		t->ext = &tex->ext;
 		w = tex->w;
 		h = tex->h;
 	}
