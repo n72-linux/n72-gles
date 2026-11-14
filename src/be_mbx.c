@@ -1567,7 +1567,7 @@ static int tl_mesh_edge(const uint32_t *ekey, const uint16_t *etri, uint32_t ema
 static void tl_mesh_build(struct tl_mesh *me, const struct tl_src *s, int ns, int words_ok, int first, int count)
 {
 	uint32_t hsize = 64, emask, i, k, uniq = 0, ntri = (uint32_t)count / 3, nout = 0;
-	uint16_t *htab, *rep, *idx, *etri;
+	uint16_t *htab, *rep, *idx, *etri, *seen = NULL, stamp = 0;
 	uint32_t *ekey;
 	uint8_t *used;
 
@@ -1646,28 +1646,87 @@ static void tl_mesh_build(struct tl_mesh *me, const struct tl_src *s, int ns, in
 #define TL_MESH_THIRD(tri, x, y) \
 	(rep[(tri) * 3] == (x) && rep[(tri) * 3 + 1] == (y) ? rep[(tri) * 3 + 2] : \
 	 rep[(tri) * 3 + 1] == (x) && rep[(tri) * 3 + 2] == (y) ? rep[(tri) * 3] : rep[(tri) * 3 + 1])
-	/* strips, grown the way TL_STRIPS follows them */
-	for (i = 0; i < ntri; i++) {
-		int r, u = -1;
-		uint32_t sa = 0, sb = 0, kk;
+	/*
+	 * Strips, grown the way TL_STRIPS follows them: a strip starts with a
+	 * triangle and the neighbour across one of its three edges, and from
+	 * there every step is forced. So each start is tried across all three
+	 * edges and the longest run taken; and strips start where the mesh
+	 * ends (the triangle with the fewest neighbours still to go), so that
+	 * they are not cut in two by starting in their middle. (That search
+	 * looks at every triangle per strip: for meshes up to 2048 triangles.)
+	 */
+	seen = calloc(ntri ? ntri : 1, sizeof(*seen));
+	if (!seen)
+		goto out;
+	for (;;) {
+		uint32_t best = ntri, bestn = 4, sa = 0, sb = 0, kk, len[3] = { 0, 0, 0 };
+		int nb[3], r, pick = -1;
 
-		if (used[i])
-			continue;
-		for (r = 0; r < 3 && u < 0; r++) {
-			uint32_t b = rep[i * 3 + (uint32_t)(r + 1) % 3], c = rep[i * 3 + (uint32_t)(r + 2) % 3];
+		for (i = 0; i < ntri && bestn; i++) {
+			uint32_t cnt = 0;
 
-			u = tl_mesh_edge(ekey, etri, emask, c, b);
-			if (u >= 0 && (used[u] || (uint32_t)u == i))
-				u = -1;
-			if (u >= 0) {
-				sa = c;
-				sb = TL_MESH_THIRD((uint32_t)u, c, b);
+			if (used[i])
+				continue;
+			if (ntri > 2048) {
+				best = i;	/* the first one left */
+				break;
+			}
+			for (r = 0; r < 3; r++) {
+				int u = tl_mesh_edge(ekey, etri, emask, rep[i * 3 + (uint32_t)(r + 2) % 3],
+						     rep[i * 3 + (uint32_t)(r + 1) % 3]);
+
+				cnt += u >= 0 && !used[u] && (uint32_t)u != i;
+			}
+			if (cnt < bestn) {
+				bestn = cnt;
+				best = i;
 			}
 		}
+		if (best == ntri)
+			break;
+		i = best;
+		/* how far the strip gets across each edge */
+		for (r = 0; r < 3; r++) {
+			uint32_t bb = rep[i * 3 + (uint32_t)(r + 1) % 3], c = rep[i * 3 + (uint32_t)(r + 2) % 3];
+
+			nb[r] = tl_mesh_edge(ekey, etri, emask, c, bb);
+			if (nb[r] >= 0 && (used[nb[r]] || (uint32_t)nb[r] == i))
+				nb[r] = -1;
+			if (nb[r] < 0)
+				continue;
+			if (++stamp == 0) {		/* (wrapped) */
+				memset(seen, 0, ntri * sizeof(*seen));
+				stamp = 1;
+			}
+			seen[i] = seen[nb[r]] = stamp;
+			sa = c;
+			sb = TL_MESH_THIRD((uint32_t)nb[r], c, bb);
+			len[r] = 1;
+			for (kk = 2;; kk++) {
+				uint32_t e0 = kk & 1 ? sb : sa, e1 = kk & 1 ? sa : sb;
+				int v = tl_mesh_edge(ekey, etri, emask, e0, e1);
+
+				if (v < 0 || used[v] || seen[v] == stamp)
+					break;
+				seen[v] = stamp;
+				len[r]++;
+				sa = sb;
+				sb = TL_MESH_THIRD((uint32_t)v, e0, e1);
+			}
+			if (pick < 0 || len[r] > len[pick])
+				pick = r;
+		}
 		TL_MESH_EMIT(i);
-		if (u < 0)
+		if (pick < 0)
 			continue;
-		TL_MESH_EMIT((uint32_t)u);
+		{
+			uint32_t bb = rep[i * 3 + (uint32_t)(pick + 1) % 3], c = rep[i * 3 + (uint32_t)(pick + 2) % 3];
+			uint32_t u = (uint32_t)nb[pick];
+
+			sa = c;
+			sb = TL_MESH_THIRD(u, c, bb);
+			TL_MESH_EMIT(u);
+		}
 		for (kk = 2;; kk++) {
 			uint32_t e0 = kk & 1 ? sb : sa, e1 = kk & 1 ? sa : sb, n;
 			int v = tl_mesh_edge(ekey, etri, emask, e0, e1);
@@ -1688,6 +1747,7 @@ out:
 	free(ekey);
 	free(etri);
 	free(used);
+	free(seen);
 }
 
 /* The index list for this draw's arrays, or NULL: the windows take it. */
