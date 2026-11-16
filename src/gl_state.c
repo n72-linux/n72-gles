@@ -501,7 +501,7 @@ GL_API const GLubyte *GL_APIENTRY glGetString(GLenum name)
 	case GL_VERSION: return (const GLubyte *)"OpenGL ES-CM 1.1";
 	case GL_EXTENSIONS: return (const GLubyte *)"GL_OES_read_format GL_OES_point_size_array "
 						"GL_OES_framebuffer_object GL_OES_rgb8_rgba8 GL_OES_depth24 "
-						"GL_EXT_texture_format_BGRA8888 GL_EXT_discard_framebuffer";
+						"GL_EXT_texture_format_BGRA8888 GL_EXT_discard_framebuffer GL_EXT_unpack_subimage";
 	default: GL_ERR_RET(GL_INVALID_ENUM, NULL);
 	}
 }
@@ -740,6 +740,23 @@ GL_API void GL_APIENTRY glPointParameterfv(GLenum pname, const GLfloat *v)
 
 GL_API void GL_APIENTRY glPixelStorei(GLenum pname, GLint param)
 {
+	/*
+	 * GL_EXT_unpack_subimage: the client's image is part of a larger one
+	 * (a libretro frame in a buffer with a pitch of its own): rows of
+	 * row_length pixels, the first skip_rows rows and skip_pixels pixels
+	 * of each row left out. Uploads then read it in place.
+	 */
+	if (pname == GL_UNPACK_ROW_LENGTH_EXT || pname == GL_UNPACK_SKIP_ROWS_EXT || pname == GL_UNPACK_SKIP_PIXELS_EXT) {
+		if (param < 0)
+			GL_ERR(GL_INVALID_VALUE);
+		if (pname == GL_UNPACK_ROW_LENGTH_EXT)
+			gl_cur->unpack_row_length = param;
+		else if (pname == GL_UNPACK_SKIP_ROWS_EXT)
+			gl_cur->unpack_skip_rows = param;
+		else
+			gl_cur->unpack_skip_pixels = param;
+		return;
+	}
 	if (param != 1 && param != 2 && param != 4 && param != 8)
 		GL_ERR(GL_INVALID_VALUE);
 	if (pname == GL_PACK_ALIGNMENT)
@@ -921,6 +938,9 @@ static int get_float(struct gl_context *c, GLenum pname, float *v, int *is_int)
 	case GL_SAMPLE_COVERAGE_INVERT: v[0] = c->sample_invert; return 1;
 	case GL_PACK_ALIGNMENT: v[0] = c->pack_align; return 1;
 	case GL_UNPACK_ALIGNMENT: v[0] = c->unpack_align; return 1;
+	case GL_UNPACK_ROW_LENGTH_EXT: v[0] = c->unpack_row_length; return 1;
+	case GL_UNPACK_SKIP_ROWS_EXT: v[0] = c->unpack_skip_rows; return 1;
+	case GL_UNPACK_SKIP_PIXELS_EXT: v[0] = c->unpack_skip_pixels; return 1;
 	case GL_LIGHT_MODEL_AMBIENT: *is_int = 0; memcpy(v, c->light_model_ambient, 16); return 4;
 	case GL_LIGHT_MODEL_TWO_SIDE: v[0] = c->light_two_side; return 1;
 	case GL_FOG_MODE: v[0] = c->fog_mode; return 1;

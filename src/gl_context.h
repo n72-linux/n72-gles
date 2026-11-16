@@ -422,6 +422,7 @@ struct gl_context {
 	float sample_coverage;
 	GLboolean sample_invert;
 	GLint pack_align, unpack_align;
+	GLint unpack_row_length, unpack_skip_rows, unpack_skip_pixels;	/* GL_EXT_unpack_subimage; 0: rows as wide as the image */
 
 	/* lighting */
 	struct gl_light light[GLES_MAX_LIGHTS];

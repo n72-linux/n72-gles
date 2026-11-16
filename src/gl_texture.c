@@ -628,8 +628,10 @@ static void store_rect(struct gl_context *c, struct gl_texture *t, int level, in
 		       int w, int h, GLenum format, GLenum type, const void *pixels)
 {
 	int ps = gl_pixel_size(format, type), align = c->unpack_align;
-	int row = (w * ps + align - 1) & ~(align - 1);
-	const uint8_t *src = pixels;
+	/* (GL_EXT_unpack_subimage: rows of the client's own length, some rows and pixels skipped) */
+	int row = ((c->unpack_row_length ? c->unpack_row_length : w) * ps + align - 1) & ~(align - 1);
+	const uint8_t *src = (const uint8_t *)pixels + (size_t)c->unpack_skip_rows * (size_t)row +
+			     (size_t)c->unpack_skip_pixels * (size_t)ps;
 	int conv;
 
 	if (!t->has_alpha)
@@ -1153,9 +1155,15 @@ GL_API void GL_APIENTRY glCopyTexImage2D(GLenum target, GLint level, GLenum ifmt
 			}
 		}
 		(void)ps;
-		glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-		glTexImage2D(target, level, ifmt, w, h, 0, ifmt, GL_UNSIGNED_BYTE, conv);
-		glPixelStorei(GL_UNPACK_ALIGNMENT, c->unpack_align);
+		{
+			/* our own tight image: none of the client's unpack state applies */
+			GLint al = c->unpack_align, rl = c->unpack_row_length, sr = c->unpack_skip_rows, sp = c->unpack_skip_pixels;
+
+			c->unpack_align = 1;
+			c->unpack_row_length = c->unpack_skip_rows = c->unpack_skip_pixels = 0;
+			glTexImage2D(target, level, ifmt, w, h, 0, ifmt, GL_UNSIGNED_BYTE, conv);
+			c->unpack_align = al; c->unpack_row_length = rl; c->unpack_skip_rows = sr; c->unpack_skip_pixels = sp;
+		}
 		free(conv);
 	}
 	free(tmp);

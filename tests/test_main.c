@@ -1714,6 +1714,55 @@ static void test_uploads_mbx(void)
 		}
 	CHECK(t->twiddled && bad == 0, "RGB565 256x224 frame: every texel at its twiddled place (%d wrong)", bad);
 
+	/* GL_EXT_unpack_subimage: the same frame read in place from a buffer with a longer pitch, and a part of it */
+	{
+		static uint16_t wide[1024 * 226];
+		GLuint tx[3];
+		struct gl_texture *tt[3];
+		GLint v[3];
+		int k;
+
+		CHECK(strstr((const char *)glGetString(GL_EXTENSIONS), "GL_EXT_unpack_subimage") != NULL, "GL_EXT_unpack_subimage advertised");
+		memset(wide, 0xa5, sizeof(wide));
+		for (y = 0; y < 224; y++)
+			memcpy(&wide[(y + 2) * 1024 + 6], &frame[y * 256], 256 * sizeof(uint16_t));
+		glGenTextures(3, tx);
+		for (k = 0; k < 3; k++) {
+			glBindTexture(GL_TEXTURE_2D, tx[k]);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 256, 256, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, NULL);
+			tt[k] = gl_tex_lookup(gl_cur, tx[k]);
+		}
+		/* 0: a pitch of 1024 texels (2048 bytes, a libretro frame buffer), two rows and six texels skipped */
+		glBindTexture(GL_TEXTURE_2D, tx[0]);
+		glPixelStorei(GL_UNPACK_ROW_LENGTH_EXT, 1024);
+		glPixelStorei(GL_UNPACK_SKIP_ROWS_EXT, 2);
+		glPixelStorei(GL_UNPACK_SKIP_PIXELS_EXT, 6);
+		glGetIntegerv(GL_UNPACK_ROW_LENGTH_EXT, &v[0]);
+		glGetIntegerv(GL_UNPACK_SKIP_ROWS_EXT, &v[1]);
+		glGetIntegerv(GL_UNPACK_SKIP_PIXELS_EXT, &v[2]);
+		CHECK(v[0] == 1024 && v[1] == 2 && v[2] == 6, "unpack row length and skips are kept (%d %d %d)", v[0], v[1], v[2]);
+		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 224, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, wide);
+		CHECK(tt[0]->store_size == t->store_size && !memcmp(tt[0]->store, t->store, t->store_size),
+		      "a frame read from a 1024-texel pitch, rows and texels skipped: the same store as from tight rows");
+		/* 1 and 2: a 100 x 50 part at (8, 16), once through the skips, once through the pointer */
+		glBindTexture(GL_TEXTURE_2D, tx[1]);
+		glPixelStorei(GL_UNPACK_ROW_LENGTH_EXT, 256);
+		glPixelStorei(GL_UNPACK_SKIP_ROWS_EXT, 16);
+		glPixelStorei(GL_UNPACK_SKIP_PIXELS_EXT, 8);
+		glTexSubImage2D(GL_TEXTURE_2D, 0, 8, 16, 100, 50, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, frame);
+		glBindTexture(GL_TEXTURE_2D, tx[2]);
+		glPixelStorei(GL_UNPACK_SKIP_ROWS_EXT, 0);
+		glPixelStorei(GL_UNPACK_SKIP_PIXELS_EXT, 0);
+		glTexSubImage2D(GL_TEXTURE_2D, 0, 8, 16, 100, 50, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, &frame[16 * 256 + 8]);
+		CHECK(!memcmp(tt[1]->store, tt[2]->store, tt[1]->store_size), "a part of an image: skips give what the pointer gives");
+		glPixelStorei(GL_UNPACK_ROW_LENGTH_EXT, 0);
+		glPixelStorei(GL_UNPACK_ROW_LENGTH_EXT, -1);
+		CHECK(glGetError() == GL_INVALID_VALUE, "a negative row length is refused");
+		glDeleteTextures(3, tx);
+		glBindTexture(GL_TEXTURE_2D, tex);
+	}
+
 	/* a stream stays twiddled (the GPU's fast layout) unless N72_GLES_STREAM_LINEAR asks for rows */
 	for (i = 0; i < 5; i++)
 		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 224, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, frame);
