@@ -24,7 +24,10 @@ AR_ARM     = $(CROSS)ar
 STRIP_ARM  = $(CROSS)strip
 HOSTCC    ?= cc
 
-ARMFLAGS   = -O2 -mcpu=arm1176jzf-s -mfpu=vfpv2 -mfloat-abi=hard -ffunction-sections -fdata-sections \
+# OPT: the optimisation level of the target build. LTO=1: the shared library's C files are
+# optimised together at link time (results of both on the device: pgo/README).
+OPT       ?= -O2
+ARMFLAGS   = $(OPT) -mcpu=arm1176jzf-s -mfpu=vfpv2 -mfloat-abi=hard -ffunction-sections -fdata-sections \
              -Wall -Wextra -Wno-unused-parameter -std=gnu11 -Iinclude -Isrc -idirafter $(KHDR) -idirafter $(UAPI)
 HOSTFLAGS  = -O2 -g -Wall -Wextra -Wno-unused-parameter -std=gnu11 -Iinclude -Isrc -Ihost \
              -idirafter $(UAPI) -DN72_HOST
@@ -44,6 +47,11 @@ else ifneq ($(wildcard $(PGO_USE)),)
 PICFLAGS   = -fprofile-use=$(PGO_USE) -mllvm -hot-cold-split=true \
              -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-backend-plugin
 PGO_LINK   = -Wl,-z,keep-text-section-prefix
+PGO_SPLIT  = -Wl,-mllvm,-hot-cold-split=true	# with LTO the split happens at link time
+endif
+ifdef LTO
+LTOFLAGS   = -flto
+LTO_LINK   = -flto $(OPT) $(PGO_SPLIT)
 endif
 
 GL_SRCS    = src/gl_state.c src/gl_matrix.c src/gl_light.c src/gl_array.c src/gl_draw.c src/gl_vgp.c src/gl_texture.c src/gl_fbo.c
@@ -81,7 +89,7 @@ build/libEGL.a: build/libGLESv1_CM.a
 
 # shared: one library, two standard names (EGL and GL share the context state)
 build/pic/%.o: src/%.c | build/pic
-	$(CC_ARM) $(ARMFLAGS) $(PICFLAGS) -fPIC -MMD -MP -c $< -o $@
+	$(CC_ARM) $(ARMFLAGS) $(PICFLAGS) $(LTOFLAGS) -fPIC -MMD -MP -c $< -o $@
 
 build/pic/%.o: src/%.S | build/pic
 	$(CC_ARM) $(ARMFLAGS) -fPIC -c $< -o $@
@@ -91,7 +99,7 @@ build/pic:
 
 build/libn72gles.so.$(SOVER): $(PIC_OBJS) src/exports.map
 	$(CC_ARM) -shared -Wl,-soname,libn72gles.so.$(SOVER) -Wl,--version-script=src/exports.map \
-		-Wl,--gc-sections $(PGO_LINK) -o $@ $(PIC_OBJS) -lm -lpthread
+		-Wl,--gc-sections $(PGO_LINK) $(LTO_LINK) -o $@ $(PIC_OBJS) -lm -lpthread
 	cp $@ $@.syms	# unstripped, for symbolizing device profiles
 	$(STRIP_ARM) --strip-unneeded $@
 

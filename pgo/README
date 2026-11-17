@@ -38,3 +38,23 @@ make a new one after larger changes to the draw path:
 The same instrumented library built with
 -fprofile-instr-generate -fcoverage-mapping instead of -fprofile-generate
 gives llvm-cov's execution count for every source line.
+
+Optimisation level and LTO (2026-11-17)
+---------------------------------------
+
+`make OPT=-O3` and `make LTO=1` build the shared library those ways, with
+the same profile. Measured on the iPod (kernel #61, musl r50), Spore in
+the n72 touchHLE: main thread ms/frame over 8 windows of 200 frames in two
+interleaved runs, and tests/upload_device:
+
+  build              main thread       RGB565 upload  BGRA upload
+  -O2 + PGO          26.3 (med 26.05)  0.761 ms       1.236 ms
+  -O2 + LTO + PGO    26.5 (med 26.25)  0.792 ms       1.232 ms
+  -O3 + PGO          26.9 (med 26.45)  1.298 ms       2.209 ms
+  -O3 + LTO + PGO    26.65 (med 26.4)  0.765 ms       1.204 ms
+
+All four draw the same: upload checksums, small_device (46 steps, colour
+and depth) and the vgp_device model scenes dumped from both paths are
+byte-identical. -O2 + PGO (the default) stays: nothing else is faster, and
+-O3 without LTO makes the texture uploads 70-80 % slower. The code grows
+with -O3 (functions 151 -> 173 KB) and the instruction cache is 16 KiB.
