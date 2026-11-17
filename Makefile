@@ -54,8 +54,9 @@ ARM_SRCS   = $(GL_SRCS) $(BE_MBX) $(BE_SW) $(EGL_SRCS) src/egl_plat_mbx.c src/pr
 HOST_SRCS  = $(GL_SRCS) $(BE_SW) src/be_mbx.c host/mbxmem_host.c $(EGL_SRCS) src/egl_plat_host.c src/present_mem.c src/gbm.c
 
 DEMOS      = es1tri es1cube es1gears es1pixmap es1blendz es1gbm
-ARM_OBJS   = $(patsubst src/%.c,build/arm/%.o,$(ARM_SRCS))
-PIC_OBJS   = $(patsubst src/%.c,build/pic/%.o,$(ARM_SRCS))
+ARM_ASM    = src/tex_blocks_arm.S
+ARM_OBJS   = $(patsubst src/%.c,build/arm/%.o,$(ARM_SRCS)) $(patsubst src/%.S,build/arm/%.o,$(ARM_ASM))
+PIC_OBJS   = $(patsubst src/%.c,build/pic/%.o,$(ARM_SRCS)) $(patsubst src/%.S,build/pic/%.o,$(ARM_ASM))
 SOVER      = 1
 PREFIX    ?= /usr
 HOST_OBJS  = $(patsubst %.c,build/host/%.o,$(HOST_SRCS))
@@ -64,6 +65,9 @@ all: build/libGLESv1_CM.a build/libEGL.a build/libn72gles.so.$(SOVER) $(addprefi
 
 build/arm/%.o: src/%.c | build/arm
 	$(CC_ARM) $(ARMFLAGS) -MMD -MP -c $< -o $@
+
+build/arm/%.o: src/%.S | build/arm
+	$(CC_ARM) $(ARMFLAGS) -c $< -o $@
 
 build/arm:
 	mkdir -p $@
@@ -78,6 +82,9 @@ build/libEGL.a: build/libGLESv1_CM.a
 # shared: one library, two standard names (EGL and GL share the context state)
 build/pic/%.o: src/%.c | build/pic
 	$(CC_ARM) $(ARMFLAGS) $(PICFLAGS) -fPIC -MMD -MP -c $< -o $@
+
+build/pic/%.o: src/%.S | build/pic
+	$(CC_ARM) $(ARMFLAGS) -fPIC -c $< -o $@
 
 build/pic:
 	mkdir -p $@

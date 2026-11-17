@@ -529,6 +529,10 @@ ALWAYS_INLINE void blocks32(uint32_t *drow, const uint32_t *col, int nb, const u
 	}
 }
 
+#if defined(__arm__) && !defined(N72_HOST)
+void n72_blocks16_copy(uint32_t *drow, const uint32_t *col, int nb, const uint8_t *s0, size_t row);
+#endif
+
 /* (x0, y0, w, h) are multiples of 4; the level is at least 4x4; src and row are word aligned */
 static void store_blocks(struct gl_context *c, struct gl_texture *t, int level, int x0, int y0,
 			 int w, int h, int conv, const uint8_t *src, int row)
@@ -548,7 +552,14 @@ static void store_blocks(struct gl_context *c, struct gl_texture *t, int level, 
 
 		/* each call is its own loop, with the conversion a constant */
 		switch (kind) {
-		case 0: blocks16(drow, col, nb, s0, s1, s2, s3, CONV_COPY); break;
+		case 0:
+#if defined(__arm__) && !defined(N72_HOST)
+			/* (the block in registers, stored as one burst: tex_blocks_arm.S) */
+			n72_blocks16_copy(drow, col, nb, s0, (size_t)row);
+#else
+			blocks16(drow, col, nb, s0, s1, s2, s3, CONV_COPY);
+#endif
+			break;
 		case 1: blocks16(drow, col, nb, s0, s1, s2, s3, CONV_ROT4); break;
 		case 2: blocks16(drow, col, nb, s0, s1, s2, s3, CONV_ROT1); break;
 		case 4: blocks32(drow, col, nb, s0, s1, s2, s3, CONV_COPY); break;
