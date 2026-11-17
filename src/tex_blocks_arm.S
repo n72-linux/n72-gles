@@ -72,4 +72,65 @@ n72_blocks16_copy:
 	add	sp, sp, #4
 	pop	{r4, r5, r6, r7, r8, r9, r10, r11, pc}
 	.size	n72_blocks16_copy, . - n72_blocks16_copy
+
+/*
+ *	void n72_blocks32_copy(uint32_t *drow, const uint32_t *col, int nb,
+ *			       const uint8_t *s0, size_t row);
+ *
+ * The same for 32-bit texels (BGRA into an ARGB8888 store: an emulator's
+ * XRGB8888 frame): a block is 16 words, two lines; its image rows are at
+ * s0 + 16 bx. Store word 2k of a half is texel k of a row, word 2k + 1 the
+ * texel below it. Two bursts a block.
+ */
+	.global	n72_blocks32_copy
+	.hidden	n72_blocks32_copy
+	.type	n72_blocks32_copy, %function
+	.p2align 5
+n72_blocks32_copy:
+	cmp	r2, #1
+	bxlt	lr
+	push	{r4, r5, r6, r7, r8, r9, r10, r11, lr}
+	ldr	r12, [sp, #36]			@ row, in bytes
+	add	r2, r1, r2, lsl #2		@ the end of col[]
+	push	{r2}
+	add	lr, r12, r12, lsl #1		@ 3 * row
+1:
+	add	r2, r3, #64
+	pld	[r2]
+	pld	[r2, r12]
+	pld	[r2, r12, lsl #1]
+	pld	[r2, lr]
+	add	r2, r3, #4
+	ldr	r4, [r3]			@ row 0, texel 0
+	ldr	r5, [r3, r12]			@ row 1, texel 0
+	ldr	r6, [r2]			@ row 0, texel 1
+	ldr	r7, [r2, r12]			@ row 1, texel 1
+	ldr	r8, [r3, r12, lsl #1]		@ row 2, texel 0
+	ldr	r9, [r3, lr]			@ row 3, texel 0
+	ldr	r10, [r2, r12, lsl #1]		@ row 2, texel 1
+	ldr	r11, [r2, lr]			@ row 3, texel 1
+	ldr	r2, [r1]			@ where this block goes
+	add	r2, r0, r2, lsl #2
+	stmia	r2, {r4, r5, r6, r7, r8, r9, r10, r11}
+	add	r3, r3, #8
+	add	r2, r3, #4
+	ldr	r4, [r3]			@ texels 2 and 3 the same way
+	ldr	r5, [r3, r12]
+	ldr	r6, [r2]
+	ldr	r7, [r2, r12]
+	ldr	r8, [r3, r12, lsl #1]
+	ldr	r9, [r3, lr]
+	ldr	r10, [r2, r12, lsl #1]
+	ldr	r11, [r2, lr]
+	ldr	r2, [r1], #4
+	add	r3, r3, #8
+	add	r2, r0, r2, lsl #2
+	add	r2, r2, #32
+	stmia	r2, {r4, r5, r6, r7, r8, r9, r10, r11}
+	ldr	r2, [sp]
+	cmp	r1, r2
+	bne	1b
+	add	sp, sp, #4
+	pop	{r4, r5, r6, r7, r8, r9, r10, r11, pc}
+	.size	n72_blocks32_copy, . - n72_blocks32_copy
 	.section	.note.GNU-stack, "", %progbits

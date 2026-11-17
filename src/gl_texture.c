@@ -531,6 +531,7 @@ ALWAYS_INLINE void blocks32(uint32_t *drow, const uint32_t *col, int nb, const u
 
 #if defined(__arm__) && !defined(N72_HOST)
 void n72_blocks16_copy(uint32_t *drow, const uint32_t *col, int nb, const uint8_t *s0, size_t row);
+void n72_blocks32_copy(uint32_t *drow, const uint32_t *col, int nb, const uint8_t *s0, size_t row);
 #endif
 
 /* (x0, y0, w, h) are multiples of 4; the level is at least 4x4; src and row are word aligned */
@@ -562,7 +563,13 @@ static void store_blocks(struct gl_context *c, struct gl_texture *t, int level, 
 			break;
 		case 1: blocks16(drow, col, nb, s0, s1, s2, s3, CONV_ROT4); break;
 		case 2: blocks16(drow, col, nb, s0, s1, s2, s3, CONV_ROT1); break;
-		case 4: blocks32(drow, col, nb, s0, s1, s2, s3, CONV_COPY); break;
+		case 4:
+#if defined(__arm__) && !defined(N72_HOST)
+			n72_blocks32_copy(drow, col, nb, s0, (size_t)row);
+#else
+			blocks32(drow, col, nb, s0, s1, s2, s3, CONV_COPY);
+#endif
+			break;
 		default: blocks32(drow, col, nb, s0, s1, s2, s3, CONV_SWAP_RB); break;
 		}
 	}

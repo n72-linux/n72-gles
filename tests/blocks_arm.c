@@ -40,12 +40,33 @@ static void ref_blocks16(uint32_t *drow, const uint32_t *col, int nb, const uint
 	}
 }
 
+void n72_blocks32_copy(uint32_t *drow, const uint32_t *col, int nb, const uint8_t *s0, size_t row);
+
+static void ref_blocks32(uint32_t *drow, const uint32_t *col, int nb, const uint8_t *s0, size_t row)
+{
+	const uint8_t *s1 = s0 + row, *s2 = s1 + row, *s3 = s2 + row;
+	int bx;
+
+	for (bx = 0; bx < nb; bx++, s0 += 16, s1 += 16, s2 += 16, s3 += 16) {
+		uint32_t *d = drow + col[bx];
+
+		d[0] = ld32(s0);       d[1] = ld32(s1);
+		d[2] = ld32(s0 + 4);   d[3] = ld32(s1 + 4);
+		d[4] = ld32(s2);       d[5] = ld32(s3);
+		d[6] = ld32(s2 + 4);   d[7] = ld32(s3 + 4);
+		d[8] = ld32(s0 + 8);   d[9] = ld32(s1 + 8);
+		d[10] = ld32(s0 + 12); d[11] = ld32(s1 + 12);
+		d[12] = ld32(s2 + 8);  d[13] = ld32(s3 + 8);
+		d[14] = ld32(s2 + 12); d[15] = ld32(s3 + 12);
+	}
+}
+
 int main(void)
 {
 	static const size_t rows[] = { 8, 16, 512, 1040, 2048 };
 	enum { MAXB = 130, STORE = 8 * 4 * MAXB + 64 };
 	static uint32_t got[STORE], want[STORE], col[MAXB];
-	size_t page = (size_t)sysconf(_SC_PAGESIZE), srcsize = 4 * 2048 + 8 * MAXB, maplen = (srcsize + page - 1) / page * page, r;
+	size_t page = (size_t)sysconf(_SC_PAGESIZE), srcsize = 4 * 2048 + 16 * MAXB, maplen = (srcsize + page - 1) / page * page, r;
 	uint8_t *map = mmap(NULL, maplen + page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	uint32_t seed = 7;
 	long checks = 0, fails = 0;
@@ -83,5 +104,31 @@ int main(void)
 			}
 		}
 	printf("n72_blocks16_copy: %ld checks, %ld failures\n", checks, fails);
+	{
+		/* 32-bit texels: 16 words a block, 0 to 65 blocks */
+		static uint32_t got32[16 * 66 + 64], want32[16 * 66 + 64], col32[66];
+		long c0 = checks, f0 = fails;
+
+		for (r = 0; r < sizeof(rows) / sizeof(rows[0]); r++)
+			for (nb = 0; nb <= 65; nb++) {
+				size_t row = rows[r] < (size_t)nb * 16 ? (size_t)nb * 16 : rows[r];
+				const uint8_t *s0 = map + maplen - 3 * row - (size_t)nb * 16;
+				int order = nb % 3;
+
+				for (i = 0; i < nb; i++) {
+					int k = order == 0 ? i : order == 1 ? nb - 1 - i : (i * 2 < nb ? i * 2 : (i - (nb + 1) / 2) * 2 + 1);
+
+					col32[i] = (uint32_t)k * 16;
+				}
+				memset(got32, 0x5a, sizeof(got32));
+				memset(want32, 0x5a, sizeof(want32));
+				n72_blocks32_copy(got32 + 32, col32, nb, s0, row);
+				ref_blocks32(want32 + 32, col32, nb, s0, row);
+				checks++;
+				if (memcmp(got32, want32, sizeof(got32)) && fails++ < 10)
+					printf("FAIL: %d blocks of 32-bit texels, row pitch %zu\n", nb, row);
+			}
+		printf("n72_blocks32_copy: %ld checks, %ld failures\n", checks - c0, fails - f0);
+	}
 	return fails != 0;
 }

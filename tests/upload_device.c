@@ -102,5 +102,37 @@ int main(void)
 		printf("256x224 RGB565 from a 2048-byte pitch: %.3f ms an upload\n",
 		       ((t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6) / 300);
 	}
+	{
+		/* an emulator's XRGB8888 frame: BGRA, 256x240, tight rows (NES) */
+		static uint32_t f32[256 * 240];
+		struct timespec t0, t1;
+		GLuint t32;
+
+		for (i = 0; i < sizeof(f32) / sizeof(f32[0]); i++) {
+			seed = seed * 1664525u + 1013904223u;
+			f32[i] = seed | 0xff000000u;
+		}
+		glPixelStorei(GL_UNPACK_ROW_LENGTH_EXT, 0);
+		glGenTextures(1, &t32);
+		glBindTexture(GL_TEXTURE_2D, t32);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_BGRA_EXT, 256, 256, 0, GL_BGRA_EXT, GL_UNSIGNED_BYTE, NULL);
+		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 240, GL_BGRA_EXT, GL_UNSIGNED_BYTE, f32);
+		glTexSubImage2D(GL_TEXTURE_2D, 0, 5, 7, 201, 77, GL_BGRA_EXT, GL_UNSIGNED_BYTE, f32 + 1000);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+		glReadPixels(0, 0, 256, 256, GL_RGBA, GL_UNSIGNED_BYTE, out);
+		for (h = 2166136261u, i = 0; i < sizeof(out); i++)
+			h = (h ^ out[i]) * 16777619u;
+		printf("upload32 %08x\n", h);
+		glFinish();
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		for (i = 0; i < 200; i++)
+			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 240, GL_BGRA_EXT, GL_UNSIGNED_BYTE, f32);
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		printf("256x240 BGRA8888, tight rows: %.3f ms an upload\n",
+		       ((t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6) / 200);
+	}
 	return 0;
 }
