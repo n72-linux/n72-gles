@@ -253,7 +253,8 @@ struct gl_texture {
 	uint32_t level_off[11];		/* byte offset of each level */
 	uint32_t gpu, handle;		/* MBX */
 	int twiddled;
-	int has_alpha;			/* some texel uploaded so far is not fully opaque (or unknown: render targets) */
+	int has_alpha;			/* some texel uploaded so far is not fully opaque (or unknown: render targets);
+					 * kept only with N72_GLES_STATE_STATS, whose table shows it */
 	int rt;				/* attached to a framebuffer object: linear ARGB8888, uncached */
 	struct be_extent ext;		/* as a render target (be_target.ext) */
 	int linear;			/* a stream kept in rows (N72_GLES_STREAM_LINEAR): the backend must not twiddle it */

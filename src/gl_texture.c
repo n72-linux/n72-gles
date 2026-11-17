@@ -652,8 +652,22 @@ static void store_rect(struct gl_context *c, struct gl_texture *t, int level, in
 			     (size_t)c->unpack_skip_pixels * (size_t)ps;
 	int conv;
 
-	if (!t->has_alpha)
-		t->has_alpha = image_has_alpha(format, type, src, w, h, row);
+	{
+		/*
+		 * has_alpha is only a label in N72_GLES_STATE_STATS's table.
+		 * Finding it out is a pass of its own over the client's image,
+		 * repeated on every upload for as long as the texture has seen
+		 * nothing but opaque texels: an emulator's XRGB8888 frames paid
+		 * for it every frame (256x240: the second pass over 245 KiB).
+		 * Only looked for when that table is asked for.
+		 */
+		static int stats = -1;
+
+		if (stats < 0)
+			stats = getenv("N72_GLES_STATE_STATS") != NULL;
+		if (stats && !t->has_alpha)
+			t->has_alpha = image_has_alpha(format, type, src, w, h, row);
+	}
 	{
 		/* N72_GLES_LOG_UPLOADS=1: what is uploaded, and how often (per-frame uploads cost) */
 		static int on = -1, n;
