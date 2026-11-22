@@ -201,7 +201,7 @@ struct mbx_backend {
 	int opt_quad_strips, block_strip;
 	int opt_async;
 	int opt_preamble, opt_discard, opt_dither, opt_twiddle, opt_mipmap, opt_block_tris, opt_verbose;
-	int opt_blend_type, opt_xyzw, opt_clkgate;
+	int opt_blend_type, opt_clkgate;
 	int opt_blend_mode;	/* 0 translucent object (GL), 1 punch-through object, 2 destination as a texture (MBX2D style) */
 	int opt_blend_scene;	/* with a depth buffer: 0 same scene (default), 1 own scene (DEPTH_LOAD), 2 own scene without the depth buffer */
 	int opt_depth_load, opt_no_depth_clear;
@@ -2141,7 +2141,6 @@ static void mbx_begin(struct backend *b, struct be_target *t)
 	m->blend_scene = 0;
 	m->splitting = 0;
 	preamble(m);
-	b->stat_frames++;
 }
 
 /*
@@ -2465,9 +2464,7 @@ static int mbx_be_flush(struct backend *b)
 
 		nanosleep(&ts, NULL);
 		ret = mbx_ta_submit(m->fd, &fr);
-		b->stat_retries++;
 	}
-	b->stat_submits++;
 	b->stat_words += m->nwords;
 	m->frame_words += m->nwords;
 	if (m->splitting)

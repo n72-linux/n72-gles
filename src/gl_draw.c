@@ -27,7 +27,6 @@
 #define OC_YP	(1u << 3)
 #define OC_ZN	(1u << 4)
 #define OC_ZP	(1u << 5)
-#define OC_EXTRA0 6			/* scissor / user planes: bits 6.. */
 #define OC_GXN	(1u << 12)		/* guard band */
 #define OC_GXP	(1u << 13)
 #define OC_GYN	(1u << 14)

@@ -90,7 +90,6 @@ void gl_context_init(struct gl_context *c)
 	c->fog_end = 1.f;
 	c->light_model_ambient[0] = c->light_model_ambient[1] = c->light_model_ambient[2] = 0.2f;
 	c->light_model_ambient[3] = 1.f;
-	c->color_material_mode = GL_AMBIENT_AND_DIFFUSE;
 	gl_light_init(c);
 	c->state_dirty = 1;
 	/* options */

@@ -225,7 +225,7 @@ struct backend {
 	uint32_t ext_w, ext_h;
 	int small_frames;	/* a scene that changes a corner of a texture is submitted as a frame of that corner */
 	/* statistics for demos */
-	uint32_t stat_frames, stat_submits, stat_tris, stat_words, stat_retries;
+	uint32_t stat_tris, stat_words;
 	uint32_t stat_ta_us, stat_render_us;
 };
 
@@ -432,7 +432,6 @@ struct gl_context {
 	struct gl_material mat;
 	vec4 light_model_ambient;
 	GLboolean light_two_side;
-	GLenum color_material_mode;
 
 	/* fog */
 	GLenum fog_mode;

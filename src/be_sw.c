@@ -341,7 +341,6 @@ static void sw_begin(struct backend *b, struct be_target *t)
 	s->w = t->width;
 	s->h = t->height;
 	s->stride = t->stride / 4;
-	b->stat_frames++;
 }
 
 static void sw_clear(struct backend *b, uint32_t mask, uint32_t abgr, float depth, int x, int y, int w, int h)
@@ -421,7 +420,7 @@ static void sw_draw(struct backend *b, enum be_prim prim, const struct be_vertex
 	}
 }
 
-static int sw_flush(struct backend *b) { b->stat_submits++; return 0; }
+static int sw_flush(struct backend *b) { return 0; }
 static int sw_finish(struct backend *b) { (void)b; return 0; }
 
 static void sw_end(struct backend *b)
