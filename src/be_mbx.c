@@ -571,9 +571,15 @@ static void mbx_tex_sync(struct backend *b, struct gl_texture *t)
  */
 static void mbx_be_sync_scanout(struct backend *b, uint32_t gpu)
 {
+	static int no_fence = -1;	/* N72_GLES_NO_FENCE_PRESENT: wait anyway (read once) */
+
 	(void)b;
-	if (async_seq && async_fenced_gpu && async_fenced_gpu == gpu && !getenv("N72_GLES_NO_FENCE_PRESENT"))
-		return;
+	if (async_seq && async_fenced_gpu && async_fenced_gpu == gpu) {
+		if (no_fence < 0)
+			no_fence = getenv("N72_GLES_NO_FENCE_PRESENT") != NULL;
+		if (!no_fence)
+			return;
+	}
 	mbx_gpu_sync();
 }
 
