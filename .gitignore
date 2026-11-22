@@ -3,3 +3,5 @@ bin/
 *.dSYM/
 .scratch-re/
 build.*/
+build-*/
+bin-*/

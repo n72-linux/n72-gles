@@ -24,6 +24,16 @@ UAPI      ?= $(WORK)/linux-s5l87xx/include/uapi
 KHDR      ?= $(firstword $(wildcard $(WORK)/linux-build-mac/usr/include $(WORK)/linux-build-alpine/usr/include))
 CROSS     ?= armv6-alpine-linux-musleabihf-
 N72_CC    ?= gcc
+# Output directories: build/ and bin/ for gcc, build-clang/ and bin-clang/
+# for N72_CC=clang, so that one compiler's objects never end up in the
+# other's library (n72-ui/build.sh takes the directory of its own compiler).
+ifeq ($(N72_CC),clang)
+B         ?= build-clang
+BIN       ?= bin-clang
+else
+B         ?= build
+BIN       ?= bin
+endif
 # the cross compilers by their full paths when the environment
 # (n72-alpine/toolchain/env.sh) was not sourced (macOS's make 3.81 does not
 # look commands up in a PATH set here)
@@ -92,100 +102,100 @@ HOST_SRCS  = $(GL_SRCS) $(BE_SW) src/be_mbx.c host/mbxmem_host.c $(EGL_SRCS) src
 
 DEMOS      = es1tri es1cube es1gears es1pixmap es1blendz es1gbm
 ARM_ASM    = src/tex_blocks_arm.S
-ARM_OBJS   = $(patsubst src/%.c,build/arm/%.o,$(ARM_SRCS)) $(patsubst src/%.S,build/arm/%.o,$(ARM_ASM))
-PIC_OBJS   = $(patsubst src/%.c,build/pic/%.o,$(ARM_SRCS)) $(patsubst src/%.S,build/pic/%.o,$(ARM_ASM))
+ARM_OBJS   = $(patsubst src/%.c,$(B)/arm/%.o,$(ARM_SRCS)) $(patsubst src/%.S,$(B)/arm/%.o,$(ARM_ASM))
+PIC_OBJS   = $(patsubst src/%.c,$(B)/pic/%.o,$(ARM_SRCS)) $(patsubst src/%.S,$(B)/pic/%.o,$(ARM_ASM))
 SOVER      = 1
 PREFIX    ?= /usr
-HOST_OBJS  = $(patsubst %.c,build/host/%.o,$(HOST_SRCS))
+HOST_OBJS  = $(patsubst %.c,$(B)/host/%.o,$(HOST_SRCS))
 
-all: build/libGLESv1_CM.a build/libEGL.a build/libn72gles.so.$(SOVER) $(addprefix bin/,$(DEMOS)) bin/es1gbm.so
+all: $(B)/libGLESv1_CM.a $(B)/libEGL.a $(B)/libn72gles.so.$(SOVER) $(addprefix $(BIN)/,$(DEMOS)) $(BIN)/es1gbm.so
 
-build/arm/%.o: src/%.c | build/arm
+$(B)/arm/%.o: src/%.c | $(B)/arm
 	$(CC_ARM) $(ARMFLAGS) -MMD -MP -c $< -o $@
 
-build/arm/%.o: src/%.S | build/arm
+$(B)/arm/%.o: src/%.S | $(B)/arm
 	$(CC_ARM) $(ARMFLAGS) -c $< -o $@
 
-build/arm:
+$(B)/arm:
 	mkdir -p $@
 
-build/libGLESv1_CM.a: $(ARM_OBJS)
+$(B)/libGLESv1_CM.a: $(ARM_OBJS)
 	rm -f $@
 	$(AR_ARM) rcs $@ $^
 
-build/libEGL.a: build/libGLESv1_CM.a
+$(B)/libEGL.a: $(B)/libGLESv1_CM.a
 	cp $< $@
 
 # shared: one library, two standard names (EGL and GL share the context state)
-build/pic/%.o: src/%.c | build/pic
+$(B)/pic/%.o: src/%.c | $(B)/pic
 	$(CC_ARM) $(ARMFLAGS) $(PICFLAGS) $(LTOFLAGS) -fPIC -MMD -MP -c $< -o $@
 
-build/pic/%.o: src/%.S | build/pic
+$(B)/pic/%.o: src/%.S | $(B)/pic
 	$(CC_ARM) $(ARMFLAGS) -fPIC -c $< -o $@
 
-build/pic:
+$(B)/pic:
 	mkdir -p $@
 
-build/libn72gles.so.$(SOVER): $(PIC_OBJS) src/exports.map
+$(B)/libn72gles.so.$(SOVER): $(PIC_OBJS) src/exports.map
 	$(CC_ARM) -shared -Wl,-soname,libn72gles.so.$(SOVER) -Wl,--version-script=src/exports.map \
 		-Wl,--gc-sections $(PGO_LINK) $(LTO_LINK) -o $@ $(PIC_OBJS) -lm -lpthread
 	cp $@ $@.syms	# unstripped, for symbolizing device profiles
 	$(STRIP_ARM) --strip-unneeded $@
 
-install: build/libGLESv1_CM.a build/libEGL.a build/libn72gles.so.$(SOVER)
+install: $(B)/libGLESv1_CM.a $(B)/libEGL.a $(B)/libn72gles.so.$(SOVER)
 	install -d $(DESTDIR)$(PREFIX)/lib/pkgconfig $(DESTDIR)$(PREFIX)/include
 	cp -R include/EGL include/GLES include/KHR include/n72egl.h include/gbm.h $(DESTDIR)$(PREFIX)/include/
-	install -m 0755 build/libn72gles.so.$(SOVER) $(DESTDIR)$(PREFIX)/lib/
+	install -m 0755 $(B)/libn72gles.so.$(SOVER) $(DESTDIR)$(PREFIX)/lib/
 	for n in libEGL libGLESv1_CM libgbm; do \
 		ln -sf libn72gles.so.$(SOVER) $(DESTDIR)$(PREFIX)/lib/$$n.so.$(SOVER); \
 		ln -sf $$n.so.$(SOVER) $(DESTDIR)$(PREFIX)/lib/$$n.so; \
 	done
-	install -m 0644 build/libGLESv1_CM.a build/libEGL.a $(DESTDIR)$(PREFIX)/lib/
+	install -m 0644 $(B)/libGLESv1_CM.a $(B)/libEGL.a $(DESTDIR)$(PREFIX)/lib/
 	for p in egl glesv1_cm gbm; do \
 		sed 's|@PREFIX@|$(PREFIX)|' pkgconfig/$$p.pc.in > $(DESTDIR)$(PREFIX)/lib/pkgconfig/$$p.pc; \
 	done
 
-bin/%: demos/%.c build/libGLESv1_CM.a
-	mkdir -p bin
-	$(CC_ARM) $(ARMFLAGS) -static -Wl,--gc-sections -o $@ $< build/libGLESv1_CM.a -lm -lpthread
+$(BIN)/%: demos/%.c $(B)/libGLESv1_CM.a
+	mkdir -p $(BIN)
+	$(CC_ARM) $(ARMFLAGS) -static -Wl,--gc-sections -o $@ $< $(B)/libGLESv1_CM.a -lm -lpthread
 	$(STRIP_ARM) $@
 
 # the same demo linked against the shared library (checks the installed ABI)
-bin/es1gbm.so: demos/es1gbm.c build/libn72gles.so.$(SOVER)
-	mkdir -p bin
-	$(CC_ARM) $(ARMFLAGS) -o $@ $< build/libn72gles.so.$(SOVER) -lm
+$(BIN)/es1gbm.so: demos/es1gbm.c $(B)/libn72gles.so.$(SOVER)
+	mkdir -p $(BIN)
+	$(CC_ARM) $(ARMFLAGS) -o $@ $< $(B)/libn72gles.so.$(SOVER) -lm
 	$(STRIP_ARM) $@
 
 # ------------------------------------------------------------- host build
 
-host: build/host/libGLESv1_CM_host.a $(addprefix build/host/bin/,$(DEMOS)) build/host/bin/n72gles_test
+host: $(B)/host/libGLESv1_CM_host.a $(addprefix $(B)/host/bin/,$(DEMOS)) $(B)/host/bin/n72gles_test
 
-build/host/%.o: %.c
+$(B)/host/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(HOSTCC) $(HOSTFLAGS) -MMD -MP -c $< -o $@
 
-build/host/libGLESv1_CM_host.a: $(HOST_OBJS)
+$(B)/host/libGLESv1_CM_host.a: $(HOST_OBJS)
 	rm -f $@
 	ar rcs $@ $^
 
-build/host/bin/es1gbm:
+$(B)/host/bin/es1gbm:
 	@true			# device only (GBM/KMS)
 
-build/host/bin/%: demos/%.c build/host/libGLESv1_CM_host.a
-	@mkdir -p build/host/bin
-	$(HOSTCC) $(HOSTFLAGS) -o $@ $< build/host/libGLESv1_CM_host.a -lm
+$(B)/host/bin/%: demos/%.c $(B)/host/libGLESv1_CM_host.a
+	@mkdir -p $(B)/host/bin
+	$(HOSTCC) $(HOSTFLAGS) -o $@ $< $(B)/host/libGLESv1_CM_host.a -lm
 
-build/host/bin/n72gles_test: tests/test_main.c build/host/libGLESv1_CM_host.a
-	@mkdir -p build/host/bin
-	$(HOSTCC) $(HOSTFLAGS) -o $@ $< build/host/libGLESv1_CM_host.a -lm
+$(B)/host/bin/n72gles_test: tests/test_main.c $(B)/host/libGLESv1_CM_host.a
+	@mkdir -p $(B)/host/bin
+	$(HOSTCC) $(HOSTFLAGS) -o $@ $< $(B)/host/libGLESv1_CM_host.a -lm
 
-test: build/host/bin/n72gles_test
-	./build/host/bin/n72gles_test
+test: $(B)/host/bin/n72gles_test
+	./$(B)/host/bin/n72gles_test
 
 clean:
-	rm -rf build bin
+	rm -rf $(B) $(BIN)
 
 .PHONY: all host test clean install
 
 # header dependencies (a changed struct must rebuild every user)
--include $(wildcard build/arm/*.d build/pic/*.d) $(shell find build/host -name '*.d' 2>/dev/null)
+-include $(wildcard $(B)/arm/*.d $(B)/pic/*.d) $(shell find $(B)/host -name '*.d' 2>/dev/null)
