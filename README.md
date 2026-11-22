@@ -29,13 +29,15 @@ host/           shims so the MBX backend compiles and is unit-tested on the host
 
 ## Building
 
-Cross (armel, static), from the workspace root with the `n72-build` image:
+Cross (Alpine armhf), on the Mac with the cross gcc of
+`../n72-alpine/toolchain` (see its README):
 
 ```
-docker run --rm -v ~/n72-linux:/work -w /work/n72-gles n72-build make
+make                 # gcc
+make N72_CC=clang    # Homebrew clang + lld: the build pgo/n72gles.profdata applies to
 ```
 
-or `make docker` from `n72-gles/`. Outputs: `build/libGLESv1_CM.a` (GL + EGL)
+Outputs: `build/libGLESv1_CM.a` (GL + EGL)
 and the static demos `bin/es1tri`, `bin/es1cube`, `bin/es1gears`. The kernel
 uapi header is taken from `../linux-s5l87xx/include/uapi` (`-idirafter`).
 
@@ -127,8 +129,6 @@ brackets):
 | `N72_GLES_BLEND_SCENE=none N72_GLES_DEPTH_LOAD=1 ./es1cube -b` | every scene loads the depth buffer (zeroed at allocation, then our clear primitive writes 1.0) | |
 | `N72_GLES_BLEND_SCENE=none N72_GLES_NO_DEPTH_CLEAR=1 ./es1cube -b` | no depth clear primitive: the background depth register (0x6dc = 1.0) alone | |
 | `N72_GLES_BLEND_SCENE=none N72_GLES_TAFLAGS=0x4 ./es1cube -b` | `MBX_TA_NO_BG_DEPTH` (0x6dc not written) | |
-| kernel patch `kernel-patches/0001-*.patch`, then e.g. `echo 0xfff3ffff > /sys/module/apple_mbx/parameters/ta_cfg_and; N72_GLES_BLEND_SCENE=none ./es1cube -b` | 0x85c depth bits 18/19 cleared although the frame has a depth buffer | |
-| same patch: `echo 0x6e4 > .../ta_reg0; echo 0xffffff04 > .../ta_val0; echo 0x6e8 > .../ta_reg1; echo 1 > .../ta_val1` | the two registers the blit path writes and the TA path never does (iOS GL inherits them from MBX2D blits) | |
 | `N72_GLES_BLEND_MODE=pt ./es1cube -b` | MBXGLEngine's encoding for blended objects on surfaces without a depth buffer: punch-through type (ISP bit 14) + TSP alpha test GREATER 0 (`0x80000000`), factors in the ISP | half-transparent cube (punch-through objects are known to render) |
 | `N72_GLES_BLEND_MODE=tex ./es1cube -b` | MBX2D's way (the kernel's proven type 7/9 blits): opaque object sampling the target as a 1024x1024 texture, blend in the combine word (`0xa1104620`; textured: unit 0 `0xa6887610` / A8 `0xe6887610`, unit 1 target `0xab504ea0`, format 0x22503); the pending scene is rendered before each blended draw | half-transparent cube; `-F a8 -b` white squares over the clear colour. `N72_GLES_COMBINE0/1=<hex>` override the words |
 | `N72_GLES_VIEWPORT_WORDS=1 ./es1cube -b` | GL's first state block (0x100001ff: + region clip, six viewport words, depth epsilon) in case the translucent sorter needs the z range | blending works = the words were the missing piece |

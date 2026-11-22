@@ -1,14 +1,17 @@
 # n72-gles: OpenGL ES 1.1 + EGL for the iPod touch 2G's MBX Lite.
 #
-#   make            cross-build (Alpine armhf: ARMv6, VFP, hard float, musl) in the n72-alpine container: build/libGLESv1_CM.a,
+#   make            cross-build (Alpine armhf: ARMv6, VFP, hard float, musl) on the Mac with the
+#                   cross gcc (. ../n72-alpine/toolchain/env.sh): build/libGLESv1_CM.a,
 #                   build/libEGL.a, the shared build/libn72gles.so.1 (installed as
 #                   libEGL.so.1 and libGLESv1_CM.so.1) and the demos in bin/
+#   make N72_CC=clang
+#                   the same with Homebrew clang + lld ($(CROSS)clang); the profile in
+#                   pgo/n72gles.profdata is clang's, so this is the profiled build for now
 #   make install DESTDIR=dir PREFIX=/usr
 #                   headers, libraries (+ .so links: libEGL, libGLESv1_CM, libgbm)
 #                   and egl.pc / glesv1_cm.pc / gbm.pc
 #   make host       host build with the software backend: build/host/*, demos in build/host/bin
 #   make test       host unit tests (software backend + recorded TA streams)
-#   make docker     run the cross build inside docker from the host
 #
 # Cross flags follow n72-ui/build.sh. The kernel's uapi headers (apple-mbx.h,
 # drm/apple_mbx_drm.h) come from the kernel build's `make headers` output,
@@ -17,11 +20,22 @@
 
 WORK      ?= $(abspath ..)
 UAPI      ?= $(WORK)/linux-s5l87xx/include/uapi
-KHDR      ?= $(WORK)/linux-build-alpine/usr/include
+# the Mac's kernel build (n72-alpine/toolchain/kernel.sh headers) when it is there
+KHDR      ?= $(firstword $(wildcard $(WORK)/linux-build-mac/usr/include $(WORK)/linux-build-alpine/usr/include))
 CROSS     ?= armv6-alpine-linux-musleabihf-
-CC_ARM     = $(CROSS)gcc
-AR_ARM     = $(CROSS)ar
-STRIP_ARM  = $(CROSS)strip
+N72_CC    ?= gcc
+# the cross compilers by their full paths when the environment
+# (n72-alpine/toolchain/env.sh) was not sourced (macOS's make 3.81 does not
+# look commands up in a PATH set here)
+ifeq ($(shell command -v $(CROSS)gcc 2>/dev/null),)
+TCBIN     := $(lastword $(sort $(wildcard $(WORK)/toolchain/gcc-*/bin)))/
+CLANGBIN  := $(WORK)/n72-alpine/toolchain/bin/
+endif
+CC_ARM     = $(if $(filter clang,$(N72_CC)),$(CLANGBIN),$(TCBIN))$(CROSS)$(N72_CC)
+# what $(CC_ARM) really is (a "...-gcc" may be a clang wrapper: tools/mac-cross)
+CC_KIND   := $(if $(findstring clang,$(shell $(CC_ARM) --version 2>/dev/null)),clang,gcc)
+AR_ARM     = $(TCBIN)$(CROSS)ar
+STRIP_ARM  = $(TCBIN)$(CROSS)strip
 HOSTCC    ?= cc
 
 # OPT: the optimisation level of the target build. LTO=1: the shared library's C files are
@@ -37,8 +51,13 @@ HOSTFLAGS  = -O2 -g -Wall -Wextra -Wno-unused-parameter -std=gnu11 -Iinclude -Is
 # cycles while the GPU is busy on the same bus; a profile lets the compiler
 # move what a frame never runs out of the hot functions (hot/cold splitting)
 # and lets the linker put the hot ones together.
-#   make PGO_GEN=1 PGO_RT=/path/libclang_rt.profile-armhf.a   instrumented build
-#   make                                                     uses $(PGO_USE) if it exists
+#   make PGO_GEN=1 [PGO_RT=/path/libclang_rt.profile-armhf.a]   instrumented build
+#   make                                                       uses $(PGO_USE) if it is there
+# clang: PGO_USE is a .profdata file. gcc: PGO_USE is a directory of .gcda
+# files, the ones the instrumented library wrote on the device under
+# $(PGO_DIR) (same names: gcc keys them by the object's build path). The gcc
+# path is new (2026-11-22) and has not been trained on the device yet.
+ifeq ($(CC_KIND),clang)
 PGO_USE   ?= pgo/n72gles.profdata
 ifdef PGO_GEN
 PICFLAGS   = -fprofile-generate -DN72_PGO_GEN
@@ -48,6 +67,16 @@ PICFLAGS   = -fprofile-use=$(PGO_USE) -mllvm -hot-cold-split=true \
              -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-backend-plugin
 PGO_LINK   = -Wl,-z,keep-text-section-prefix
 PGO_SPLIT  = -Wl,-mllvm,-hot-cold-split=true	# with LTO the split happens at link time
+endif
+else
+PGO_USE   ?= pgo/gcc
+PGO_DIR   ?= /tmp/n72gles-pgo
+ifdef PGO_GEN
+PICFLAGS   = -fprofile-generate=$(PGO_DIR) -fprofile-update=prefer-atomic -DN72_PGO_GEN
+PGO_LINK   = -fprofile-generate=$(PGO_DIR)
+else ifneq ($(wildcard $(PGO_USE)/*.gcda),)
+PICFLAGS   = -fprofile-use=$(abspath $(PGO_USE)) -fprofile-correction -Wno-missing-profile
+endif
 endif
 ifdef LTO
 LTOFLAGS   = -flto
@@ -153,13 +182,10 @@ build/host/bin/n72gles_test: tests/test_main.c build/host/libGLESv1_CM_host.a
 test: build/host/bin/n72gles_test
 	./build/host/bin/n72gles_test
 
-docker:
-	docker run --rm -v $(WORK):/work -w /work/n72-gles n72-alpine make
-
 clean:
 	rm -rf build bin
 
-.PHONY: all host test docker clean install
+.PHONY: all host test clean install
 
 # header dependencies (a changed struct must rebuild every user)
 -include $(wildcard build/arm/*.d build/pic/*.d) $(shell find build/host -name '*.d' 2>/dev/null)

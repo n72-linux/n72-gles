@@ -831,11 +831,22 @@ GL_API void GL_APIENTRY glGetClipPlanef(GLenum plane, GLfloat *eq)
 #ifdef N72_PGO_GEN
 /*
  * The profile-generating build (make PGO_GEN=1): the counters go to
- * LLVM_PROFILE_FILE every 64 frames or glFinish calls, since the programs
+ * LLVM_PROFILE_FILE (clang) or to the .gcda files under the Makefile's
+ * PGO_DIR (gcc) every 64 frames or glFinish calls, since the programs
  * profiled are usually killed rather than left to exit.
  */
+#ifdef __clang__
 int __llvm_profile_write_file(void);
 void __llvm_profile_reset_counters(void);
+#define pgo_write() ((void)__llvm_profile_write_file())
+#define pgo_reset() __llvm_profile_reset_counters()
+#else
+/* libgcov: a dump adds the counters to the files, so they start from zero after it */
+void __gcov_dump(void);
+void __gcov_reset(void);
+#define pgo_write() do { __gcov_dump(); __gcov_reset(); } while (0)
+#define pgo_reset() __gcov_reset()
+#endif
 
 void gl_pgo_tick(void)
 {
@@ -849,11 +860,11 @@ void gl_pgo_tick(void)
 		reset_at = e ? time(NULL) + atoi(e) : 0;
 	}
 	if (reset_at && time(NULL) >= reset_at) {
-		__llvm_profile_reset_counters();
+		pgo_reset();
 		reset_at = 0;
 	}
 	if (!(++ticks & 63))
-		__llvm_profile_write_file();
+		pgo_write();
 }
 #endif
 
