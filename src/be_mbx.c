@@ -49,14 +49,6 @@
 #include "pixfmt.h"
 #include "vgp_asm.h"
 
-#ifndef MBX_TA_ASYNC
-#define MBX_TA_ASYNC		(1 << 8)	/* apple-mbx: return once the render phase starts; seq in render_us */
-#endif
-#ifndef MBX_TA_FENCE
-#define MBX_TA_FENCE		(1 << 9)	/* apple-mbx: write fence on the target's GEM object */
-#define MBX_TA_STATUS_FENCED	(1u << 31)
-#endif
-
 #define TA_INITIAL_WORDS	(64 * 1024)
 #define TA_MAX_WORDS		65536		/* apple-mbx refuses longer streams (MBX_TA_MAX_WORDS): the scene is split (N72_GLES_MAX_WORDS) */
 
