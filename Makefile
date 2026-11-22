@@ -42,7 +42,7 @@ TCBIN     := $(lastword $(sort $(wildcard $(WORK)/toolchain/gcc-*/bin)))/
 CLANGBIN  := $(WORK)/n72-alpine/toolchain/bin/
 endif
 CC_ARM     = $(if $(filter clang,$(N72_CC)),$(CLANGBIN),$(TCBIN))$(CROSS)$(N72_CC)
-# what $(CC_ARM) really is (a "...-gcc" may be a clang wrapper: tools/mac-cross)
+# what $(CC_ARM) really is (a "...-gcc" given through CROSS may be a clang wrapper)
 CC_KIND   := $(if $(findstring clang,$(shell $(CC_ARM) --version 2>/dev/null)),clang,gcc)
 AR_ARM     = $(TCBIN)$(CROSS)ar
 STRIP_ARM  = $(TCBIN)$(CROSS)strip
