@@ -1,0 +1,9 @@
+#!/bin/sh
+# The n72-gles Makefile's cross compiler on a Mac, without the n72-alpine
+# container: Homebrew clang against the exported Alpine armhf sysroot
+# (touchHLE/n72/armhf-cc has the flags). Use:
+#   make CROSS=$PWD/tools/mac-cross/armv6-alpine-linux-musleabihf-
+W=$(cd "$(dirname "$0")/../../.." && pwd)
+N72_SYSROOT=${N72_SYSROOT:-$W/alpine-work/sysroot-armhf}
+export N72_SYSROOT
+exec "$W/touchHLE/n72/armhf-cc" "$@"

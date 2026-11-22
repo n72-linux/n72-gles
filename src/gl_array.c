@@ -157,19 +157,47 @@ void gl_buffers_destroy_all(struct gl_context *c)
 	}
 }
 
+static struct gl_buffer *buffer_create(struct gl_context *c, GLuint name)
+{
+	struct gl_buffer *b = calloc(1, sizeof(*b));
+
+	if (!b)
+		return NULL;
+	b->name = name;
+	b->usage = GL_STATIC_DRAW;
+	b->next = c->sh->buffers[name & 63];
+	c->sh->buffers[name & 63] = b;
+	return b;
+}
+
 GL_API void GL_APIENTRY glGenBuffers(GLsizei n, GLuint *names)
 {
 	int i;
 
 	if (n < 0)
 		GL_ERR(GL_INVALID_VALUE);
-	for (i = 0; i < n; i++)
-		names[i] = gl_cur->sh->next_buffer_name++;
+	/* the lowest free names, taken at once: see glGenTextures */
+	for (i = 0; i < n; i++) {
+		struct gl_context *c = gl_cur;
+		GLuint name = c->sh->next_buffer_name;
+		struct gl_buffer *b;
+
+		while (gl_buffer_lookup(c, name))
+			name++;
+		b = buffer_create(c, name);
+		if (!b)
+			GL_ERR(GL_OUT_OF_MEMORY);
+		b->gen_only = 1;
+		c->sh->next_buffer_name = name + 1;
+		names[i] = name;
+	}
 }
 
 GL_API GLboolean GL_APIENTRY glIsBuffer(GLuint name)
 {
-	return name && gl_buffer_lookup(gl_cur, name) != NULL;
+	struct gl_buffer *b = name ? gl_buffer_lookup(gl_cur, name) : NULL;
+
+	return b && !b->gen_only;
 }
 
 GL_API void GL_APIENTRY glBindBuffer(GLenum target, GLuint name)
@@ -178,17 +206,14 @@ GL_API void GL_APIENTRY glBindBuffer(GLenum target, GLuint name)
 
 	if (target != GL_ARRAY_BUFFER && target != GL_ELEMENT_ARRAY_BUFFER)
 		GL_ERR(GL_INVALID_ENUM);
-	if (name && !gl_buffer_lookup(c, name)) {
-		struct gl_buffer *b = calloc(1, sizeof(*b));
+	if (name) {
+		struct gl_buffer *b = gl_buffer_lookup(c, name);
 
 		if (!b)
+			b = buffer_create(c, name);
+		if (!b)
 			GL_ERR(GL_OUT_OF_MEMORY);
-		b->name = name;
-		b->usage = GL_STATIC_DRAW;
-		b->next = c->sh->buffers[name & 63];
-		c->sh->buffers[name & 63] = b;
-		if (name >= c->sh->next_buffer_name)
-			c->sh->next_buffer_name = name + 1;
+		b->gen_only = 0;
 	}
 	if (target == GL_ARRAY_BUFFER)
 		c->array_buffer = name;
@@ -216,6 +241,8 @@ GL_API void GL_APIENTRY glDeleteBuffers(GLsizei n, const GLuint *names)
 		*pp = b->next;
 		free(b->data);
 		free(b);
+		if (names[i] < c->sh->next_buffer_name)
+			c->sh->next_buffer_name = names[i];
 		if (c->array_buffer == names[i])
 			c->array_buffer = 0;
 		if (c->element_buffer == names[i])

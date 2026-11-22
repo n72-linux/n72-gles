@@ -171,7 +171,7 @@ struct mbx_backend {
 	uint8_t tl_const_ok[TL_NCONST];
 	float tl_vp[6];
 	int tl_vp_ok;
-	int opt_tl_strips, opt_tl_split;
+	int opt_tl_strips, opt_tl_split;	/* opt_tl_split: N72_GLES_VGP_SPLIT 0 never, 1 always, unset (-1) decided while running */
 	/*
 	 * Untransformed vertices take more words than the culled, clipped
 	 * triangles of the CPU path, and a scene holds max_words: a frame that
@@ -180,6 +180,19 @@ struct mbx_backend {
 	 * raised again while frames fit.
 	 */
 	uint32_t tl_budget, tl_frame_words, frame_words;
+	/*
+	 * Routing of T&L draws when a frame does not fit one scene (see
+	 * tl_route_update): which draws get the hardware, and whether a frame
+	 * is split into scenes for them. Decided per frame from what the last
+	 * frames needed and how long they took, not per application.
+	 */
+	int tl_split;			/* T&L draws may start new scenes (and go in pieces): no budget */
+	int tl_small_cpu;		/* draws of fewer than opt_tl_small vertices take the CPU path */
+	int opt_tl_small;		/* (N72_GLES_VGP_SMALL; 0: never) */
+	uint32_t tl_denied, tl_denied_big;	/* this frame: vertices of T&L draws refused for room (all, not small) */
+	int tlr_state, tlr_n, tlr_skip, tlr_quiet, tlr_hold, tlr_off, tlr_loose;
+	uint32_t tlr_sum, tlr_max, tlr_base, tlr_denied, tlr_words, tlr_sig;
+	uint64_t tlr_t;
 	int opt_tl_quads, opt_tl_mesh, opt_state_stats;
 	int frame_splits;	/* scenes rendered early because the stream was full */
 	int splitting;		/* the flush under way is one of those */
@@ -1818,6 +1831,14 @@ static int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 		count -= count % 3;
 	if (count < 3)
 		return 0;
+	/*
+	 * The frame does not fit one scene: a sprite or a glyph costs a program
+	 * selection and its constants here, more words than its transformed
+	 * vertices, so the CPU path takes those and the words go to the meshes
+	 * (tl_route_update).
+	 */
+	if (m->tl_small_cpu && count < m->opt_tl_small)
+		return -1;
 	fmt = tl->pos.type;
 	attr[nattr++] = &tl->pos;
 	if (lit) {
@@ -1893,16 +1914,22 @@ static int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 	      (tl->flags & BE_TL_CULL_CCW ? 0x40000u : 0) | (tl->flags & BE_TL_CULL_CW ? 0x80000u : 0);
 	hdr |= strips || tl->mode == GL_TRIANGLE_STRIP ? 0x40000000u : tl->mode == GL_TRIANGLES ? 0x70000000u : 0x50000000u;
 
-	if (!m->opt_tl_split) {
+	if (!m->tl_split) {
 		/*
-		 * Never start a new scene for a T&L draw: when it does not fit the
+		 * Do not start a new scene for a T&L draw: when it does not fit the
 		 * rest of this one, or the frame's budget, the CPU path takes it
-		 * (fewer words; it splits the scene only when it has to).
+		 * (fewer words; it splits the scene only when it has to). What is
+		 * refused is counted: tl_route_update decides from it whether
+		 * splitting should be tried.
 		 */
 		uint32_t need = TL_SETUP_WORDS + (uint32_t)count * (uint32_t)vw + (strips ? (uint32_t)count / 3 : 0) + 16;
 
-		if (count > chunk || m->nwords + need > m->max_words || m->tl_frame_words + need > m->tl_budget)
+		if (count > chunk || m->nwords + need > m->max_words || m->tl_frame_words + need > m->tl_budget) {
+			m->tl_denied += (uint32_t)count;
+			if (!m->opt_tl_small || count >= m->opt_tl_small)
+				m->tl_denied_big += (uint32_t)count;
 			return -1;
+		}
 	}
 	words_before = m->nwords;
 	for (start = 0; start + 2 < count; start += step) {
@@ -2122,9 +2149,194 @@ static void mbx_begin(struct backend *b, struct be_target *t)
  * rendered for another reason than a full stream: the scenes since the last
  * such point are what one frame put into the stream.
  */
+/*
+ * T&L routing, settled with the budget once a frame (as tl_budget_update
+ * counts frames: every scene rendered for another reason than a full stream).
+ *
+ * A frame that fits one scene with everything on the hardware needs none of
+ * this, and nothing here changes for it. For one that does not there are
+ * three ways out, and which is fastest depends on the application:
+ *
+ * 1. Small draws to the CPU path (tl_small_cpu). A quad through the vertex
+ *    processor costs its setup, some tens of words; transformed here it is
+ *    four vertices. Once a frame was tight (a draw was refused or a scene
+ *    was split) draws of fewer than opt_tl_small vertices go to the CPU and
+ *    the meshes get the room. Off again once the stream stays under a third
+ *    full.
+ *
+ * 2. The rest of the big draws to the CPU path, in one scene (the budget:
+ *    what this did alone before). Costs CPU time: some 4 us a vertex.
+ *
+ * 3. More scenes (tl_split). Costs the GPU a render pass a scene: about
+ *    12 ms for a full screen, whatever the pass holds.
+ *
+ * Between 2 and 3 no rule decides: Galaxy on Fire's menus (500 quads over
+ * lit meshes, 12000 vertices refused a frame) run at 9 frames a second with 2
+ * and 19 with 3; Spore, with its main thread and the GPU both near their
+ * limit, lost a whole render to 3. So both are timed. When the big draws
+ * refused in TLR_WIN frames come to TLR_BIG vertices a frame or more, the
+ * frames' times so far are the measure of 2; then 3 runs for as many frames
+ * (after TLR_SKIP to settle) and stays if it is at least 6 % faster. The
+ * loser is not tried again until the scene has changed (the words a frame
+ * takes, smoothed, moved by 30 %) or, after a refusal, TLR_HOLD frames have
+ * passed.
+ *
+ * N72_GLES_VGP_SPLIT=0 / 1 fix the answer (as before / always split);
+ * N72_GLES_VGP_SMALL=n sets the size for 1 (0: off).
+ */
+enum { TLR_IDLE, TLR_TRY, TLR_SPLIT, TLR_HELD };
+#define TLR_WIN		16
+#define TLR_SKIP	4
+#define TLR_BIG		2000u
+#define TLR_HOLD	600
+
+#ifdef N72_HOST
+uint64_t (*n72_host_clock)(void);	/* tests: the clock tl_route_update reads */
+int n72_host_tl_split, n72_host_tl_small_cpu;	/* tests: the routing in force */
+#endif
+
+static uint32_t tlr_window_time(struct mbx_backend *m)
+{
+	/* per frame, without the longest (a load, a stall) */
+	return m->tlr_n > 1 ? (m->tlr_sum - m->tlr_max) / (uint32_t)(m->tlr_n - 1) : m->tlr_sum;
+}
+
+static void tlr_window_reset(struct mbx_backend *m)
+{
+	m->tlr_n = 0;
+	m->tlr_sum = m->tlr_max = m->tlr_denied = 0;
+}
+
+static int tlr_scene_changed(struct mbx_backend *m)
+{
+	uint32_t a = m->tlr_words, b = m->tlr_sig, d = a > b ? a - b : b - a;
+
+	if (d * 10 <= b * 3) {
+		m->tlr_off = 0;
+		return 0;
+	}
+	return ++m->tlr_off >= 8;
+}
+
+/* N72_GLES_VGP_STATS=1 also logs what the routing decides */
+static void tlr_log(const char *what, uint32_t a, uint32_t b)
+{
+	static int on = -1;
+
+	if (on < 0)
+		on = getenv("N72_GLES_VGP_STATS") != NULL;
+	if (on)
+		fprintf(stderr, "n72-gles T&L routing: %s (%u, %u)\n", what, a, b);
+}
+
+static void tl_route_update(struct mbx_backend *m)
+{
+	uint64_t now;
+	uint32_t dt;
+	int tight = m->tl_denied || m->frame_splits;
+
+	/* 1: small draws */
+	if (m->opt_tl_small) {
+		if (tight) {
+			if (!m->tl_small_cpu)
+				tlr_log("small draws to the CPU path (vertices refused, words of the frame)", m->tl_denied, m->frame_words);
+			m->tl_small_cpu = 1;
+			m->tlr_loose = 0;
+		} else if (m->tl_small_cpu && m->frame_words < m->max_words / 3 && ++m->tlr_loose >= 60) {
+			m->tl_small_cpu = 0;
+			tlr_log("small draws back on the hardware (words of the frame)", m->frame_words, 0);
+		}
+	}
+	if (m->opt_tl_split >= 0)
+		goto out;
+
+	/* 2 or 3 */
+#ifdef N72_HOST
+	now = n72_host_clock ? n72_host_clock() : now_us();
+#else
+	now = now_us();
+#endif
+	dt = m->tlr_t && now - m->tlr_t < 250000u ? (uint32_t)(now - m->tlr_t) : 250000u;
+	m->tlr_t = now;
+	m->tlr_words += ((int32_t)m->frame_words - (int32_t)m->tlr_words) / 8;	/* smoothed: frames of several targets alternate */
+	m->tlr_sum += dt;
+	if (dt > m->tlr_max)
+		m->tlr_max = dt;
+	m->tlr_denied += m->tl_denied_big;
+	m->tlr_n++;
+
+	switch (m->tlr_state) {
+	case TLR_IDLE:
+		if (m->tlr_n < TLR_WIN)
+			break;
+		if (m->tlr_denied >= TLR_BIG * TLR_WIN) {
+			m->tlr_base = tlr_window_time(m);
+			m->tlr_sig = m->tlr_words;
+			m->tlr_state = TLR_TRY;
+			m->tlr_skip = TLR_SKIP;
+			m->tl_split = 1;
+			tlr_log("trying split frames (us a frame in one scene, big vertices refused a frame)", m->tlr_base,
+				m->tlr_denied / TLR_WIN);
+		}
+		tlr_window_reset(m);
+		break;
+	case TLR_TRY:
+		if (m->tlr_skip) {
+			if (!--m->tlr_skip)
+				tlr_window_reset(m);
+			break;
+		}
+		if (m->tlr_n < TLR_WIN)
+			break;
+		tlr_log(tlr_window_time(m) * 100u < m->tlr_base * 94u ? "split frames kept (us a frame split, in one scene)" :
+			"split frames dropped (us a frame split, in one scene)", tlr_window_time(m), m->tlr_base);
+		if (tlr_window_time(m) * 100u < m->tlr_base * 94u) {
+			m->tlr_state = TLR_SPLIT;
+			m->tlr_sig = m->tlr_words;	/* (the words of split frames: more than before) */
+			m->tlr_quiet = m->tlr_off = 0;
+		} else {
+			m->tlr_state = TLR_HELD;
+			m->tlr_hold = TLR_HOLD;
+			m->tlr_off = 0;
+			m->tl_split = 0;
+		}
+		tlr_window_reset(m);
+		break;
+	case TLR_SPLIT:
+		/* nothing split for a while, or another scene: decide again */
+		m->tlr_quiet = m->frame_splits ? 0 : m->tlr_quiet + 1;
+		if (m->tlr_quiet >= 60 || tlr_scene_changed(m)) {
+			if (m->tlr_quiet >= 60)
+				m->tl_budget = m->max_words;	/* everything fits one scene now */
+			tlr_log("split frames ended (frames without a split, smoothed words)", (uint32_t)m->tlr_quiet, m->tlr_words);
+			m->tlr_state = TLR_IDLE;
+			m->tl_split = 0;
+			tlr_window_reset(m);
+		}
+		break;
+	case TLR_HELD:
+		if (!--m->tlr_hold || tlr_scene_changed(m)) {
+			m->tlr_state = TLR_IDLE;
+			tlr_window_reset(m);
+		}
+		break;
+	}
+out:
+	m->tl_denied = m->tl_denied_big = 0;
+#ifdef N72_HOST
+	n72_host_tl_split = m->tl_split;
+	n72_host_tl_small_cpu = m->tl_small_cpu;
+#endif
+}
+
 static void tl_budget_update(struct mbx_backend *m)
 {
-	if (m->tl_frame_words) {
+	int split = m->tl_split;	/* (as this frame was drawn) */
+
+	tl_route_update(m);
+	if (split) {
+		/* no budget while frames are split for T&L: it is kept for afterwards */
+	} else if (m->tl_frame_words) {
 		if (m->frame_splits) {
 			/* it overflowed with T&L draws in it: give them less next time */
 			uint32_t used = m->tl_frame_words < m->tl_budget ? m->tl_frame_words : m->tl_budget;
@@ -2387,7 +2599,9 @@ struct backend *be_mbx_create(int fd)
 	tl_pld_ahead = env_int("N72_GLES_PLD", 18);
 	m->opt_tl_mesh = env_int("N72_GLES_VGP_MESH", 1);	/* big non-indexed lists: one index list per mesh, in strip order */
 	m->opt_tl_quads = env_int("N72_GLES_VGP_QUADS", 1);	/* non-indexed lists: repeated vertices found by comparing, then strips */
-	m->opt_tl_split = env_int("N72_GLES_VGP_SPLIT", 0);	/* 1: T&L draws may start new scenes (and go in pieces); no budget */
+	m->opt_tl_split = env_int("N72_GLES_VGP_SPLIT", -1);	/* T&L draws may start new scenes (and go in pieces; no budget): 1 always, 0 never, unset: timed (tl_route_update) */
+	m->tl_split = m->opt_tl_split > 0;
+	m->opt_tl_small = env_int("N72_GLES_VGP_SMALL", 16);	/* draws below this many vertices: CPU path while frames are tight (0: never) */
 	m->opt_blend_type = env_int("N72_GLES_BLEND_TYPE", 1);
 	{
 		const char *e = getenv("N72_GLES_BLEND_MODE");

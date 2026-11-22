@@ -51,8 +51,6 @@ static struct gl_renderbuffer *rb_create(struct gl_context *c, GLuint name)
 	r->name = name;
 	r->next = c->rb_hash[name & 15];
 	c->rb_hash[name & 15] = r;
-	if (name >= c->next_rb_name)
-		c->next_rb_name = name + 1;
 	return r;
 }
 
@@ -66,8 +64,6 @@ static struct gl_framebuffer *fb_create(struct gl_context *c, GLuint name)
 	f->dirty = 1;
 	f->next = c->fb_hash[name & 15];
 	c->fb_hash[name & 15] = f;
-	if (name >= c->next_fb_name)
-		c->next_fb_name = name + 1;
 	return f;
 }
 
@@ -305,12 +301,14 @@ GL_API void GL_APIENTRY glGenRenderbuffersOES(GLsizei n, GLuint *names)
 	if (n < 0)
 		GL_ERR(GL_INVALID_VALUE);
 	for (i = 0; i < n; i++) {
+		/* the lowest free name (next_rb_name: the lowest that may be free): see glGenTextures */
 		GLuint name = c->next_rb_name ? c->next_rb_name : 1;
 
 		while (rb_lookup(c, name))
 			name++;
 		if (!rb_create(c, name))
 			GL_ERR(GL_OUT_OF_MEMORY);
+		c->next_rb_name = name + 1;
 		names[i] = name;
 	}
 }
@@ -362,6 +360,8 @@ GL_API void GL_APIENTRY glDeleteRenderbuffersOES(GLsizei n, const GLuint *names)
 			;
 		*pp = r->next;
 		rb_release(c, r);
+		if (r->name < c->next_rb_name)
+			c->next_rb_name = r->name;
 		free(r);
 	}
 	gl_fbo_validate(c);
@@ -458,12 +458,14 @@ GL_API void GL_APIENTRY glGenFramebuffersOES(GLsizei n, GLuint *names)
 	if (n < 0)
 		GL_ERR(GL_INVALID_VALUE);
 	for (i = 0; i < n; i++) {
+		/* the lowest free name, as for renderbuffers */
 		GLuint name = c->next_fb_name ? c->next_fb_name : 1;
 
 		while (fb_lookup(c, name))
 			name++;
 		if (!fb_create(c, name))
 			GL_ERR(GL_OUT_OF_MEMORY);
+		c->next_fb_name = name + 1;
 		names[i] = name;
 	}
 }
@@ -514,6 +516,8 @@ GL_API void GL_APIENTRY glDeleteFramebuffersOES(GLsizei n, const GLuint *names)
 		for (pp = &c->fb_hash[f->name & 15]; *pp != f; pp = &(*pp)->next)
 			;
 		*pp = f->next;
+		if (f->name < c->next_fb_name)
+			c->next_fb_name = f->name;
 		free(f);
 	}
 }

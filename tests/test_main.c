@@ -382,6 +382,63 @@ static void test_lighting(void)
 	teardown();
 }
 
+/*
+ * Object names: glGen* gives the lowest free names (a deleted name comes
+ * back), takes them at once, and glIsTexture/glIsBuffer say no until the
+ * first bind.
+ */
+static void test_names(void)
+{
+	GLuint t[4], u, b[3], f[2], r[2], x;
+
+	printf("object names (lowest free, reused)\n");
+	setup(0);
+	glGenTextures(3, t);
+	CHECK(t[0] && t[1] == t[0] + 1 && t[2] == t[0] + 2, "three textures in a row (%u %u %u)", t[0], t[1], t[2]);
+	glGenTextures(1, &t[3]);
+	CHECK(t[3] != t[0] && t[3] != t[1] && t[3] != t[2], "a generated name is taken before it is bound");
+	CHECK(!glIsTexture(t[1]), "not a texture before the first bind");
+	glBindTexture(GL_TEXTURE_2D, t[1]);
+	CHECK(glIsTexture(t[1]), "a texture after it");
+	glDeleteTextures(1, &t[1]);
+	glGenTextures(1, &u);
+	CHECK(u == t[1], "the deleted name comes back (%u, was %u)", u, t[1]);
+	glDeleteTextures(1, &t[0]);	/* never bound */
+	glDeleteTextures(1, &t[2]);
+	glGenTextures(1, &x);
+	CHECK(x == t[0], "the lowest of two free names (%u, wanted %u)", x, t[0]);
+	glBindTexture(GL_TEXTURE_2D, t[2]);	/* a name of the application's own choosing */
+	glGenTextures(1, &t[0]);
+	CHECK(t[0] != t[2] && t[0] != x && t[0] != u && t[0] != t[3], "a name made by binding is not given out (%u)", t[0]);
+	glBindTexture(GL_TEXTURE_2D, 0);
+	glDeleteTextures(1, &t[0]); glDeleteTextures(1, &t[2]); glDeleteTextures(1, &t[3]);
+	glDeleteTextures(1, &u); glDeleteTextures(1, &x);
+
+	glGenBuffers(3, b);
+	CHECK(b[1] == b[0] + 1 && b[2] == b[0] + 2 && !glIsBuffer(b[0]), "three buffers in a row, none bound yet");
+	glBindBuffer(GL_ARRAY_BUFFER, b[0]);
+	CHECK(glIsBuffer(b[0]), "a buffer after the bind");
+	glBindBuffer(GL_ARRAY_BUFFER, 0);
+	glDeleteBuffers(1, &b[0]);
+	glGenBuffers(1, &x);
+	CHECK(x == b[0], "the deleted buffer name comes back");
+	glDeleteBuffers(1, &x); glDeleteBuffers(2, &b[1]);
+
+	glGenFramebuffersOES(2, f);
+	glGenRenderbuffersOES(2, r);
+	glDeleteFramebuffersOES(1, &f[0]);
+	glDeleteRenderbuffersOES(1, &r[0]);
+	glGenFramebuffersOES(1, &x);
+	CHECK(x == f[0], "the deleted framebuffer name comes back");
+	glDeleteFramebuffersOES(1, &x);
+	glGenRenderbuffersOES(1, &x);
+	CHECK(x == r[0], "the deleted renderbuffer name comes back");
+	glDeleteRenderbuffersOES(1, &x);
+	glDeleteFramebuffersOES(1, &f[1]);
+	glDeleteRenderbuffersOES(1, &r[1]);
+	CHECK(glGetError() == GL_NO_ERROR, "no error");
+}
+
 static void test_texture(void)
 {
 	static const GLfloat uv01[] = { 0, 0, 1, 0, 1, 1, 0, 1 }, uv02[] = { 0, 0, 2, 0, 2, 1, 0, 1 };
@@ -2508,6 +2565,33 @@ static void sc_overflow(void)	/* six draws of which two fit a 30000-word scene a
 		glDrawElements(GL_TRIANGLES, 3000, GL_UNSIGNED_SHORT, vg_long_idx);
 	}
 }
+/* a menu: the six big draws of sc_overflow, then 150 quads, each with a matrix of its own */
+static void sc_menu(void)
+{
+	static const GLfloat q[] = { -0.05f, -0.05f, 0, 0.05f, -0.05f, 0, 0.05f, 0.05f, 0, -0.05f, 0.05f, 0 };
+	static const GLushort qi[] = { 0, 1, 2, 0, 2, 3 };
+	int i;
+
+	sc_overflow();
+	glVertexPointer(3, GL_FLOAT, 0, q);
+	for (i = 0; i < 150; i++) {
+		glLoadIdentity();
+		glTranslatef(-0.9f + 0.012f * (float)i, 0.5f - 0.006f * (float)i, -4.f);
+		glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, qi);
+	}
+}
+
+/* the clock of the routing tests: a frame takes route_us_split if it was drawn with splitting on */
+extern uint64_t (*n72_host_clock)(void);
+extern int n72_host_tl_split, n72_host_tl_small_cpu;
+static uint64_t route_now;
+static uint32_t route_us_one, route_us_split;
+static uint64_t route_clock(void)
+{
+	route_now += n72_host_tl_split ? route_us_split : route_us_one;
+	return route_now;
+}
+
 static void sc_fog(void)
 {
 	static const GLfloat fc[] = { 0.5f, 0.5f, 0.5f, 1 };
@@ -2857,6 +2941,86 @@ static void test_vgp(void)
 		teardown();
 		setenv("N72_GLES_VGP", "0", 1);
 	}
+	/*
+	 * Routing while running (be_mbx.c tl_route_update), with a clock of the
+	 * test's own: a frame of sc_menu, quads over big draws, does not fit a
+	 * scene. The quads go to the CPU path at once; splitting is tried after
+	 * a window of frames and kept or dropped by what the frames then took.
+	 */
+	{
+		static const struct { const char *name; uint32_t us_one, us_split; int keeps; } cases[] = {
+			{ "routing: split frames are faster", 100000, 50000, 1 },
+			{ "routing: split frames are slower", 50000, 100000, 0 },
+			{ "routing: no difference", 50000, 49000, 0 },
+		};
+		unsigned k;
+
+		for (k = 0; k < sizeof(cases) / sizeof(cases[0]); k++) {
+			int f, small_at = -1, try_at = -1, back_at = -1, split_end, quads_cpu = 0, scenes = 0, vgp = 0;
+
+			vgp_scene_name = cases[k].name;
+			route_us_one = cases[k].us_one; route_us_split = cases[k].us_split; route_now = 1000000;
+			n72_host_clock = route_clock;
+			setenv("N72_GLES_VGP", "1", 1);
+			setup(1);
+			for (f = 0; f < 120; f++) {
+				glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+				host_ta_log_count = 0;
+				sc_menu();
+				eglSwapBuffers(dpy, surf);
+				if (n72_host_tl_small_cpu && small_at < 0)
+					small_at = f;
+				if (n72_host_tl_split && try_at < 0)
+					try_at = f;
+				if (try_at >= 0 && !n72_host_tl_split && back_at < 0)
+					back_at = f;
+				if (f == 119) {
+					ta_walk(&vs);
+					quads_cpu = vs.pass_prims; scenes = vs.scenes; vgp = vs.vgp_prims;
+				}
+			}
+			split_end = n72_host_tl_split;
+			CHECK(small_at >= 0 && small_at <= 2, "%s: small draws leave the hardware at once (frame %d)", vgp_scene_name, small_at);
+			CHECK(try_at >= 15 && try_at <= 40, "%s: splitting is tried after a window of frames (frame %d)", vgp_scene_name, try_at);
+			if (cases[k].keeps) {
+				CHECK(split_end && back_at < 0, "%s: and kept (%d, back at %d)", vgp_scene_name, split_end, back_at);
+				CHECK(scenes >= 2 && vgp >= 6 && quads_cpu > 0,
+				      "%s: all six big draws on the hardware over %d scenes, quads on the CPU (%d T&L, %d passthrough primitives)",
+				      vgp_scene_name, scenes, vgp, quads_cpu);
+			} else {
+				CHECK(!split_end && back_at > try_at && back_at <= try_at + 24, "%s: and dropped after its window (%d, back at %d)",
+				      vgp_scene_name, split_end, back_at);
+			}
+			glDisableClientState(GL_VERTEX_ARRAY);
+			teardown();
+		}
+		/* a frame that fits: nothing changes */
+		{
+			int f, any = 0, vgp0 = 0, pass0 = 0;
+
+			vgp_scene_name = "routing: a frame that fits";
+			setup(1);
+			for (f = 0; f < 60; f++) {
+				glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+				host_ta_log_count = 0;
+				sc_two_draws();
+				eglSwapBuffers(dpy, surf);
+				any |= n72_host_tl_small_cpu | n72_host_tl_split;
+				if (f == 0) {
+					ta_walk(&vs);
+					vgp0 = vs.vgp_prims; pass0 = vs.pass_prims;	/* (the clear is a passthrough primitive) */
+				}
+			}
+			ta_walk(&vs);
+			CHECK(!any && vgp0 >= 2 && vs.vgp_prims == vgp0 && vs.pass_prims == pass0 && vs.scenes == 1,
+			      "%s: frame 60 as frame 1, one scene (%d T&L, %d passthrough; first %d, %d)",
+			      vgp_scene_name, vs.vgp_prims, vs.pass_prims, vgp0, pass0);
+			glDisableClientState(GL_VERTEX_ARRAY);
+			teardown();
+		}
+		n72_host_clock = NULL;
+		setenv("N72_GLES_VGP", "0", 1);
+	}
 	unsetenv("N72_GLES_MAX_WORDS");
 	/* word-level checks on one stream: section definition, code load, state block with the window transform */
 	{
@@ -2990,6 +3154,7 @@ int main(void)
 	test_scissor_and_viewport();
 	test_cull();
 	test_lighting();
+	test_names();
 	test_texture();
 	test_blend_alpha_fog();
 	test_lines_points();

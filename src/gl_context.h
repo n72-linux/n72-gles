@@ -236,6 +236,7 @@ struct backend *be_sw_create(void);
 
 struct gl_texture {
 	GLuint name;
+	uint8_t gen_only;		/* from glGenTextures, not bound yet: not a texture to glIsTexture */
 	int w, h;			/* level 0, as given to glTexImage2D */
 	int sw, sh;			/* storage size: at least 8 (images below 8 px are replicated) */
 	int lw, lh;			/* log2 of the storage size */
@@ -281,6 +282,7 @@ struct gl_buffer {
 	void *data;
 	GLsizeiptr size;
 	GLenum usage;
+	uint8_t gen_only;		/* from glGenBuffers, not bound yet */
 	struct gl_buffer *next;
 };
 
@@ -341,9 +343,9 @@ struct gl_framebuffer {
 struct gl_shared {
 	int refs;
 	struct gl_texture *tex_hash[64];
-	GLuint next_tex_name;
+	GLuint next_tex_name;		/* the lowest name that may be free (glGenTextures) */
 	struct gl_buffer *buffers[64];	/* hash */
-	GLuint next_buffer_name;
+	GLuint next_buffer_name;	/* the same for buffers */
 	struct gl_context *members[GLES_MAX_SHARE_MEMBERS];
 	int nmembers;
 };
