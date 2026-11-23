@@ -12,7 +12,7 @@
  * such point are what one frame put into the stream.
  */
 /*
- * T&L routing, settled with the budget once a frame (as tl_budget_update
+ * T&L routing, settled with the budget once a frame (as mbx_tl_budget_update
  * counts frames: every scene rendered for another reason than a full stream).
  *
  * A frame that fits one scene with everything on the hardware needs none of
@@ -112,9 +112,9 @@ static void tl_route_update(struct mbx_backend *m)
 
 	/* 2 or 3 */
 #ifdef N72_HOST
-	now = n72_host_clock ? n72_host_clock() : now_us();
+	now = n72_host_clock ? n72_host_clock() : mbx_now_us();
 #else
-	now = now_us();
+	now = mbx_now_us();
 #endif
 	dt = m->tlr_t && now - m->tlr_t < 250000u ? (uint32_t)(now - m->tlr_t) : 250000u;
 	m->tlr_t = now;
@@ -189,7 +189,7 @@ out:
 #endif
 }
 
-void tl_budget_update(struct mbx_backend *m)
+void mbx_tl_budget_update(struct mbx_backend *m)
 {
 	int split = m->tl_split;	/* (as this frame was drawn) */
 

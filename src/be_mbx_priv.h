@@ -183,22 +183,22 @@ static inline void bb_draw(struct mbx_backend *m)
 
 /*
  * Hidden: a visible global of a -fPIC build is interposable, which would keep the
- * compiler from inlining end_block, reserve and mbx_state into their callers in be_mbx.c.
+ * compiler from inlining mbx_end_block, mbx_reserve and mbx_state into their callers in be_mbx.c.
  */
 #pragma GCC visibility push(hidden)
 
 /* be_mbx.c */
-uint64_t now_us(void);
-int env_int(const char *n, int def);
-int reserve(struct mbx_backend *m, uint32_t n);
-void end_block(struct mbx_backend *m);
+uint64_t mbx_now_us(void);
+int mbx_env_int(const char *n, int def);
+int mbx_reserve(struct mbx_backend *m, uint32_t n);
+void mbx_end_block(struct mbx_backend *m);
 void mbx_state(struct backend *b, const struct be_state *s);
 
 /* be_mbx_tnl.c */
 int mbx_draw_tl(struct backend *b, const struct be_tl *tl);
 
 /* be_mbx_route.c */
-void tl_budget_update(struct mbx_backend *m);
+void mbx_tl_budget_update(struct mbx_backend *m);
 
 #pragma GCC visibility pop
 

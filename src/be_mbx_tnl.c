@@ -980,16 +980,16 @@ int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 		uint32_t need = TL_SETUP_WORDS + (uint32_t)n * (uint32_t)vw + (strips ? (uint32_t)n / 3 : 0) + 16, before;
 
 		step = tl->mode == GL_TRIANGLE_STRIP && start + n < count ? n - 2 : n;
-		end_block(m);
-		if (reserve(m, need)) {
+		mbx_end_block(m);
+		if (mbx_reserve(m, need)) {
 			/* the scene is full: render what it holds and go on in a new one */
 			if (m->drew) {
 				m->splitting = 1;
 				b->ops->flush(b);
 				mbx_state(b, &m->cur_state);
-				end_block(m);
+				mbx_end_block(m);
 			}
-			if (reserve(m, need))
+			if (mbx_reserve(m, need))
 				return drawn ? 0 : -1;
 		}
 		before = m->nwords;
@@ -1064,7 +1064,7 @@ int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 		static const char *dump_dir;
 
 		if (min < 0) {
-			min = env_int("N72_GLES_LOG_BIG", 0);
+			min = mbx_env_int("N72_GLES_LOG_BIG", 0);
 			dump_dir = getenv("N72_GLES_DUMP_BIG");
 		}
 		count = tl->count;

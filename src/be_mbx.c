@@ -62,7 +62,7 @@ static const uint32_t texfmt_bits[] = {
 	[BE_TEX_ARGB1555] = 0x00000, [BE_TEX_A8] = 0x14000, [BE_TEX_L8] = 0x14000, [BE_TEX_LA88] = 0x10000,
 };
 
-uint64_t now_us(void)
+uint64_t mbx_now_us(void)
 {
 	struct timespec ts;
 
@@ -70,7 +70,7 @@ uint64_t now_us(void)
 	return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
 }
 
-int env_int(const char *n, int def)
+int mbx_env_int(const char *n, int def)
 {
 	const char *e = getenv(n);
 
@@ -79,7 +79,7 @@ int env_int(const char *n, int def)
 
 /* ----------------------------------------------------------- the stream */
 
-int reserve(struct mbx_backend *m, uint32_t n)
+int mbx_reserve(struct mbx_backend *m, uint32_t n)
 {
 	if (m->nwords + n > m->cap) {
 		uint32_t cap = m->cap ? m->cap * 2 : (TA_INITIAL_WORDS < m->max_words ? TA_INITIAL_WORDS : m->max_words);
@@ -98,7 +98,7 @@ int reserve(struct mbx_backend *m, uint32_t n)
 	return 0;
 }
 
-void end_block(struct mbx_backend *m)
+void mbx_end_block(struct mbx_backend *m)
 {
 	if (m->block_tris) {
 		put(m, 3);
@@ -111,7 +111,7 @@ void end_block(struct mbx_backend *m)
 static void preamble(struct mbx_backend *m)
 {
 	m->nwords = 0;
-	reserve(m, 64);
+	mbx_reserve(m, 64);
 	put(m, 0x10000010); put(m, 0);
 	put(m, 0x10000073); put(m, 0x22200e00); put(m, TSP_PLAIN); put(m, 0); put(m, FMT_XYZC); put(m, 0);
 	put(m, HDR_LIST); put(m, VGP_ENABLES);
@@ -121,7 +121,7 @@ static void preamble(struct mbx_backend *m)
 	put(m, 3);
 	m->preamble_words = m->nwords;
 	if (m->opt_stats)
-		m->t_scene = now_us();
+		m->t_scene = mbx_now_us();
 	m->drew = 0;
 	m->have_state = 0;
 	m->block_tris = 0;
@@ -145,8 +145,8 @@ static void emit_state(struct mbx_backend *m, uint32_t isp, uint32_t tsp, const 
 	if (m->have_state && isp == m->last_isp && tsp == m->last_tsp && fmt == m->last_fmt &&
 	    (!textured || !memcmp(tex, m->last_tex, ntex * 4)))
 		return;
-	end_block(m);
-	reserve(m, 24);
+	mbx_end_block(m);
+	mbx_reserve(m, 24);
 	put(m, 0x10000000 | 0x63 | (textured ? 0x4 : 0));
 	put(m, isp);
 	put(m, tsp);
@@ -169,8 +169,8 @@ static void emit_state(struct mbx_backend *m, uint32_t isp, uint32_t tsp, const 
 /* Draw-mask rectangle (hardware scissor): bit 12 of the ISP word enables drawing inside. */
 static void mask_rect(struct mbx_backend *m, int enable, float x, float y, float w, float h, int fullscreen_tri)
 {
-	end_block(m);
-	reserve(m, 32);
+	mbx_end_block(m);
+	mbx_reserve(m, 32);
 	put(m, 0x10000073); put(m, ISP_MASK_RECT | (enable ? 0x1000 : 0)); put(m, TSP_PLAIN); put(m, 0);
 	put(m, FMT_XYZ); put(m, 0);
 	put(m, HDR_STRIP); put(m, VGP_ENABLES);
@@ -524,7 +524,7 @@ void mbx_state(struct backend *b, const struct be_state *s)
 		int want = (s->flags & BE_BLEND) != 0;
 
 		if (want != m->blend_scene && m->drew) {
-			end_block(m);
+			mbx_end_block(m);
 			b->ops->flush(b);
 		}
 		m->blend_scene = want;
@@ -536,7 +536,7 @@ void mbx_state(struct backend *b, const struct be_state *s)
 	apply_scissor(m, s);
 	emit_state(m, isp, tsp, (s->flags & BE_TEXTURE) ? tex : NULL, fmt);
 	if (hdr != m->last_hdr) {
-		end_block(m);
+		mbx_end_block(m);
 		m->last_hdr = hdr;
 	}
 	if (s->flags & BE_TEXTURE)
@@ -580,7 +580,7 @@ static void mbx_draw(struct backend *b, enum be_prim prim, const struct be_verte
 	}
 	switch (prim) {
 	case BE_TRIANGLES:
-		if (reserve(m, (uint32_t)n * vw + n / 3 * 4 + 8))
+		if (mbx_reserve(m, (uint32_t)n * vw + n / 3 * 4 + 8))
 			goto full;
 		for (i = 0; i + 2 < n; i += 3) {
 			/*
@@ -594,7 +594,7 @@ static void mbx_draw(struct backend *b, enum be_prim prim, const struct be_verte
 			    !memcmp(&v[i + 3], &v[i], sizeof(*v)) &&
 			    !memcmp(&v[i + 4], &v[i + 2], sizeof(*v))) {
 				if (m->block_tris && (!m->block_strip || m->opt_quad_strips == 2))
-					end_block(m);
+					mbx_end_block(m);
 				if (!m->block_tris) {
 					put(m, HDR_STRIP);
 					put(m, VGP_ENABLES);
@@ -611,11 +611,11 @@ static void mbx_draw(struct backend *b, enum be_prim prim, const struct be_verte
 				m->block_tris += 2;
 				i += 3;
 				if (m->block_tris >= BLOCK_TRIS)
-					end_block(m);
+					mbx_end_block(m);
 				continue;
 			}
 			if (m->block_strip)
-				end_block(m);
+				mbx_end_block(m);
 			if (!m->block_tris) {
 				put(m, m->last_hdr);
 				put(m, VGP_ENABLES);
@@ -624,7 +624,7 @@ static void mbx_draw(struct backend *b, enum be_prim prim, const struct be_verte
 			put_vertex(m, &v[i + 1], fmt);
 			put_vertex(m, &v[i + 2], fmt);
 			if (++m->block_tris >= BLOCK_TRIS)
-				end_block(m);
+				mbx_end_block(m);
 		}
 		b->stat_tris += n / 3;
 		break;
@@ -632,10 +632,10 @@ static void mbx_draw(struct backend *b, enum be_prim prim, const struct be_verte
 	return;
 full:
 	/* stream full: render what we have and continue in a new scene */
-	end_block(m);
+	mbx_end_block(m);
 	m->splitting = 1;
 	b->ops->flush(b);
-	if (reserve(m, (uint32_t)n * 8 + 64) == 0) {
+	if (mbx_reserve(m, (uint32_t)n * 8 + 64) == 0) {
 		mbx_state(b, &m->cur_state);
 		mbx_draw(b, prim, v, n, size);
 	}
@@ -653,7 +653,7 @@ static void mbx_clear(struct backend *b, uint32_t mask, uint32_t abgr, float dep
 	if (!b->frame_open)
 		return;
 	if (m->blend_scene && m->drew) {	/* back to a normal scene first */
-		end_block(m);
+		mbx_end_block(m);
 		b->ops->flush(b);
 	}
 	m->blend_scene = 0;
@@ -670,8 +670,8 @@ static void mbx_clear(struct backend *b, uint32_t mask, uint32_t abgr, float dep
 		}
 	}
 	m->drew = 1;
-	end_block(m);
-	reserve(m, 48);
+	mbx_end_block(m);
+	mbx_reserve(m, 48);
 	/* the clear must ignore a hardware scissor mask; the front end clips the rect itself */
 	if (m->sc_sent) {
 		mask_rect(m, 1, 0, 0, (float)t->width, (float)t->height, 1);
@@ -722,8 +722,8 @@ static int mbx_be_flush(struct backend *b)
 		m->splitting = 0;
 		return 0;
 	}
-	end_block(m);
-	if (reserve(m, 2))
+	mbx_end_block(m);
+	if (mbx_reserve(m, 2))
 		return -1;
 	put(m, 0xf0000000);
 	memset(&fr, 0, sizeof(fr));
@@ -792,7 +792,7 @@ static int mbx_be_flush(struct backend *b)
 	 */
 	if (m->opt_async && !async_off && !t->sync)
 		fr.flags |= MBX_TA_ASYNC | (fence_off ? 0 : MBX_TA_FENCE);
-	t_sub = m->opt_stats ? now_us() : 0;
+	t_sub = m->opt_stats ? mbx_now_us() : 0;
 	ret = mbx_ta_submit(m->fd, &fr);
 	if (ret && errno == EINVAL && (fr.flags & MBX_TA_FENCE)) {
 		fence_off = 1;		/* an older kernel: no fences */
@@ -821,7 +821,7 @@ static int mbx_be_flush(struct backend *b)
 	if (m->splitting)
 		m->frame_splits++;
 	else
-		tl_budget_update(m);
+		mbx_tl_budget_update(m);
 	m->splitting = 0;
 	b->stat_ta_us += fr.ta_us;
 	if (!(fr.flags & MBX_TA_ASYNC))
@@ -831,7 +831,7 @@ static int mbx_be_flush(struct backend *b)
 			strerror(errno), fr.stage, fr.status, m->nwords);
 	else if (m->opt_stats)
 		fprintf(stderr, "be_mbx: %u words, TA %u us, render %u us, ioctl %u us, since scene start %u us\n",
-			m->nwords, fr.ta_us, fr.flags & MBX_TA_ASYNC ? 0 : fr.render_us, (unsigned)(now_us() - t_sub),
+			m->nwords, fr.ta_us, fr.flags & MBX_TA_ASYNC ? 0 : fr.render_us, (unsigned)(mbx_now_us() - t_sub),
 			(unsigned)(t_sub - m->t_scene));
 	if (!ret)
 		t->undefined = 0;
@@ -934,15 +934,15 @@ struct backend *be_mbx_create(int fd)
 	m->b.ops = &mbx_ops;
 	m->b.frame_id = next_frame_id();
 	m->fd = fd;
-	m->opt_async = env_int("N72_GLES_ASYNC", 1);
-	m->opt_twiddle = env_int("N72_GLES_TWIDDLE", 1);	/* iOS twiddles glTexImage2D textures: linear ones fetch far slower (bilinear full-screen quad 11.1 -> 5.4 ms) */
-	m->opt_mipmap = env_int("N72_GLES_MIPMAP", 0);
-	m->opt_quad_strips = env_int("N72_GLES_QUAD_STRIPS", 1);
-	m->opt_tl_strips = env_int("N72_GLES_VGP_STRIPS", 1);	/* indexed lists: chain triangles that share an edge into strips */
+	m->opt_async = mbx_env_int("N72_GLES_ASYNC", 1);
+	m->opt_twiddle = mbx_env_int("N72_GLES_TWIDDLE", 1);	/* iOS twiddles glTexImage2D textures: linear ones fetch far slower (bilinear full-screen quad 11.1 -> 5.4 ms) */
+	m->opt_mipmap = mbx_env_int("N72_GLES_MIPMAP", 0);
+	m->opt_quad_strips = mbx_env_int("N72_GLES_QUAD_STRIPS", 1);
+	m->opt_tl_strips = mbx_env_int("N72_GLES_VGP_STRIPS", 1);	/* indexed lists: chain triangles that share an edge into strips */
 	m->opt_state_stats = getenv("N72_GLES_STATE_STATS") != NULL;
-	m->opt_tl_mesh = env_int("N72_GLES_VGP_MESH", 1);	/* big non-indexed lists: one index list per mesh, in strip order */
-	m->opt_tl_quads = env_int("N72_GLES_VGP_QUADS", 1);	/* non-indexed lists: repeated vertices found by comparing, then strips */
-	m->opt_tl_split = env_int("N72_GLES_VGP_SPLIT", -1);	/* T&L draws may start new scenes (and go in pieces; no budget): 1 always, 0 never, unset: timed (tl_route_update) */
+	m->opt_tl_mesh = mbx_env_int("N72_GLES_VGP_MESH", 1);	/* big non-indexed lists: one index list per mesh, in strip order */
+	m->opt_tl_quads = mbx_env_int("N72_GLES_VGP_QUADS", 1);	/* non-indexed lists: repeated vertices found by comparing, then strips */
+	m->opt_tl_split = mbx_env_int("N72_GLES_VGP_SPLIT", -1);	/* T&L draws may start new scenes (and go in pieces; no budget): 1 always, 0 never, unset: timed (tl_route_update) */
 	m->tl_split = m->opt_tl_split > 0;
 	{
 		const char *e = getenv("N72_GLES_BLEND_SCENE");
@@ -955,15 +955,15 @@ struct backend *be_mbx_create(int fd)
 		 */
 		m->opt_blend_scene = e && !strcmp(e, "nodepth") ? 2 : e && !strcmp(e, "load") ? 1 : 0;
 	}
-	m->opt_small_frames = env_int("N72_GLES_SMALL_FRAMES", 1);
+	m->opt_small_frames = mbx_env_int("N72_GLES_SMALL_FRAMES", 1);
 	m->b.small_frames = m->opt_small_frames;
-	m->opt_verbose = env_int("N72_GLES_VERBOSE", 0);
-	m->opt_stats = env_int("N72_GLES_STATS", 0);
-	m->max_words = (uint32_t)env_int("N72_GLES_MAX_WORDS", TA_MAX_WORDS);
+	m->opt_verbose = mbx_env_int("N72_GLES_VERBOSE", 0);
+	m->opt_stats = mbx_env_int("N72_GLES_STATS", 0);
+	m->max_words = (uint32_t)mbx_env_int("N72_GLES_MAX_WORDS", TA_MAX_WORDS);
 	if (m->max_words < 4096)
 		m->max_words = 4096;
 	m->tl_budget = m->max_words;
-	if (reserve(m, 4096)) {
+	if (mbx_reserve(m, 4096)) {
 		free(m);
 		return NULL;
 	}
