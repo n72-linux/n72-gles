@@ -4,7 +4,7 @@
  *
  * Builds the TA word stream MBXGLEngine would build for the passthrough
  * vertex format (screen-space vertices, see n72-ramboot/GPU.md "Real 3D")
- * and submits it with MBX_IOC_TA_FRAME: one scene per frame (or per
+ * and submits it with the render node's TA_FRAME ioctl: one scene per frame (or per
  * glFlush / glFinish / glReadPixels / texture hazard, the later scenes
  * loading the colour and depth buffers left by the earlier ones).
  *
@@ -1863,9 +1863,12 @@ static int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 		 * stream can be made.
 		 */
 		static int min = -1, left = 8;
+		static const char *dump_dir;
 
-		if (min < 0)
+		if (min < 0) {
 			min = env_int("N72_GLES_LOG_BIG", 0);
+			dump_dir = getenv("N72_GLES_DUMP_BIG");
+		}
 		count = tl->count;
 		if (min > 0 && count >= min && left > 0 && src[0].stride && aligned) {
 			left--;
@@ -1884,13 +1887,13 @@ static int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 					src[0].words > 2 ? (double)p[2] : 0.);
 			}
 			fprintf(stderr, "\n");
-			if (getenv("N72_GLES_DUMP_BIG")) {
+			if (dump_dir) {
 				/* the whole arrays, for looking at the mesh offline: count, attributes, then per
 				 * attribute its element size and count elements */
 				char name[256];
 				FILE *f;
 
-				snprintf(name, sizeof(name), "%s/big_%d_%d.bin", getenv("N72_GLES_DUMP_BIG"), count, left);
+				snprintf(name, sizeof(name), "%s/big_%d_%d.bin", dump_dir, count, left);
 				f = fopen(name, "wb");
 				if (f) {
 					uint32_t hdr2[2] = { (uint32_t)count, (uint32_t)nattr };
