@@ -97,9 +97,7 @@ void gl_context_init(struct gl_context *c)
 	c->opt_hw_scissor = env_int("N72_GLES_HW_SCISSOR", 0);
 	c->opt_vp_scissor = env_int("N72_GLES_VP_SCISSOR", 2);
 	c->opt_vgp = env_int("N72_GLES_VGP", 0);
-	c->opt_fast2d = env_int("N72_GLES_FAST2D", 1);
 	c->opt_hw_lines = env_int("N72_GLES_HW_LINES", 0);
-	c->opt_fog_pass = env_int("N72_GLES_FOG_PASS", 1);
 	c->guard_band = (float)env_int("N72_GLES_GUARD_PCT", 25) / 100.f + 1.f;
 	c->vp_w = c->vp_h = 0;		/* set when a surface is made current */
 }
@@ -331,30 +329,6 @@ void gl_update_bstate(struct gl_context *c)
 			s->scissor_w = x1 - x0;
 			s->scissor_h = y1 - y0;
 		}
-	}
-	{
-		/*
-		 * Debugging GPU cost: N72_GLES_DBG bits drop a feature from every
-		 * draw (1 blending, 2 texturing, 4 depth test and write, 8 alpha
-		 * test); compare render times with N72_GLES_STATS=1 N72_GLES_ASYNC=0.
-		 */
-		static int dbg = -1;
-
-		if (dbg < 0)
-			dbg = getenv("N72_GLES_DBG") ? (int)strtol(getenv("N72_GLES_DBG"), NULL, 0) : 0;
-		if (dbg & 1) {
-			s->flags &= ~BE_BLEND;
-			s->blend_src = 1;
-			s->blend_dst = 0;
-		}
-		if (dbg & 2)
-			s->flags &= ~BE_TEXTURE;
-		if (dbg & 4) {
-			s->flags &= ~(BE_DEPTH_TEST | BE_DEPTH_WRITE);
-			s->depth_func = 7;
-		}
-		if (dbg & 8)
-			s->flags &= ~BE_ALPHA_TEST;
 	}
 	c->state_dirty = 0;
 }

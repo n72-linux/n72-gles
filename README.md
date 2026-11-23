@@ -121,19 +121,12 @@ brackets):
 
 | Switch | What it tests | Expected |
 | --- | --- | --- |
-| `./es1cube -b -D` | blending without a depth buffer: ISP bits 31:29 src / 28:26 dst factor codes, bit 25 blend on, bit 13 translucent object | **works on the device** (also `N72_GLES_BLEND_MODE=pt`, and A8 textures `-F a8 -b -D`) |
+| `./es1cube -b -D` | blending without a depth buffer: ISP bits 31:29 src / 28:26 dst factor codes, bit 25 blend on, bit 13 translucent object | **works on the device** (also A8 textures `-F a8 -b -D`) |
 | `./es1cube -b` | blended objects in a scene that carries the depth buffer | **device result: nothing drawn** in every encoding (translucent, punch-through, destination-as-texture); the default policy `N72_GLES_BLEND_SCENE=nodepth` therefore renders blended objects in a scene of their own without the depth buffer (depth test skipped for them). Experiments below. |
 | `N72_GLES_BLEND_SCENE=none ./es1cube -b -A` | one scene, blended objects with `glDepthFunc(GL_ALWAYS)` (ISP depth bits = the no-depth encoding, frame still has `MBX_TA_DEPTH`) | cube visible = the depth *compare* of blended objects is the problem, not the frame flag |
 | `N72_GLES_BLEND_SCENE=none ./es1cube -b -Z` | depth writes kept on for the blended cube (ISP bit 7 clear) | |
 | `N72_GLES_BLEND_SCENE=load ./es1cube -b` | blended objects in a second scene with `MBX_TA_DEPTH_LOAD` | cube visible (correctly occluded) = the proper fix; nothing = DEPTH_LOAD scenes render nothing (check with `N72_GLES_MAX_WORDS=4096 ./es1gears`: split scenes, half the gears missing?) |
-| `N72_GLES_BLEND_SCENE=none N72_GLES_DEPTH_LOAD=1 ./es1cube -b` | every scene loads the depth buffer (zeroed at allocation, then our clear primitive writes 1.0) | |
-| `N72_GLES_BLEND_SCENE=none N72_GLES_NO_DEPTH_CLEAR=1 ./es1cube -b` | no depth clear primitive: the background depth register (0x6dc = 1.0) alone | |
-| `N72_GLES_BLEND_SCENE=none N72_GLES_TAFLAGS=0x4 ./es1cube -b` | `MBX_TA_NO_BG_DEPTH` (0x6dc not written) | |
-| `N72_GLES_BLEND_MODE=pt ./es1cube -b` | MBXGLEngine's encoding for blended objects on surfaces without a depth buffer: punch-through type (ISP bit 14) + TSP alpha test GREATER 0 (`0x80000000`), factors in the ISP | half-transparent cube (punch-through objects are known to render) |
-| `N72_GLES_BLEND_MODE=tex ./es1cube -b` | MBX2D's way (the kernel's proven type 7/9 blits): opaque object sampling the target as a 1024x1024 texture, blend in the combine word (`0xa1104620`; textured: unit 0 `0xa6887610` / A8 `0xe6887610`, unit 1 target `0xab504ea0`, format 0x22503); the pending scene is rendered before each blended draw | half-transparent cube; `-F a8 -b` white squares over the clear colour. `N72_GLES_COMBINE0/1=<hex>` override the words |
-| `N72_GLES_VIEWPORT_WORDS=1 ./es1cube -b` | GL's first state block (0x100001ff: + region clip, six viewport words, depth epsilon) in case the translucent sorter needs the z range | blending works = the words were the missing piece |
 | `./es1cube -b -D` | translucent objects without a depth buffer (0x85c bits 18/19 clear, 0x610 = 0x30000) | |
-| `N72_GLES_ISP_SET=<hex>` / `N72_GLES_ISP_XOR=<hex>` | replace / flip bits of the ISP word of blended state | |
 | `./es1cube -a` | alpha test: TSP bits 31:29 func, 28:21 ref; ISP bit 14 punch-through | the dark checker squares are holes (you see the inside faces) |
 | `./es1cube -F 565` / `4444` / `5551` / `a8` / `l8` / `la88` / `rgb` | texture formats (word 1 bits 17:14 = 0x4000 / 0x8000 / 0 / 0x14000 / 0x14000 / 0x10000 / 0x18000) and the combine-table class rows | the same checkerboard (a8: only the holes' alpha, with `-b`; l8: grey) |
 | `./es1cube -e replace` / `decal` / `blend` / `add` | texture environment combine words | replace: unlit texture; decal: like replace on RGBA; blend: dark squares turn green (env colour); add: brighter |
@@ -144,12 +137,7 @@ brackets):
 | `N72_GLES_HW_LINES=1 ./es1cube -w` / `-p` | hardware line strips (`0x68020000`, float half width) and points (`0xe8020000`, half size) | the same |
 | `N72_GLES_HW_CULL=1 ./es1cube` | culling by the primitive header bits (0x40000 = cull CCW on screen, 0x80000 = cull CW) instead of on the CPU | the same cube; inside-out faces = the two bits are swapped |
 | `N72_GLES_HW_SCISSOR=1` + an app using glScissor | draw-mask objects (ISP `0x22206f80` clear rect, `0x22207f80` enable rect) instead of CPU clipping | (es1* do not scissor; the host test suite covers the words) |
-| `N72_GLES_DISCARD=1 ./es1cube -s` | `MBX_TA_DISCARD` when the frame starts with a full clear (skips the background load) | same picture, lower render_us in `N72_GLES_STATS=1` |
-| `N72_GLES_DITHER=1`, `N72_GLES_CLKGATE=1` | `MBX_TA_DITHER`, `MBX_TA_CLKGATE` | same picture / maybe faster |
-| `N72_GLES_BLOCK_TRIS=N` | triangles per list block [32]; try 1 and 256 | same picture; failures at large N = a per-object vertex limit |
-| `N72_GLES_PREAMBLE=0` | drop the PRN739 dummy triangle | same picture |
 | `N72_GLES_GUARD_PCT=0` | no guard band: clip every triangle exactly to the viewport [25 %] | same picture (slower CPU) |
-| `N72_GLES_FOG_PASS=0 ./es1cube -f` | fog folded into the vertex colour only (default: a second blended pass for textured geometry) | fogged cube either way |
 | `./es1cube -g 160x240` | a window smaller than the screen (TA width/height < stride) | cube in the top-left quarter |
 | `N72_NOFLIP=1 ./es1cube` | 2D-copy presentation instead of page flips | same, possible tearing |
 | `./es1tri -D` | no depth buffer at all | same triangle |
@@ -297,7 +285,7 @@ GLES 1.1 Common profile entry points, float and fixed-point variants:
   `GL_NORMALIZE`, `GL_RESCALE_NORMAL`, `GL_LIGHT_MODEL_AMBIENT`.
 - Fog (LINEAR/EXP/EXP2) per vertex: for untextured geometry it is folded into
   the vertex colour (exact per vertex); for textured geometry a second,
-  blended pass with the fog colour is drawn (`N72_GLES_FOG_PASS`), because the
+  blended pass with the fog colour is drawn, because the
   TA passthrough vertex format has no fog slot (the real GL computes fog on
   the VGP vertex processor, which we do not use).
 - Raster state: depth test/func/mask, clears (colour/depth, honouring the
@@ -322,7 +310,7 @@ GLES 1.1 Common profile entry points, float and fixed-point variants:
 - Batching: one TA scene per frame. The whole frame's words go into one
   user buffer (grown as needed, 4 MiB cap) and one `MBX_IOC_TA_FRAME` at
   `eglSwapBuffers`. State blocks are emitted only when the ISP/TSP/texture
-  words change; triangles go into list blocks of `N72_GLES_BLOCK_TRIS`.
+  words change; triangles go into list blocks of 32 (`BLOCK_TRIS` in be_mbx.c).
 - EGL 1.4 subset: `eglGetDisplay(EGL_DEFAULT_DISPLAY)`, Initialize/Terminate,
   two configs (XRGB8888 with a 24-bit depth buffer, id 1; without, id 2;
   `eglChooseConfig` orders by `EGL_DEPTH_SIZE`), GLES 1 contexts,
@@ -512,7 +500,7 @@ re-specified ARGB8888 streams (`gl_tex_make_rt`) are linear and uncached.
    region headers.
 2. **Parameter-buffer-full handling** (status 0x20): a partial render and
    resume, as iOS does, instead of failing the frame; or at least the PB high
-   water mark in `mbx_ta_frame` so `N72_GLES_BLOCK_TRIS` and the per-frame
+   water mark in `mbx_ta_frame` so the list block size and the per-frame
    triangle budget can be tuned (large scenes will otherwise fail whole).
 3. **dma-buf import/export** on `/dev/mbx` for the KMS present path above.
 5. **A higher `MBX_TA_MAX_WORDS`** (65536 now) and a stream the driver does

@@ -466,7 +466,7 @@ struct gl_context {
 	float out_size;
 
 	/* options (env N72_GLES_*) */
-	int opt_hw_cull, opt_hw_scissor, opt_hw_lines, opt_fog_pass, opt_fast2d;
+	int opt_hw_cull, opt_hw_scissor, opt_hw_lines;
 	int opt_vp_scissor;		/* a viewport that does not cover the target: hardware scissor to it, draws stay on the
 					 * VGP. 0 never, 1 always, 2 where the mask is cheap (gl_vp_scissor) */
 	int scissor_empty;		/* the hardware scissor leaves nothing: draws are dropped (set with bstate) */

@@ -780,7 +780,7 @@ static void fog_pass_flush(struct draw_env *e)
  * 2D fast path (UI text and images): an affine transform (w = 1), one
  * colour, no lighting, fog or culling, float arrays. Vertices go straight
  * to window coordinates; only triangles that touch a clip plane (scissor,
- * guard band, z) take the general clipper. N72_GLES_FAST2D=0 disables it.
+ * guard band, z) take the general clipper.
  */
 struct fast_aux { float x, y, z; uint32_t oc; };
 
@@ -808,7 +808,7 @@ static int fast_tris(struct draw_env *e, GLint first, GLsizei count, const uint8
 	struct fast_aux *ax = (struct fast_aux *)(wv + n);
 	float gb = c->guard_band, us = 1.f, vs = 1.f, tu = 0.f, tv = 0.f;
 
-	if (!c->opt_fast2d || !e->const_col || e->cull || e->fog_pass || c->en_clip[0] ||
+	if (!e->const_col || e->cull || e->fog_pass || c->en_clip[0] ||
 	    m[3] != 0.f || m[7] != 0.f || m[11] != 0.f || m[15] != 1.f ||
 	    va->type != GL_FLOAT || vsz < 2 || vsz > 3)
 		return 0;
@@ -1001,20 +1001,6 @@ static void draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 	if (c->scissor_empty)
 		return;
 	gl_state_stats(c, count);
-	{
-		/* N72_GLES_DBG, attributing GPU cost: 16 skips draws from render-target
-		 * textures, 32 draws of more than 100 vertices, 64 all others */
-		static int dbg = -1;
-
-		if (dbg < 0)
-			dbg = getenv("N72_GLES_DBG") ? (int)strtol(getenv("N72_GLES_DBG"), NULL, 0) : 0;
-		if (dbg & 0x70) {
-			int rt = (c->bstate.flags & BE_TEXTURE) && c->bstate.tex->rt;
-
-			if (rt ? (dbg & 16) : count > 100 ? (dbg & 32) : (dbg & 64))
-				return;
-		}
-	}
 	c->be->ops->state(c->be, &c->bstate);
 	if (dt_on)
 		dt[3] = dt_now();
@@ -1054,7 +1040,7 @@ static void draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 	if (e.const_col)
 		e.const_abgr = pack_abgr(c->color[0], c->color[1], c->color[2], c->color[3]);
 	e.textured = (c->bstate.flags & BE_TEXTURE) != 0;
-	e.fog_pass = c->en_fog && e.textured && c->opt_fog_pass;
+	e.fog_pass = c->en_fog && e.textured;
 	e.cull = c->en_cull && !(c->bstate.flags & (BE_CULL_CW | BE_CULL_CCW)) ? (int)c->cull_face : 0;
 	/* the software cull test assumes the y-down flip; a y-up FBO target
 	 * mirrors the winding back */

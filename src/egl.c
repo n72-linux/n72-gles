@@ -454,18 +454,6 @@ static void dump_frame(struct egl_surface *s)
 	fclose(f);
 }
 
-static int swap_discard(void)
-{
-	static int v = -1;
-
-	if (v < 0) {
-		const char *e = getenv("N72_GLES_SWAP_DISCARD");
-
-		v = e ? atoi(e) != 0 : 1;
-	}
-	return v;
-}
-
 static void surface_set_buffer(struct egl_surface *s, int idx)
 {
 	struct be_target *b = &s->present.buf[idx];
@@ -478,9 +466,9 @@ static void surface_set_buffer(struct egl_surface *s, int idx)
 	/*
 	 * EGL_BUFFER_DESTROYED (the default swap behaviour): a newly acquired
 	 * buffer holds an older frame nobody may rely on, so its first scene
-	 * skips the background load (N72_GLES_SWAP_DISCARD=0 keeps loading it).
+	 * skips the background load.
 	 */
-	s->target.undefined = swap_discard();
+	s->target.undefined = 1;
 }
 
 /*

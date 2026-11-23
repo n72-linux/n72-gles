@@ -51,6 +51,7 @@
 
 #define TA_INITIAL_WORDS	(64 * 1024)
 #define TA_MAX_WORDS		65536		/* apple-mbx refuses longer streams (MBX_TA_MAX_WORDS): the scene is split (N72_GLES_MAX_WORDS) */
+#define BLOCK_TRIS		32		/* triangles per list block */
 
 #define HDR_STRIP	0x48000000u
 #define HDR_LIST	0x78020000u
@@ -60,8 +61,6 @@
 #define FMT_XYZ		0x3u
 #define FMT_XYZC	0x503u
 #define FMT_XYZCUV	0x2503u
-#define FMT_XYZCUV2	0x22503u	/* two texture coordinate sets */
-#define DEST_TEX_SIZE	1024.f		/* the blit path declares the target as a 1024x1024 texture */
 #define TSP_PLAIN	0xe0000000u
 #define ISP_CLEAR_COLOR	0x22200e80u	/* flat, always, no depth write */
 #define ISP_CLEAR_DEPTH	0x22200f00u	/* always, depth write, no colour write */
@@ -76,6 +75,7 @@
 #define TL_SLOT		2		/* our sections: TL_SLOT .. TL_SLOT + TL_NSLOTS - 1 */
 #define TL_NSLOTS	4		/* programs kept loaded in a scene */
 #define TL_NBUILT	4		/* built programs remembered (from scene to scene too) */
+#define TL_SMALL	16		/* draws below this many vertices: CPU path while frames are tight */
 #define TL_ADDR		16
 #define TL_MAX_INS	104		/* 16 .. 119 */
 #define TL_NCONST	0x50
@@ -179,8 +179,7 @@ struct mbx_backend {
 	 * frames needed and how long they took, not per application.
 	 */
 	int tl_split;			/* T&L draws may start new scenes (and go in pieces): no budget */
-	int tl_small_cpu;		/* draws of fewer than opt_tl_small vertices take the CPU path */
-	int opt_tl_small;		/* (N72_GLES_VGP_SMALL; 0: never) */
+	int tl_small_cpu;		/* draws of fewer than TL_SMALL vertices take the CPU path */
 	uint32_t tl_denied, tl_denied_big;	/* this frame: vertices of T&L draws refused for room (all, not small) */
 	int tlr_state, tlr_n, tlr_skip, tlr_quiet, tlr_hold, tlr_off, tlr_loose;
 	uint32_t tlr_sum, tlr_max, tlr_base, tlr_denied, tlr_words, tlr_sig;
@@ -192,18 +191,10 @@ struct mbx_backend {
 	/* options */
 	int opt_quad_strips, block_strip;
 	int opt_async;
-	int opt_preamble, opt_discard, opt_dither, opt_twiddle, opt_mipmap, opt_block_tris, opt_verbose;
-	int opt_blend_type, opt_clkgate;
-	int opt_blend_mode;	/* 0 translucent object (GL), 1 punch-through object, 2 destination as a texture (MBX2D style) */
+	int opt_twiddle, opt_mipmap, opt_verbose;
 	int opt_blend_scene;	/* with a depth buffer: 0 same scene (default), 1 own scene (DEPTH_LOAD), 2 own scene without the depth buffer */
-	int opt_depth_load, opt_no_depth_clear;
-	uint32_t opt_taflags;
 	int blend_scene;	/* the open scene holds blended objects only (opt_blend_scene 2: rendered without depth) */
-	int opt_vp_words;	/* first state block of a scene carries the viewport words + epsilon, like GL's 0x100001ff */
-	long opt_combine0, opt_combine1;	/* combine word overrides for the blend-by-texture path (-1: defaults) */
-	int dest_unit;		/* blend-by-texture: texture unit sampling the target (-1 none) */
-	int vp_sent;
-	uint32_t timeout_ms, max_words;
+	uint32_t max_words;
 	int opt_stats;
 	uint64_t t_scene;	/* scene start (N72_GLES_STATS) */
 };
@@ -272,14 +263,12 @@ static void preamble(struct mbx_backend *m)
 	m->nwords = 0;
 	reserve(m, 64);
 	put(m, 0x10000010); put(m, 0);
-	if (m->opt_preamble) {
-		put(m, 0x10000073); put(m, 0x22200e00); put(m, TSP_PLAIN); put(m, 0); put(m, FMT_XYZC); put(m, 0);
-		put(m, HDR_LIST); put(m, VGP_ENABLES);
-		put(m, 0); put(m, fbits(-2.f)); put(m, 0); put(m, 0); put(m, 0);
-		put(m, 0); put(m, fbits(-2.f)); put(m, fbits(1.f)); put(m, 0); put(m, 0);
-		put(m, 0); put(m, fbits(-1.f)); put(m, 0); put(m, 0); put(m, 0);
-		put(m, 3);
-	}
+	put(m, 0x10000073); put(m, 0x22200e00); put(m, TSP_PLAIN); put(m, 0); put(m, FMT_XYZC); put(m, 0);
+	put(m, HDR_LIST); put(m, VGP_ENABLES);
+	put(m, 0); put(m, fbits(-2.f)); put(m, 0); put(m, 0); put(m, 0);
+	put(m, 0); put(m, fbits(-2.f)); put(m, fbits(1.f)); put(m, 0); put(m, 0);
+	put(m, 0); put(m, fbits(-1.f)); put(m, 0); put(m, 0); put(m, 0);
+	put(m, 3);
 	m->preamble_words = m->nwords;
 	if (m->opt_stats)
 		m->t_scene = now_us();
@@ -291,7 +280,6 @@ static void preamble(struct mbx_backend *m)
 	m->full_clear_first = 0;
 	m->bb_w = m->bb_h = 0;
 	m->clear_first = 0;
-	m->vp_sent = 0;
 	/* nothing is known about the vertex processor's program and constants in a new scene */
 	memset(m->tl_slot, 0, sizeof(m->tl_slot));
 	m->tl_slots_used = 0;
@@ -302,55 +290,24 @@ static void preamble(struct mbx_backend *m)
 
 static void emit_state(struct mbx_backend *m, uint32_t isp, uint32_t tsp, const uint32_t *tex, uint32_t fmt)
 {
-	int textured = tex != NULL, ntex = fmt == FMT_XYZCUV2 ? 6 : 3;
-	uint32_t bits;
+	int textured = tex != NULL, ntex = 3;
 
 	if (m->have_state && isp == m->last_isp && tsp == m->last_tsp && fmt == m->last_fmt &&
 	    (!textured || !memcmp(tex, m->last_tex, ntex * 4)))
 		return;
 	end_block(m);
 	reserve(m, 24);
-	bits = 0x63 | (textured ? (ntex == 6 ? 0xc : 0x4) : 0);
-	if (m->opt_vp_words && !m->vp_sent) {
-		/*
-		 * GL's first state block of a scene (0x100001ff): region clip control
-		 * (bit 4), the six viewport words (bit 7: x offset, x scale, y
-		 * offset, y scale, z offset, z scale; GL's window transform) and
-		 * the depth epsilon 1e-5f (bit 8).
-		 */
-		struct be_target *t = m->b.target;
+	put(m, 0x10000000 | 0x63 | (textured ? 0x4 : 0));
+	put(m, isp);
+	put(m, tsp);
+	if (textured) {
+		int i;
 
-		bits |= 0x10 | 0x80 | 0x100;
-		m->vp_sent = 1;
-		put(m, 0x10000000 | bits);
-		put(m, isp);
-		put(m, tsp);
-		if (textured) {
-			int i;
-
-			for (i = 0; i < ntex; i++)
-				put(m, tex[i]);
-		}
-		put(m, 0);			/* region clip */
-		put(m, fmt);
-		put(m, 0);
-		put(m, fbits(t->width * 0.5f)); put(m, fbits(t->width * 0.5f));
-		put(m, fbits(t->height * 0.5f)); put(m, fbits(-(float)t->height * 0.5f));
-		put(m, fbits(0.5f)); put(m, fbits(0.5f));
-		put(m, 0x3727c5ac);
-	} else {
-		put(m, 0x10000000 | bits);
-		put(m, isp);
-		put(m, tsp);
-		if (textured) {
-			int i;
-
-			for (i = 0; i < ntex; i++)
-				put(m, tex[i]);
-		}
-		put(m, fmt);
-		put(m, 0);
+		for (i = 0; i < ntex; i++)
+			put(m, tex[i]);
 	}
+	put(m, fmt);
+	put(m, 0);
 	if (textured)
 		memcpy(m->last_tex, tex, ntex * 4);
 	m->last_isp = isp;
@@ -399,7 +356,7 @@ static inline void bb_all(struct mbx_backend *m)
 /* triangles the front end clipped to its viewport and scissor box */
 static inline void bb_draw(struct mbx_backend *m)
 {
-	if (!m->b.ext_w || m->dest_unit >= 0)
+	if (!m->b.ext_w)
 		bb_all(m);
 	else
 		bb_add(m, m->b.ext_w, m->b.ext_h);
@@ -681,7 +638,7 @@ static void build_words(struct mbx_backend *m, const struct be_state *s, uint32_
 		w |= 0x02000000 | sc << 29 | dc << 26;
 		if (s->blend_src == 10)
 			w |= 0x20;
-		if (m->opt_blend_type && !(sc == 1 && dc == 0) && !(sc == 0 && dc == 1))
+		if (!(sc == 1 && dc == 0) && !(sc == 0 && dc == 1))
 			w |= 0x2000;
 	} else {
 		w |= 0x22000000;
@@ -689,53 +646,10 @@ static void build_words(struct mbx_backend *m, const struct be_state *s, uint32_
 	if (s->flags & BE_ALPHA_TEST) {
 		w = (w & ~0x2000u) | 0x4000;
 		*tsp = (uint32_t)s->alpha_func << 29 | (uint32_t)s->alpha_ref << 21;
-	} else if (blend && m->opt_blend_mode == 1) {
-		/*
-		 * MBXGLEngine's own encoding for blended objects on surfaces without
-		 * a depth buffer (_SetupControlWords): punch-through object type with
-		 * an alpha test "GREATER 0" in the TSP word, blend factors in the ISP.
-		 */
-		w = (w & ~0x2000u) | 0x4000;
-		*tsp = 0x80000000;
 	} else {
 		*tsp = TSP_PLAIN;
 	}
-	m->dest_unit = -1;
-	if (blend && m->opt_blend_mode == 2) {
-		/*
-		 * MBX2D's way (the kernel's type 7/9 blits, proven on the device):
-		 * an opaque object that samples the target as a texture and blends
-		 * in the TSP combine stage. The target is declared 1024x1024, linear,
-		 * clamp; texture coordinates are pixel / 1024. The scene so far is
-		 * rendered first (mbx_state), so the sampled target is up to date.
-		 */
-		struct be_target *t = m->b.target;
-		uint32_t stride_px = t->stride / 4, dw1, dw2;
-
-		dw1 = 0x18000 | 0xa7700000 | (stride_px & 8 ? 1 : 0);
-		dw2 = (t->gpu >> 7 & 0x3ffff) | (stride_px >> 4) << 18 | 0x0e000000;
-		w &= 0x03ffffff;		/* no ISP blend factors: ONE/ZERO + unit on */
-		w |= 0x22000000;
-		w &= ~0x2000u;
-		if (s->flags & BE_TEXTURE) {
-			tex_words(m, s, tex, &passes);
-			tex[2] = m->opt_combine0 >= 0 ? (uint32_t)m->opt_combine0 :
-				 s->tex->texclass == BE_TEXCLASS_A ? 0xe6887610 : 0xa6887610;
-			tex[3] = dw1;
-			tex[4] = dw2;
-			tex[5] = m->opt_combine1 >= 0 ? (uint32_t)m->opt_combine1 : 0xab504ea0;
-			w |= 2u << 17 | 0x10000;
-			*fmt = FMT_XYZCUV2;
-			m->dest_unit = 1;
-		} else {
-			tex[0] = dw1;
-			tex[1] = dw2;
-			tex[2] = m->opt_combine0 >= 0 ? (uint32_t)m->opt_combine0 : 0xa1104620;
-			w |= 1u << 17;
-			*fmt = FMT_XYZCUV;
-			m->dest_unit = 0;
-		}
-	} else if (s->flags & BE_TEXTURE) {
+	if (s->flags & BE_TEXTURE) {
 		tex_words(m, s, tex, &passes);
 		w |= (uint32_t)passes << 17;
 		if (s->tex_env == 2) {	/* BLEND: env colour A6 R5 G5 B5 in the TSP word's low 21 bits */
@@ -757,20 +671,6 @@ static void build_words(struct mbx_backend *m, const struct be_state *s, uint32_
 	}
 	if (!(s->flags & BE_COLOR_WRITE))
 		w |= 0x100;
-	if (blend) {			/* debugging the blend encoding */
-		static long set = -2, x = -2;
-
-		if (set == -2) {
-			const char *e = getenv("N72_GLES_ISP_SET");
-			const char *f = getenv("N72_GLES_ISP_XOR");
-
-			set = e ? (long)strtoul(e, NULL, 0) : -1;
-			x = f ? (long)strtoul(f, NULL, 0) : 0;
-		}
-		if (set >= 0)
-			w = (uint32_t)set;
-		w ^= (uint32_t)x;
-	}
 	*isp = w;
 
 	*hdr = HDR_LIST;
@@ -791,11 +691,6 @@ static void mbx_state(struct backend *b, const struct be_state *s)
 	uint32_t isp, tsp, tex[6] = { 0 }, fmt, hdr;
 
 	m->cur_state = *s;
-	if ((s->flags & BE_BLEND) && m->opt_blend_mode == 2 && m->drew) {
-		/* the blended object samples the target: what was drawn before must be in it */
-		end_block(m);
-		b->ops->flush(b);
-	}
 	if (b->target->depth_gpu && m->opt_blend_scene) {
 		/*
 		 * Blended objects vanish from scenes that carry the depth buffer
@@ -816,7 +711,7 @@ static void mbx_state(struct backend *b, const struct be_state *s)
 	m->cur_tsp = tsp;
 	memcpy(m->cur_tex, tex, sizeof(m->cur_tex));
 	apply_scissor(m, s);
-	emit_state(m, isp, tsp, ((s->flags & BE_TEXTURE) || m->dest_unit >= 0) ? tex : NULL, fmt);
+	emit_state(m, isp, tsp, (s->flags & BE_TEXTURE) ? tex : NULL, fmt);
 	if (hdr != m->last_hdr) {
 		end_block(m);
 		m->last_hdr = hdr;
@@ -835,18 +730,8 @@ static inline void put_vertex(struct mbx_backend *m, const struct be_vertex *v, 
 	put(m, fbits(v->z));
 	put(m, v->abgr);
 	if (fmt == FMT_XYZCUV) {
-		if (m->dest_unit == 0) {	/* the target as the only texture: pixel / 1024 */
-			put(m, fbits(v->x * (1.f / DEST_TEX_SIZE)));
-			put(m, fbits(v->y * (1.f / DEST_TEX_SIZE)));
-		} else {
-			put(m, fbits(v->u));
-			put(m, fbits(v->v));
-		}
-	} else if (fmt == FMT_XYZCUV2) {
 		put(m, fbits(v->u));
 		put(m, fbits(v->v));
-		put(m, fbits(v->x * (1.f / DEST_TEX_SIZE)));
-		put(m, fbits(v->y * (1.f / DEST_TEX_SIZE)));
 	}
 }
 
@@ -854,7 +739,7 @@ static void mbx_draw(struct backend *b, enum be_prim prim, const struct be_verte
 {
 	struct mbx_backend *m = (struct mbx_backend *)b;
 	uint32_t fmt = m->last_fmt;
-	int vw = fmt == FMT_XYZCUV2 ? 9 : fmt == FMT_XYZCUV ? 7 : 5, i;
+	int vw = fmt == FMT_XYZCUV ? 7 : 5, i;
 
 	if (!b->frame_open)
 		return;
@@ -905,7 +790,7 @@ static void mbx_draw(struct backend *b, enum be_prim prim, const struct be_verte
 				put_vertex(m, &v[i + 5], fmt);
 				m->block_tris += 2;
 				i += 3;
-				if (m->block_tris >= (uint32_t)m->opt_block_tris)
+				if (m->block_tris >= BLOCK_TRIS)
 					end_block(m);
 				continue;
 			}
@@ -918,7 +803,7 @@ static void mbx_draw(struct backend *b, enum be_prim prim, const struct be_verte
 			put_vertex(m, &v[i], fmt);
 			put_vertex(m, &v[i + 1], fmt);
 			put_vertex(m, &v[i + 2], fmt);
-			if (++m->block_tris >= (uint32_t)m->opt_block_tris)
+			if (++m->block_tris >= BLOCK_TRIS)
 				end_block(m);
 		}
 		b->stat_tris += n / 3;
@@ -1319,7 +1204,7 @@ static inline int tl_degenerate(const struct tl_src *pos, uint32_t e, int words_
  */
 #define TL_WIN	96
 
-static int tl_pld_ahead = 18;	/* vertices (three pairs) */
+#define TL_PLD_AHEAD	18	/* vertices (three pairs) */
 
 struct tl_quads {
 	int pat[3];		/* the last pair: second triangle's vertex k = first's pat[k], -2 = a new one */
@@ -1340,17 +1225,15 @@ static int tl_window_indices(uint16_t *idx, const struct tl_src *s, int ns, int 
 		 * The arrays of a big batch are not in the cache (far larger
 		 * than it): start the lines of the pairs after next loading
 		 * while this one is worked on (PLD; harmless past the end).
-		 * N72_GLES_PLD: how many vertices ahead (0: no prefetch).
 		 */
-		if (tl_pld_ahead)
-			for (k = 0; k < ns; k++) {
-				const uint8_t *ahead = s[k].ptr + (e + (uint32_t)tl_pld_ahead) * s[k].stride;
-				uint32_t span = 6 * s[k].stride, off;
+		for (k = 0; k < ns; k++) {
+			const uint8_t *ahead = s[k].ptr + (e + TL_PLD_AHEAD) * s[k].stride;
+			uint32_t span = 6 * s[k].stride, off;
 
-				/* every cache line of the pair that far ahead (a PLD fetches one) */
-				for (off = 0; off < span; off += 32)
-					__builtin_prefetch(ahead + off);
-			}
+			/* every cache line of the pair that far ahead (a PLD fetches one) */
+			for (off = 0; off < span; off += 32)
+				__builtin_prefetch(ahead + off);
+		}
 		d0 = tl_degenerate(&s[0], e, words_ok);
 		d1 = tl_degenerate(&s[0], e + 3, words_ok);
 
@@ -1821,7 +1704,7 @@ static int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 	uint16_t win0[TL_WIN];		/* the indices of a list that fits one window (win0_n of them; -1: not made) */
 	int win0_n = -1;
 
-	if (!b->frame_open || m->dest_unit >= 0 || !tl->pos.ptr)
+	if (!b->frame_open || !tl->pos.ptr)
 		return -1;
 	if (textured != ((m->cur_state.flags & BE_TEXTURE) != 0) || (lit && !tl->nrm.ptr) || (textured && !tl->tex.ptr))
 		return -1;
@@ -1835,7 +1718,7 @@ static int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 	 * vertices, so the CPU path takes those and the words go to the meshes
 	 * (tl_route_update).
 	 */
-	if (m->tl_small_cpu && count < m->opt_tl_small)
+	if (m->tl_small_cpu && count < TL_SMALL)
 		return -1;
 	fmt = tl->pos.type;
 	attr[nattr++] = &tl->pos;
@@ -1924,7 +1807,7 @@ static int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 
 		if (count > chunk || m->nwords + need > m->max_words || m->tl_frame_words + need > m->tl_budget) {
 			m->tl_denied += (uint32_t)count;
-			if (!m->opt_tl_small || count >= m->opt_tl_small)
+			if (count >= TL_SMALL)
 				m->tl_denied_big += (uint32_t)count;
 			return -1;
 		}
@@ -2081,12 +1964,6 @@ static void mbx_clear(struct backend *b, uint32_t mask, uint32_t abgr, float dep
 		b->ops->flush(b);
 	}
 	m->blend_scene = 0;
-	if (m->opt_no_depth_clear && (mask & GL_DEPTH_BUFFER_BIT)) {
-		mask &= ~GL_DEPTH_BUFFER_BIT;	/* rely on the background depth register (0x6dc) */
-		if (!(mask & GL_COLOR_BUFFER_BIT))
-			return;
-		isp = ISP_CLEAR_COLOR;
-	}
 	if (!m->drew && (mask & GL_COLOR_BUFFER_BIT) && !(mask & BE_CLEAR_MASKED) && full && !m->submitted)
 		m->full_clear_first = 1;
 	if (mask & GL_COLOR_BUFFER_BIT) {
@@ -2135,7 +2012,6 @@ static void mbx_begin(struct backend *b, struct be_target *t)
 	b->frame_open = 1;
 	m->submitted = 0;
 	m->last_hdr = HDR_LIST;
-	m->dest_unit = -1;
 	m->blend_scene = 0;
 	m->splitting = 0;
 	preamble(m);
@@ -2157,7 +2033,7 @@ static void mbx_begin(struct backend *b, struct be_target *t)
  * 1. Small draws to the CPU path (tl_small_cpu). A quad through the vertex
  *    processor costs its setup, some tens of words; transformed here it is
  *    four vertices. Once a frame was tight (a draw was refused or a scene
- *    was split) draws of fewer than opt_tl_small vertices go to the CPU and
+ *    was split) draws of fewer than TL_SMALL vertices go to the CPU and
  *    the meshes get the room. Off again once the stream stays under a third
  *    full.
  *
@@ -2179,7 +2055,7 @@ static void mbx_begin(struct backend *b, struct be_target *t)
  * passed.
  *
  * N72_GLES_VGP_SPLIT=0 / 1 fix the answer (as before / always split);
- * N72_GLES_VGP_SMALL=n sets the size for 1 (0: off).
+ * TL_SMALL is the size for 1.
  */
 enum { TLR_IDLE, TLR_TRY, TLR_SPLIT, TLR_HELD };
 #define TLR_WIN		16
@@ -2233,16 +2109,14 @@ static void tl_route_update(struct mbx_backend *m)
 	int tight = m->tl_denied || m->frame_splits;
 
 	/* 1: small draws */
-	if (m->opt_tl_small) {
-		if (tight) {
-			if (!m->tl_small_cpu)
-				tlr_log("small draws to the CPU path (vertices refused, words of the frame)", m->tl_denied, m->frame_words);
-			m->tl_small_cpu = 1;
-			m->tlr_loose = 0;
-		} else if (m->tl_small_cpu && m->frame_words < m->max_words / 3 && ++m->tlr_loose >= 60) {
-			m->tl_small_cpu = 0;
-			tlr_log("small draws back on the hardware (words of the frame)", m->frame_words, 0);
-		}
+	if (tight) {
+		if (!m->tl_small_cpu)
+			tlr_log("small draws to the CPU path (vertices refused, words of the frame)", m->tl_denied, m->frame_words);
+		m->tl_small_cpu = 1;
+		m->tlr_loose = 0;
+	} else if (m->tl_small_cpu && m->frame_words < m->max_words / 3 && ++m->tlr_loose >= 60) {
+		m->tl_small_cpu = 0;
+		tlr_log("small draws back on the hardware (words of the frame)", m->frame_words, 0);
 	}
 	if (m->opt_tl_split >= 0)
 		goto out;
@@ -2401,7 +2275,7 @@ static int mbx_be_flush(struct backend *b)
 			}
 		}
 		if (m->opt_small_frames &&
-		    (!t->depth_gpu || (m->ending && !m->submitted && !m->opt_depth_load))) {
+		    (!t->depth_gpu || (m->ending && !m->submitted))) {
 			nw = (nw + 15) & ~15u;
 			nh = (nh + 15) & ~15u;
 			fr.width = !nw ? 16 : nw < t->width ? nw : t->width;
@@ -2409,20 +2283,14 @@ static int mbx_be_flush(struct backend *b)
 		}
 	}
 	fr.stride = t->stride;
-	fr.timeout_ms = m->timeout_ms;
 	if (t->depth_gpu && !(m->blend_scene && m->opt_blend_scene == 2)) {
 		fr.flags |= MBX_TA_DEPTH;
 		fr.depth_gpu = t->depth_gpu;
-		if (m->submitted || m->opt_depth_load)
+		if (m->submitted)
 			fr.flags |= MBX_TA_DEPTH_LOAD;
 	}
-	fr.flags |= m->opt_taflags;
-	if (!m->submitted && ((m->opt_discard && m->full_clear_first) || t->undefined))
+	if (!m->submitted && (m->full_clear_first || t->undefined))
 		fr.flags |= MBX_TA_DISCARD;
-	if (m->opt_dither)
-		fr.flags |= MBX_TA_DITHER;
-	if (m->opt_clkgate)
-		fr.flags |= MBX_TA_CLKGATE;
 	if (m->opt_verbose) {
 		uint32_t i;
 
@@ -2582,28 +2450,15 @@ struct backend *be_mbx_create(int fd)
 	m->b.frame_id = next_frame_id();
 	m->fd = fd;
 	m->opt_async = env_int("N72_GLES_ASYNC", 1);
-	m->opt_preamble = env_int("N72_GLES_PREAMBLE", 1);
-	m->opt_discard = env_int("N72_GLES_DISCARD", 1);	/* a frame opening with a full colour clear skips the background load */
-	m->opt_dither = env_int("N72_GLES_DITHER", 0);
 	m->opt_twiddle = env_int("N72_GLES_TWIDDLE", 1);	/* iOS twiddles glTexImage2D textures: linear ones fetch far slower (bilinear full-screen quad 11.1 -> 5.4 ms) */
 	m->opt_mipmap = env_int("N72_GLES_MIPMAP", 0);
-	m->opt_block_tris = env_int("N72_GLES_BLOCK_TRIS", 32);
 	m->opt_quad_strips = env_int("N72_GLES_QUAD_STRIPS", 1);
 	m->opt_tl_strips = env_int("N72_GLES_VGP_STRIPS", 1);	/* indexed lists: chain triangles that share an edge into strips */
 	m->opt_state_stats = getenv("N72_GLES_STATE_STATS") != NULL;
-	tl_pld_ahead = env_int("N72_GLES_PLD", 18);
 	m->opt_tl_mesh = env_int("N72_GLES_VGP_MESH", 1);	/* big non-indexed lists: one index list per mesh, in strip order */
 	m->opt_tl_quads = env_int("N72_GLES_VGP_QUADS", 1);	/* non-indexed lists: repeated vertices found by comparing, then strips */
 	m->opt_tl_split = env_int("N72_GLES_VGP_SPLIT", -1);	/* T&L draws may start new scenes (and go in pieces; no budget): 1 always, 0 never, unset: timed (tl_route_update) */
 	m->tl_split = m->opt_tl_split > 0;
-	m->opt_tl_small = env_int("N72_GLES_VGP_SMALL", 16);	/* draws below this many vertices: CPU path while frames are tight (0: never) */
-	m->opt_blend_type = env_int("N72_GLES_BLEND_TYPE", 1);
-	{
-		const char *e = getenv("N72_GLES_BLEND_MODE");
-
-		m->opt_blend_mode = e && !strcmp(e, "pt") ? 1 : e && !strcmp(e, "tex") ? 2 : 0;
-	}
-	m->opt_vp_words = env_int("N72_GLES_VIEWPORT_WORDS", 0);
 	{
 		const char *e = getenv("N72_GLES_BLEND_SCENE");
 
@@ -2615,24 +2470,14 @@ struct backend *be_mbx_create(int fd)
 		 */
 		m->opt_blend_scene = e && !strcmp(e, "nodepth") ? 2 : e && !strcmp(e, "load") ? 1 : 0;
 	}
-	m->opt_depth_load = env_int("N72_GLES_DEPTH_LOAD", 0);
 	m->opt_small_frames = env_int("N72_GLES_SMALL_FRAMES", 1);
 	m->b.small_frames = m->opt_small_frames;
-	m->opt_no_depth_clear = env_int("N72_GLES_NO_DEPTH_CLEAR", 0);
-	m->opt_taflags = (uint32_t)env_int("N72_GLES_TAFLAGS", 0);
-	m->opt_combine0 = getenv("N72_GLES_COMBINE0") ? strtol(getenv("N72_GLES_COMBINE0"), NULL, 0) : -1;
-	m->opt_combine1 = getenv("N72_GLES_COMBINE1") ? strtol(getenv("N72_GLES_COMBINE1"), NULL, 0) : -1;
-	m->dest_unit = -1;
-	m->opt_clkgate = env_int("N72_GLES_CLKGATE", 0);
 	m->opt_verbose = env_int("N72_GLES_VERBOSE", 0);
 	m->opt_stats = env_int("N72_GLES_STATS", 0);
-	m->timeout_ms = (uint32_t)env_int("N72_GLES_TIMEOUT_MS", 0);
 	m->max_words = (uint32_t)env_int("N72_GLES_MAX_WORDS", TA_MAX_WORDS);
 	if (m->max_words < 4096)
 		m->max_words = 4096;
 	m->tl_budget = m->max_words;
-	if (m->opt_block_tris < 1)
-		m->opt_block_tris = 1;
 	if (reserve(m, 4096)) {
 		free(m);
 		return NULL;
