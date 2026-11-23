@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * n72-gles: a minimal EGL 1.4 for one display (the MBX render node or
- * /dev/mbx, or host memory), four configs (XRGB8888 / ARGB8888 visuals, with
+ * n72-gles: a minimal EGL 1.4 for one display (the MBX render node, or
+ * host memory), four configs (XRGB8888 / ARGB8888 visuals, with
  * and without a depth buffer), GLES 1 contexts, window surfaces presented by
  * page flips, pixmaps and pbuffers.
  *

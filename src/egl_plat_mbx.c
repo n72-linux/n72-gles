@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: MIT */
-/* n72-gles: EGL platform layer for /dev/mbx. */
+/* n72-gles: EGL platform layer for the MBX render node. */
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
-#include <linux/apple-mbx.h>
+#include <drm/apple_mbx_drm.h>
 #include "egl_plat.h"
-#include "mbxmem.h"
+#include <n72mbxmem.h>
 #include "n72egl.h"
 
 int egl_plat_open(struct egl_display_plat *p)

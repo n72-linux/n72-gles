@@ -3,7 +3,8 @@
  * n72-gles: the EGL native window type.
  *
  * A window surface draws into scan-out buffers and eglSwapBuffers page-flips
- * them at vblank (MBX_IOC_FLIP). width/height 0 mean the whole display
+ * them at vblank (through KMS; without KMS one buffer is copied into the
+ * framebuffer by the 2D engine). width/height 0 mean the whole display
  * (320x480). A smaller window renders that size into the top-left corner
  * of the display.
  */
@@ -19,22 +20,20 @@ struct n72_native_window {
 };
 
 #define N72_WINDOW_NO_FLIP	(1u << 0)	/* copy to the framebuffer with the 2D engine instead of flipping */
-#define N72_WINDOW_NO_KMS	(1u << 1)	/* flip with MBX_IOC_FLIP, not through KMS */
+#define N72_WINDOW_NO_KMS	(1u << 1)	/* not through KMS: copy to the framebuffer (as NO_FLIP) */
 
 /*
  * External render targets ("pixmaps"): memory the caller owns, already
- * allocated through /dev/mbx (MBX_IOC_ALLOC) - e.g. n72-ui's scan-out and
- * layer buffers. eglCreatePixmapSurface(dpy, config, &pixmap, NULL) makes a
- * surface that renders straight into it:
+ * allocated on the MBX render node (APPLE_MBX_GEM_CREATE / mbx_alloc).
+ * eglCreatePixmapSurface(dpy, config, &pixmap, NULL) makes a surface that
+ * renders straight into it:
  *   - the existing pixels are the background (nothing is cleared unless
  *     the app calls glClear);
- *   - no depth buffer, whatever the config says (blending works: blended
- *     objects only vanish from scenes that carry a depth buffer);
+ *   - no depth buffer, whatever the config says;
  *   - glFinish() renders what was drawn so far and waits (the TA frame
  *     ioctl is synchronous), then the CPU may touch the pixels again;
  *     eglSwapBuffers() does the same for a pixmap surface;
- *   - glScissor / glViewport work as usual (the scissor is clipped on the
- *     CPU; a hardware draw-mask variant is behind N72_GLES_HW_SCISSOR);
+ *   - glScissor / glViewport work as usual;
  *   - the caller keeps the CPU cache coherent: FLUSH (clean + invalidate)
  *     the rectangle it drew with the CPU before rendering into it, nothing
  *     afterwards (the GPU writes straight to memory).
@@ -46,7 +45,7 @@ struct n72_native_window {
  * Switching targets: one EGLSurface per target and eglMakeCurrent, or
  * n72_egl_pixmap_retarget() to point an existing pixmap surface at another
  * target (cheap: finishes the pending frame, no allocation).
- * n72_egl_set_mbx_fd() makes EGL use the caller's /dev/mbx descriptor (call
+ * n72_egl_set_mbx_fd() makes EGL use the caller's MBX render node fd (call
  * before eglInitialize; buffers mapped by another descriptor are not
  * necessarily visible to this one).
  */
@@ -62,7 +61,7 @@ struct n72_native_pixmap {
 #define N72_PIXMAP_XRGB8888	0
 #define N72_PIXMAP_ARGB8888	1
 
-void n72_egl_set_mbx_fd(int fd);				/* -1: open /dev/mbx itself (default) */
+void n72_egl_set_mbx_fd(int fd);				/* -1: open the render node itself (default) */
 int n72_egl_pixmap_retarget(void *egl_surface, const struct n72_native_pixmap *p);	/* 0 or -1 (EGL error set) */
 
 /*

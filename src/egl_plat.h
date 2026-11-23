@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* n72-gles: what EGL needs from the platform (device: /dev/mbx; host: memory). */
+/* n72-gles: what EGL needs from the platform (device: the MBX render node; host: memory). */
 #ifndef EGL_PLAT_H
 #define EGL_PLAT_H
 

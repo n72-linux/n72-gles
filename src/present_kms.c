@@ -2,7 +2,7 @@
 /*
  * n72-gles: presentation through KMS (/dev/dri/card0, the n72-clcd
  * driver). The three contiguous MBX buffers are exported as dma-bufs
- * (mbx_export: PRIME from the render node, or MBX_IOC_EXPORT), imported as DRM framebuffers, and flipped with
+ * (mbx_export: PRIME from the render node), imported as DRM framebuffers, and flipped with
  * DRM_IOCTL_MODE_PAGE_FLIP; the flip thread waits for the flip's event,
  * which comes at the vertical blank that shows the buffer. When the
  * surface goes away and the DRM fd is closed, DRM gives the screen back to

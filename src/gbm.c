@@ -38,7 +38,7 @@
 struct gbm_device {
 	uint32_t magic;
 	int fd;			/* the client's DRM fd */
-	int gpu;		/* MBX render node (or /dev/mbx) */
+	int gpu;		/* MBX render node */
 	int same;		/* fd is the GPU fd itself: handles are the MBX handles */
 };
 

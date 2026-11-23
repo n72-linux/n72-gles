@@ -21,7 +21,7 @@
 struct present {
 	const struct present_ops *ops;
 	void *priv;
-	int fd;				/* /dev/mbx (device) */
+	int fd;				/* the MBX render node (device) */
 	uint32_t width, height, stride;	/* of the buffers; the target may use a smaller width/height */
 	int nbuf;
 	struct be_target buf[PRESENT_MAX_BUFS];	/* colour planes only (depth is the surface's) */

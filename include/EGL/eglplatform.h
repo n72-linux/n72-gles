@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * EGL platform types for n72-gles (iPod touch 2G, /dev/mbx). The native
+ * EGL platform types for n72-gles (iPod touch 2G, the MBX render node). The native
  * window is a small struct describing the target (see <n72egl.h>); there
  * are no native pixmaps.
  */

@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * es1pixmap: GL into memory the application owns (the n72 pixmap surface
- * n72-ui uses for GPU text). Allocates an XRGB8888 buffer through /dev/mbx,
- * fills it with a pattern on the CPU, draws blended A8-textured quads (a
- * glyph-atlas-like texture) over it through eglCreatePixmapSurface, finishes,
- * and checks pixels. -s shows the buffer on the display (2D copy).
+ * es1pixmap: GL into memory the application owns (external pixmap surface).
+ * Allocates an XRGB8888 buffer on the MBX render node, fills it with a pattern
+ * on the CPU, draws blended A8-textured quads (glyph-atlas-like texture) over
+ * it through eglCreatePixmapSurface, finishes, and checks pixels. -s shows the
+ * buffer on the display (2D copy).
  *
  *   es1pixmap [-s] [-n N] [-W w] [-H h]
  */
@@ -17,8 +17,8 @@
 #include <n72egl.h>
 #ifndef N72_HOST
 #include <sys/ioctl.h>
-#include <linux/apple-mbx.h>
-#include "../src/mbxmem.h"
+#include <drm/apple_mbx_drm.h>
+#include <n72mbxmem.h>
 #else
 #include "../src/gl_context.h"	/* struct be_target for the PPM dump */
 #endif
@@ -61,7 +61,7 @@ int main(int argc, char **argv)
 #ifndef N72_HOST
 	fd = mbx_open();
 	if (fd < 0 || mbx_alloc(fd, stride * H, 0, &buf)) {	/* uncached: no cache maintenance needed */
-		perror("/dev/mbx");
+		perror("MBX render node");
 		return 1;
 	}
 	px = buf.cpu;
