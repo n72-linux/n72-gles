@@ -210,3 +210,12 @@ int mbx_export(int fd, uint32_t handle, int cloexec)
 		return -1;
 	return ph.fd;
 }
+
+/* (see mbxmem.h: for n72-ui trees that still name it) */
+int mbx_flip(int fd, struct mbx_flip *f)
+{
+	(void)fd;
+	(void)f;
+	errno = ENOTTY;
+	return -1;
+}

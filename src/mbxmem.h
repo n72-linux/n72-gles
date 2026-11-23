@@ -37,5 +37,13 @@ int mbx_blit_3d(int fd, struct mbx_blit3d *b);		/* >= 0: seq if async */
 int mbx_wait_jobs(int fd, struct mbx_wait *w);
 int mbx_fb_info(int fd, struct mbx_fb_info *fb);	/* the boot framebuffer */
 int mbx_export(int fd, uint32_t handle, int cloexec);	/* dma-buf fd (contiguous buffers for the display) */
+/*
+ * Not a function of the render node: always -1/ENOTTY. Kept so that n72-ui
+ * trees from before their own render-node-only change (their mbx_gpu.c
+ * still names it on the /dev/mbx path they no longer reach) go on linking
+ * against this library. To go once those are merged.
+ */
+struct mbx_flip;
+int mbx_flip(int fd, struct mbx_flip *f);
 
 #endif
