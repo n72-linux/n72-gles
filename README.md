@@ -134,8 +134,6 @@ brackets):
 | `N72_GLES_TWIDDLE=1 ./es1cube` | twiddled (Morton) texture layout, no stride field in word 2 | identical picture; scrambled 8x8 blocks = wrong layout |
 | `N72_GLES_TWIDDLE=1 N72_GLES_MIPMAP=1 ./es1cube -m` | mip chain (levels concatenated after level 0, each twiddled), filter bits 30:29, 2 passes for *_MIPMAP_LINEAR | smoother checkerboard at a distance; garbage = wrong level placement |
 | `./es1cube -w` / `-p` | lines (quads on the CPU) / points (squares on the CPU) [default] | red/green edges / dots at the corners |
-| `N72_GLES_HW_LINES=1 ./es1cube -w` / `-p` | hardware line strips (`0x68020000`, float half width) and points (`0xe8020000`, half size) | the same |
-| `N72_GLES_HW_CULL=1 ./es1cube` | culling by the primitive header bits (0x40000 = cull CCW on screen, 0x80000 = cull CW) instead of on the CPU | the same cube; inside-out faces = the two bits are swapped |
 | `N72_GLES_HW_SCISSOR=1` + an app using glScissor | draw-mask objects (ISP `0x22206f80` clear rect, `0x22207f80` enable rect) instead of CPU clipping | (es1* do not scissor; the host test suite covers the words) |
 | `N72_GLES_GUARD_PCT=0` | no guard band: clip every triangle exactly to the viewport [25 %] | same picture (slower CPU) |
 | `./es1cube -g 160x240` | a window smaller than the screen (TA width/height < stride) | cube in the top-left quarter |

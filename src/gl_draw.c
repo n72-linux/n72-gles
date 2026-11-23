@@ -318,16 +318,8 @@ static inline void out_push(struct gl_context *c, const struct be_vertex *v)
 void gl_draw_flush_out(struct gl_context *c)
 {
 	if (c->out_n && c->frame_open)
-		c->be->ops->draw(c->be, c->out_prim, c->out, c->out_n, c->out_size);
+		c->be->ops->draw(c->be, BE_TRIANGLES, c->out, c->out_n, 0.f);
 	c->out_n = 0;
-}
-
-static void set_prim(struct gl_context *c, enum be_prim p, float size)
-{
-	if (c->out_n && (c->out_prim != p || c->out_size != size))
-		gl_draw_flush_out(c);
-	c->out_prim = p;
-	c->out_size = size;
 }
 
 /* clip space -> window (target, y down) */
@@ -598,12 +590,6 @@ static void process_line(struct draw_env *e, const struct xvert *v0, const struc
 	to_window(c, &a, &wa, flat_abgr, e->flat);
 	to_window(c, &b, &wb, flat_abgr, e->flat);
 	fog2[0] = a.fog; fog2[1] = b.fog;
-	if (c->opt_hw_lines) {
-		set_prim(c, BE_LINES, c->line_width);
-		out_push(c, &wa);
-		out_push(c, &wb);
-		return;
-	}
 	emit_line_quad(e, &wa, &wb, c->line_width, fog2);
 }
 
@@ -620,11 +606,6 @@ static void process_point(struct draw_env *e, const struct xvert *v, float size)
 	if (v->w <= 0.f)
 		return;
 	to_window(c, v, &w, 0, 0);
-	if (c->opt_hw_lines) {
-		set_prim(c, BE_POINTS, size);
-		out_push(c, &w);
-		return;
-	}
 	fog3[0] = fog3[1] = fog3[2] = v->fog;
 	q[0] = w; q[0].x -= h; q[0].y -= h;
 	q[1] = w; q[1].x -= h; q[1].y += h;
@@ -879,7 +860,6 @@ static int fast_tris(struct draw_env *e, GLint first, GLsizei count, const uint8
 		}
 		vp += va->real_stride;
 	}
-	set_prim(c, BE_TRIANGLES, 0.f);
 	for (i = 0; i + 2 < count; i += 3) {
 		int j[3], k;
 		uint32_t oc_and = ~0u, oc_or = 0;
@@ -1041,7 +1021,7 @@ static void draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 		e.const_abgr = pack_abgr(c->color[0], c->color[1], c->color[2], c->color[3]);
 	e.textured = (c->bstate.flags & BE_TEXTURE) != 0;
 	e.fog_pass = c->en_fog && e.textured;
-	e.cull = c->en_cull && !(c->bstate.flags & (BE_CULL_CW | BE_CULL_CCW)) ? (int)c->cull_face : 0;
+	e.cull = c->en_cull ? (int)c->cull_face : 0;
 	/* the software cull test assumes the y-down flip; a y-up FBO target
 	 * mirrors the winding back */
 	e.front_ccw = (c->front_face == GL_CCW) != (c->target && c->target->y_up);
@@ -1055,7 +1035,6 @@ static void draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 		return;
 	}
 	transform_range(&e, lo, hi);
-	set_prim(c, BE_TRIANGLES, 0.f);
 
 #define V(k) (&c->xv[(idx8 ? idx8[k] : idx16 ? idx16[k] : (first + (k))) - lo])
 	switch (mode) {

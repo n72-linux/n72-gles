@@ -93,11 +93,9 @@ void gl_context_init(struct gl_context *c)
 	gl_light_init(c);
 	c->state_dirty = 1;
 	/* options */
-	c->opt_hw_cull = env_int("N72_GLES_HW_CULL", 0);
 	c->opt_hw_scissor = env_int("N72_GLES_HW_SCISSOR", 0);
 	c->opt_vp_scissor = env_int("N72_GLES_VP_SCISSOR", 2);
 	c->opt_vgp = env_int("N72_GLES_VGP", 0);
-	c->opt_hw_lines = env_int("N72_GLES_HW_LINES", 0);
 	c->guard_band = (float)env_int("N72_GLES_GUARD_PCT", 25) / 100.f + 1.f;
 	c->vp_w = c->vp_h = 0;		/* set when a surface is made current */
 }
@@ -194,7 +192,7 @@ int gl_begin_frame(struct gl_context *c)
 
 void gl_end_frame(struct gl_context *c, int wait)
 {
-	(void)wait;		/* MBX_IOC_TA_FRAME is synchronous: end() always waits */
+	(void)wait;		/* the TA frame ioctl is synchronous: end() always waits */
 	if (!c->frame_open)
 		return;
 	gl_draw_flush_out(c);
@@ -256,16 +254,6 @@ void gl_update_bstate(struct gl_context *c)
 
 		s->flags |= BE_POLY_OFFSET;
 		s->poly_offset = (int16_t)clampf(un, -32767.f, 32767.f);
-	}
-	if (c->opt_hw_cull && c->en_cull && c->cull_face != GL_FRONT_AND_BACK) {
-		/* GL front = CCW in GL window space = CW in the target's y-down space
-		 * (and still CCW in a y-up framebuffer object) */
-		int cull_front = c->cull_face == GL_FRONT;
-		int y_up = c->target && c->target->y_up;
-		int front_is_cw_in_target = (c->front_face == GL_CCW) != y_up;
-		int cull_cw = cull_front ? front_is_cw_in_target : !front_is_cw_in_target;
-
-		s->flags |= cull_cw ? BE_CULL_CW : BE_CULL_CCW;
 	}
 	if (c->target && c->be) {
 		/* where draws can land (be->ext_w/h): the viewport, and the scissor box inside it */
