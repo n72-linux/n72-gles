@@ -2,11 +2,11 @@
 
 A static `libGLESv1_CM` (with EGL in the same archive), and the shared
 `libEGL.so.1` / `libGLESv1_CM.so.1` / `libgbm.so.1` for other programs, for Linux on the
-iPod touch 2G (N72, S5L8720, ARM1176 + VFP, armel). The GLES 1.1 Common
+iPod touch 2G (N72, S5L8720, ARM1176 + VFP, Alpine Linux armhf, musl). The GLES 1.1 Common
 profile is implemented as a software front end (state, matrices, per-vertex
 transform and lighting, clipping) that hands screen-space primitives to a
 backend: `be_mbx` builds the tile accelerator (TA) word stream and submits it
-with the custom kernel driver's `MBX_IOC_TA_FRAME` (`/dev/mbx`); `be_sw` is a
+with the custom kernel driver's `MBX_IOC_TA_FRAME` (the DRM render node, or `/dev/mbx`); `be_sw` is a
 software rasteriser used by the host unit tests and host builds of the demos.
 
 License: MIT (the Khronos headers under `include/` carry their own MIT /
@@ -19,31 +19,37 @@ include/        GLES/gl.h glext.h glplatform.h, EGL/egl.h eglext.h, KHR/khrplatf
                 EGL/eglplatform.h and n72egl.h (ours: the native window struct), gbm.h (Mesa's API)
 src/gl_*.c      the GLES front end (state, matrix, light, array, draw, texture)
 src/be_mbx.c    MBX TA backend          src/be_sw.c   software backend
-src/egl.c       EGL 1.4 subset          src/present_*.c  window presentation (flip, copy, host)
-src/egl_plat_*  platform layer (/dev/mbx or host memory)
+src/egl.c       EGL 1.4 subset          src/present_*.c  window presentation (kms, flip, copy, host)
+src/egl_plat_*  platform layer (the MBX device or host memory)
 src/gbm.c       libgbm on MBX contiguous buffers + the gbm_surface presentation
 src/exports.map the shared library's ABI         pkgconfig/  egl, glesv1_cm, gbm
-demos/          es1tri, es1cube, es1gears      tests/test_main.c   host test suite
+demos/          es1tri, es1cube, es1gears, es1pixmap, es1blendz, es1gbm
+tests/          test_main.c (host test suite), *_device.c (programs for the device)
 host/           shims so the MBX backend compiles and is unit-tested on the host
 ```
 
 ## Building
 
-Cross (Alpine armhf), on the Mac with the cross gcc of
-`../n72-alpine/toolchain` (see its README):
+Cross (Alpine armhf, musl, hard float), on the Mac with the cross gcc 16.2
+of `../n72-alpine/toolchain` (see its README):
 
 ```
-make                 # gcc
-make N72_CC=clang    # Homebrew clang + lld: the build pgo/n72gles.profdata applies to
+make                 # gcc (the default)
+make N72_CC=clang    # Homebrew clang + lld, into build-clang/ and bin-clang/: the build pgo/n72gles.profdata applies to
 ```
 
-Outputs: `build/libGLESv1_CM.a` (GL + EGL)
-and the static demos `bin/es1tri`, `bin/es1cube`, `bin/es1gears`. The kernel
-uapi header is taken from `../linux-s5l87xx/include/uapi` (`-idirafter`).
+Outputs: `build/libGLESv1_CM.a` (GL + EGL, also copied to `build/libEGL.a`),
+`build/libn72gles.so.1` (the shared library, see below), the static demos
+`bin/es1tri`, `bin/es1cube`, `bin/es1gears`, `bin/es1pixmap`,
+`bin/es1blendz`, `bin/es1gbm` and `bin/es1gbm.so`. The kernel uapi headers
+come from the kernel build's `make headers` output (`../linux-build-mac` or
+`../linux-build-alpine`), with `../linux-s5l87xx/include/uapi` as the
+fallback (`-idirafter`). `OPT=-O3` and `LTO=1` build the shared library
+those ways (see `pgo/README`).
 
 Host (macOS/Linux, software backend): `make host` builds
-`build/host/bin/{es1tri,es1cube,es1gears,n72gles_test}`; `make test` runs the
-test suite (122 checks: transforms, clipping, lighting maths, textures,
+`build/host/bin/{es1tri,es1cube,es1gears,es1pixmap,es1blendz,n72gles_test}`; `make test` runs the
+test suite (614 checks: transforms, clipping, lighting maths, textures,
 blending, scissor/viewport, VBOs, queries, and the exact TA words the MBX
 backend emits for known scenes). Host demos write frames when
 `N72_EGL_DUMP=/path/frame.ppm` is set (`N72_EGL_DUMP_EVERY=N` for a series).
@@ -58,7 +64,7 @@ Linking an application: `-Iinclude`, `build/libGLESv1_CM.a -lm -lpthread`,
 
 ## Running on the device
 
-Copy the three binaries (e.g. with scp to `/tmp`). The demos take over the
+Copy the demos from `bin/` (e.g. with scp to `/tmp`). The demos take over the
 display from `n72-ui`, so stop it first (`killall n72-ui`) and restart it
 afterwards. Everything prints to stdout; the GL library prints TA failures to
 stderr (`be_mbx: MBX_IOC_TA_FRAME failed: stage N status X`).
@@ -113,27 +119,27 @@ dumps every TA word of the scene to stderr (compare with `mbxta -v`).
 ### Hardware modes to try (environment variables and demo flags)
 
 Everything in the default configuration uses only word encodings verified on
-the device by `mbxta` (Gouraud lists/strips, depth clear + test, linear
-ARGB8888 textures, bilinear, MODULATE, clear by full-screen primitive). The
+the device by `mbxta` (Gouraud lists/strips, depth clear + test, ARGB8888
+textures, bilinear, MODULATE, clear by full-screen primitive). The
 following come from the MBXGLEngine decompile and are **untested on the
-hardware**; each has a switch so you can test it in isolation (defaults in
-brackets):
+hardware** unless a row says otherwise; each has a switch so you can test it
+in isolation (defaults in brackets):
 
 | Switch | What it tests | Expected |
 | --- | --- | --- |
 | `./es1cube -b -D` | blending without a depth buffer: ISP bits 31:29 src / 28:26 dst factor codes, bit 25 blend on, bit 13 translucent object | **works on the device** (also A8 textures `-F a8 -b -D`) |
-| `./es1cube -b` | blended objects in a scene that carries the depth buffer | **device result: nothing drawn** in every encoding (translucent, punch-through, destination-as-texture); the default policy `N72_GLES_BLEND_SCENE=nodepth` therefore renders blended objects in a scene of their own without the depth buffer (depth test skipped for them). Experiments below. |
-| `N72_GLES_BLEND_SCENE=none ./es1cube -b -A` | one scene, blended objects with `glDepthFunc(GL_ALWAYS)` (ISP depth bits = the no-depth encoding, frame still has `MBX_TA_DEPTH`) | cube visible = the depth *compare* of blended objects is the problem, not the frame flag |
-| `N72_GLES_BLEND_SCENE=none ./es1cube -b -Z` | depth writes kept on for the blended cube (ISP bit 7 clear) | |
+| `./es1cube -b` | blended objects in a scene that carries the depth buffer | blended objects share the scene and its depth buffer by default (`es1blendz`: every depth function, depth writes on and off, plain, RGBA- and A8-textured, matches GL); the earlier device result was nothing drawn in some encodings (translucent, punch-through, destination-as-texture), and `N72_GLES_BLEND_SCENE=nodepth` keeps that workaround: blended objects in a scene of their own without the depth buffer (depth test skipped for them). Experiments below. |
+| `./es1cube -b -A` | blended objects with `glDepthFunc(GL_ALWAYS)` (ISP depth bits = the no-depth encoding, frame still has `MBX_TA_DEPTH`) | cube visible = the depth *compare* of blended objects is the problem, not the frame flag |
+| `./es1cube -b -Z` | depth writes kept on for the blended cube (ISP bit 7 clear) | |
 | `N72_GLES_BLEND_SCENE=load ./es1cube -b` | blended objects in a second scene with `MBX_TA_DEPTH_LOAD` | cube visible (correctly occluded) = the proper fix; nothing = DEPTH_LOAD scenes render nothing (check with `N72_GLES_MAX_WORDS=4096 ./es1gears`: split scenes, half the gears missing?) |
 | `./es1cube -b -D` | translucent objects without a depth buffer (0x85c bits 18/19 clear, 0x610 = 0x30000) | |
 | `./es1cube -a` | alpha test: TSP bits 31:29 func, 28:21 ref; ISP bit 14 punch-through | the dark checker squares are holes (you see the inside faces) |
 | `./es1cube -F 565` / `4444` / `5551` / `a8` / `l8` / `la88` / `rgb` | texture formats (word 1 bits 17:14 = 0x4000 / 0x8000 / 0 / 0x14000 / 0x14000 / 0x10000 / 0x18000) and the combine-table class rows | the same checkerboard (a8: only the holes' alpha, with `-b`; l8: grey) |
 | `./es1cube -e replace` / `decal` / `blend` / `add` | texture environment combine words | replace: unlit texture; decal: like replace on RGBA; blend: dark squares turn green (env colour); add: brighter |
 | `./es1cube -N` | GL_NEAREST (word 2 bit 31 clear) | blocky checker edges |
-| `N72_GLES_TWIDDLE=1 ./es1cube` | twiddled (Morton) texture layout, no stride field in word 2 | identical picture; scrambled 8x8 blocks = wrong layout |
-| `N72_GLES_TWIDDLE=1 N72_GLES_MIPMAP=1 ./es1cube -m` | mip chain (levels concatenated after level 0, each twiddled), filter bits 30:29, 2 passes for *_MIPMAP_LINEAR | smoother checkerboard at a distance; garbage = wrong level placement |
-| `./es1cube -w` / `-p` | lines (quads on the CPU) / points (squares on the CPU) [default] | red/green edges / dots at the corners |
+| `N72_GLES_TWIDDLE=0 ./es1cube` | linear texture layout (stride field in word 2) instead of the default twiddled (Morton) one | identical picture; scrambled 8x8 blocks with the default = wrong layout |
+| `N72_GLES_MIPMAP=1 ./es1cube -m` | mip chain (levels concatenated after level 0, each twiddled), filter bits 30:29, 2 passes for *_MIPMAP_LINEAR | smoother checkerboard at a distance; garbage = wrong level placement |
+| `./es1cube -w` / `-p` | lines (quads on the CPU) / points (squares on the CPU) | red/green edges / dots at the corners |
 | `N72_GLES_HW_SCISSOR=1` + an app using glScissor | draw-mask objects (ISP `0x22206f80` clear rect, `0x22207f80` enable rect) instead of CPU clipping | (es1* do not scissor; the host test suite covers the words) |
 | `N72_GLES_GUARD_PCT=0` | no guard band: clip every triangle exactly to the viewport [25 %] | same picture (slower CPU) |
 | `./es1cube -g 160x240` | a window smaller than the screen (TA width/height < stride) | cube in the top-left quarter |
@@ -168,17 +174,35 @@ measured and what it costs). Everything else keeps the CPU path, draw by draw.
 | `N72_GLES_VGP=1` | use the vertex processor where the state allows |
 | `N72_GLES_VGP_STATS=1` | at exit: draws and vertices per path, and what kept draws on the CPU |
 | `N72_GLES_VGP_STRIPS=0` | indexed lists as lists (default: triangles sharing an edge are chained into strips, fewer words) |
-| `N72_GLES_VGP_SPLIT=1` | let T&L draws start new scenes and go in pieces when the stream is full (default: such draws take the CPU path, and a frame that overflowed lowers the words T&L draws may use in the next ones) |
+| `N72_GLES_VGP_SPLIT` | `1`: T&L draws may start new scenes and go in pieces when the stream is full; `0`: such draws take the CPU path, and a frame that overflowed lowers the words T&L draws may use in the next ones; unset (default): decided while running, by timing the two ways when frames do not fit one scene (`tl_route_update` in `src/be_mbx.c`) |
+| `N72_GLES_VGP_MESH=0` | big non-indexed lists as they come (default: one index list per mesh, in strip order) |
+| `N72_GLES_VGP_QUADS=0` | non-indexed lists as they come (default: repeated vertices found by comparing, then strips) |
+| `N72_GLES_VP_SCISSOR` | the draw mask for a viewport that does not cover the target: `0` never, `1` always, `2` (default) where the mask is cheap (frames of a corner of a texture) |
 
-`tests/vgp_device.c` (static, offscreen pbuffers) renders twelve scenes with
+`tests/vgp_device.c` (static, offscreen pbuffers) renders sixteen scenes with
 both paths, compares the pictures and prints CPU, TA and render times:
 
-    N72_GLES_QUAD_STRIPS=0 ./vgp_device [-n frames] [-R rings -S segments] [-x copies] [-s scene] [-o prefix]
+    ./vgp_device [-n frames] [-R rings -S segments] [-x copies] [-s scene] [-o prefix]
 
-(`N72_GLES_QUAD_STRIPS=0` because the CPU path's quad strips change the
-diagonal of quads, see "Known problems".) Result on the device: all scenes
+Result on the device: all scenes
 match; for a 768-triangle mesh the draw calls take 0.4 to 0.6 ms instead of
 2.0 to 3.3 ms and the TA phase 0.35 to 0.85 ms longer (more words).
+
+### Other environment variables
+
+| Variable | Effect |
+| --- | --- |
+| `N72_GLES_ASYNC=0` | synchronous TA frames (default 1: the ioctl returns after the TA phase and the GPU renders while the CPU goes on) |
+| `N72_GLES_NO_FENCE_PRESENT=1` | wait for the GPU before presenting even a frame that is fenced |
+| `N72_GLES_SMALL_FRAMES=0` | do not limit a scene's render to the part of the target it can have changed (default 1) |
+| `N72_GLES_STATE_STATS=1` | every 20000 draws, the draws and vertices by state (blend factors, alpha test, depth, texture format, size, layout, filter) |
+| `N72_GLES_DRAWTIME=1` | per-draw timing |
+| `N72_GLES_DUMP=dir` | frame dumps of window surfaces into `dir`, every `N72_GLES_DUMP_EVERY` (60) frames, a ring of `N72_GLES_DUMP_KEEP` (3) files |
+| `N72_GLES_LOG_BIG=n` | log the first few draws of `n` vertices or more with the start of their positions (what kind of mesh a program sends); `N72_GLES_DUMP_BIG=dir` also dumps them |
+| `N72_GLES_PGO_SKIP=seconds` | start the profile counters (`PGO_GEN=1` builds) that long after the first frame (see `pgo/README`) |
+| `N72_MBX_LEGACY=1` | use `/dev/mbx` even when the DRM render node exists |
+| `N72_NOKMS=1` | flip with `MBX_IOC_FLIP` instead of through KMS |
+| `N72_EGL_WIDTH`, `N72_EGL_HEIGHT` | host builds: the size of the screen (default 320x480) |
 
 ### Pixmap surfaces (GL into the caller's buffers, for n72-ui's GPU text)
 
@@ -251,9 +275,9 @@ Limits (the hardware and this driver, not the API):
   memory from another's, nor recover a hung GPU per client; the kernel's
   watchdog resets the whole core.
 - **No destination alpha** (`EGL_ALPHA_SIZE` 0 even for the ARGB visuals),
-  no stencil, no MSAA, no context sharing, one thread.
-- **glibc** (Debian 12, armel): built and linked against the toolchain's
-  glibc; a musl build is not done yet.
+  no stencil, no MSAA, one thread.
+- **musl** (Alpine armhf): built and linked against the toolchain's musl
+  sysroot; it needs only libc and libm.
 - Programs that link `-lgbm` or `-lEGL` against these libraries record the
   SONAME `libn72gles.so.1` (one file under three names). Programs built
   against Mesa record `libgbm.so.1` / `libEGL.so.1`, which the symlinks
@@ -265,7 +289,10 @@ GLES 1.1 Common profile entry points, float and fixed-point variants:
 
 - State machine with `glGetError`, `glGet{Float,Integer,Boolean,Fixed,Pointer}v`,
   `glIsEnabled`, `glGetString` (`GL_VERSION` = "OpenGL ES-CM 1.1",
-  extensions `GL_OES_read_format GL_OES_point_size_array`), `glHint`.
+  extensions `GL_OES_read_format GL_OES_point_size_array
+  GL_OES_framebuffer_object GL_OES_rgb8_rgba8 GL_OES_depth24
+  GL_EXT_texture_format_BGRA8888 GL_EXT_discard_framebuffer
+  GL_EXT_unpack_subimage`), `glHint`.
 - Matrix stacks (modelview 16, projection 2, texture 2 per unit), Ortho,
   Frustum, Translate/Rotate/Scale, Load/Mult, Push/Pop; the MVP and the
   normal matrix are cached between draws.
@@ -297,7 +324,7 @@ GLES 1.1 Common profile entry points, float and fixed-point variants:
   ALPHA, LUMINANCE_ALPHA; `glTexSubImage2D`, `glCopyTex[Sub]Image2D` (through
   a read-back), REPEAT / CLAMP_TO_EDGE, NEAREST / LINEAR, GL_GENERATE_MIPMAP
   (levels built on the CPU; used by the hardware only with
-  `N72_GLES_TWIDDLE=1 N72_GLES_MIPMAP=1`, otherwise level 0 only), env modes
+  `N72_GLES_MIPMAP=1`, otherwise level 0 only), env modes
   MODULATE/DECAL/BLEND/REPLACE/ADD via the combine-word table. Images below
   8 px are replicated into an 8x8 storage (the hardware's size field starts
   at 8) and the texture coordinates scaled accordingly. Texture memory is an
@@ -314,7 +341,8 @@ GLES 1.1 Common profile entry points, float and fixed-point variants:
   `eglChooseConfig` orders by `EGL_DEPTH_SIZE`), GLES 1 contexts,
   window surfaces (page flips on three contiguous scan-out buffers with a
   real-time flip thread, like n72-ui; `eglSwapInterval` 0/1), pbuffers,
-  `eglQuerySurface`, `eglGetError`, `eglGetProcAddress` (NULL: no extensions),
+  `eglQuerySurface`, `eglGetError`, `eglGetProcAddress` (the platform and
+  framebuffer-object extension functions; NULL for other names),
   `eglQueryString`, Wait*.
 
 ## What is not implemented, and why
@@ -335,15 +363,16 @@ GLES 1.1 Common profile entry points, float and fixed-point variants:
   = 2) but only unit 0 is rendered (unit 1 would need the 3 extra texture
   words, ISP bit 16 and the two-uv vertex format 0x22503).
 - **Stencil, logic ops, multisample, two-sided lighting, compressed
-  (paletted) textures, `glDrawTexOES`, context sharing, multiple threads**:
+  (paletted) textures, `glDrawTexOES`, multiple threads**:
   not available (stencil: no stencil buffer in this driver path; logic ops are
   accepted and ignored).
 - **Partial colour masks**: GL fakes them with a dummy texture pass; only
   all-channels-off is honoured (ISP bit 8).
 - **Depth/colour preservation across `eglSwapBuffers`**: `EGL_BUFFER_DESTROYED`.
-- **Hardware fog, hardware scissor/cull/lines by default**: see the
-  experiment table; the CPU versions are the defaults because they are
-  known to be right.
+- **Hardware fog, hardware scissor by default; hardware cull, lines and
+  points**: culling, lines and points are always on the CPU (the switches
+  are gone); the hardware scissor is in the experiment table, and the CPU
+  version is the default because it is known to be right.
 - `CLAMP_TO_EDGE` on images smaller than 8 px clamps at the replicated
   storage's edge (coordinates beyond [0,1] show the replica).
 
@@ -390,7 +419,7 @@ From `n72-ramboot/GPU.md` and the MBXGLEngine decompile (the latter marked
 - Draw-mask (hardware scissor): state `0x10000073`, ISP `0x22206f80`
   (clear) / `| 0x1000` (enable inside), format 3, vertices `0, x, y, 1.0`.
 
-### Presentation and the KMS hook
+### Presentation
 
 `src/present.h` defines the swappable presentation interface behind EGL
 window surfaces: `init` (allocate N GPU-renderable colour buffers and fill
@@ -402,32 +431,21 @@ acquired buffer (the TA target) and never copies. Implementations:
 SCHED_FIFO thread that writes the address and then waits for the vblank that
 latches it; the GL thread blocks in `acquire` only when all three are busy),
 `present_copy` (one buffer + a 2D-engine copy into the boot framebuffer),
-`present_mem` (host).
+`present_mem` (host), and `present_kms` (`src/present_kms.c`, the preferred
+one): the same three
+contiguous MBX buffers, exported as dma-bufs (`mbx_export`: PRIME from the
+render node, or `MBX_IOC_EXPORT`), imported as DRM framebuffers of
+`/dev/dri/card0` (the n72-clcd driver) and flipped with
+`DRM_IOCTL_MODE_PAGE_FLIP`; the flip thread waits for the flip's event, which
+comes at the vertical blank that shows the buffer. When the surface goes
+away and the DRM fd is closed, DRM gives the screen back to the console.
+`gbm_surface`s (`src/gbm.c`) have their own ops, which hand the buffers to
+the program.
 
-**KMS variant (to add when the DRM driver lands), `present_kms.c`:**
-
-1. `init`: open the DRM node, pick the connector/CRTC/mode, create 3 dumb
-   buffers (`DRM_IOCTL_MODE_CREATE_DUMB`, 320x480x32, stride 1280), add
-   framebuffers (`drmModeAddFB`), mmap them (`MAP_DUMB`). The MBX needs a GPU
-   address for each: export the dumb buffer as a dma-buf
-   (`DRM_IOCTL_PRIME_HANDLE_TO_FD`) and import it into the MBX MMU with a new
-   `/dev/mbx` ioctl, `MBX_IOC_IMPORT_DMABUF { fd } -> { handle, gpu_addr }`
-   (the kernel side maps the sg table's pages into the GPU page tables, like
-   `MBX_IOC_ALLOC` does for its own pages; dumb buffers are contiguous CMA
-   pages, so `MBX_ALLOC_CONTIG`-equivalent). `present.buf[i].gpu` =
-   that address. Alternatively, if the DRM driver and `apple-mbx` share the
-   same allocator, `MBX_IOC_EXPORT_DMABUF` on an MBX buffer +
-   `drmPrimeFDToHandle` + `drmModeAddFB2` is the reverse route.
-2. `present`: `drmModePageFlip(fd, crtc, fb[idx], DRM_MODE_PAGE_FLIP_EVENT)`;
-   the flip thread does `drmHandleEvent` and marks the previous front buffer
-   free when the flip-complete event arrives (interval 0:
-   `DRM_MODE_PAGE_FLIP_ASYNC` if the driver supports it, else the same path).
-3. `acquire` / `finish` as in `present_flip` (same three-state bookkeeping:
-   front / latching / ready).
-4. Selection: `egl_plat_present()` in `src/egl_plat_mbx.c` returns the ops
-   table; make it return `present_kms_ops` when `/dev/dri/card0` exists (or
-   `N72_PRESENT=kms`). Nothing else changes: the GL side only sees
-   `be_target`s.
+Selection: `egl_plat_present()` in `src/egl_plat_mbx.c` returns
+`present_copy_ops` for `N72_WINDOW_NO_FLIP` windows or with `N72_NOFLIP` set,
+`present_kms_ops` when `/dev/dri/card0` exists (unless `N72_WINDOW_NO_KMS` or
+`N72_NOKMS`), else `present_flip_ops`. The GL side only sees `be_target`s.
 
 The depth buffer stays an MBX allocation (it is never scanned out).
 
@@ -479,32 +497,20 @@ re-specified ARGB8888 streams (`gl_tex_make_rt`) are linear and uncached.
 
 ## Known problems
 
-- **Quad strips change geometry** (`N72_GLES_QUAD_STRIPS=1`, the default):
-  `mbx_draw` turns two triangles (a b c)(a c d) into the strip a b d c, i.e.
-  the triangles (a b d)(b d c): the other diagonal. For text and images
-  (planar, one colour) that is the same picture; for Gouraud-shaded or
-  non-planar meshes, fans and strips it is not (seen on the device: a fan's
-  per-vertex colours smeared, a thin ring drawn thick). The strip b c a d
-  keeps the triangles.
-- **Scenes over 65536 words** were refused by the driver (EINVAL, the frame
-  lost) while `N72_GLES_MAX_WORDS` defaulted to 1 M; it now defaults to the
-  driver's limit and such frames are split into scenes.
+None are listed here now: the quad strips' diagonal (strips are `b c a d`
+since 26bf965) and scenes over 65536 words (split into scenes at the
+driver's limit, `N72_GLES_MAX_WORDS`) are fixed.
 
 ## Kernel changes that would help
 
-1. **Asynchronous TA frames**: a `MBX_TA_NOWAIT` flag returning a sequence
-   number (like `MBX_IOC_SET_ASYNC` for blits) so the CPU can transform the
-   next frame during the ~3 ms render; the driver already double-buffers the
-   region headers.
-2. **Parameter-buffer-full handling** (status 0x20): a partial render and
+1. **Parameter-buffer-full handling** (status 0x20): a partial render and
    resume, as iOS does, instead of failing the frame; or at least the PB high
    water mark in `mbx_ta_frame` so the list block size and the per-frame
    triangle budget can be tuned (large scenes will otherwise fail whole).
-3. **dma-buf import/export** on `/dev/mbx` for the KMS present path above.
-5. **A higher `MBX_TA_MAX_WORDS`** (65536 now) and a stream the driver does
+2. **A higher `MBX_TA_MAX_WORDS`** (65536 now) and a stream the driver does
    not have to copy: untransformed vertices for the VGP are more words than
    culled, clipped triangles, the TA phase costs about 80 ns a word, and a
    frame that does not fit one scene pays a whole extra render.
-4. **A vblank wait without a flip** that returns the timestamp (exists as
+3. **A vblank wait without a flip** that returns the timestamp (exists as
    `MBX_FLIP_NONE | MBX_FLIP_VSYNC`), plus flip completion events on a pollable
    fd so the flip thread could be dropped.
