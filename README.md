@@ -6,7 +6,8 @@ iPod touch 2G (N72, S5L8720, ARM1176 + VFP, Alpine Linux armhf, musl). The GLES 
 profile is implemented as a software front end (state, matrices, per-vertex
 transform and lighting, clipping) that hands screen-space primitives to a
 backend: `be_mbx` builds the tile accelerator (TA) word stream and submits it
-with the custom kernel driver's `MBX_IOC_TA_FRAME` (the DRM render node, or `/dev/mbx`); `be_sw` is a
+with the custom kernel driver's TA frame ioctl on its DRM render node (`/dev/dri/renderD*`, driver
+`apple-mbx`); `be_sw` is a
 software rasteriser used by the host unit tests and host builds of the demos.
 
 License: MIT (the Khronos headers under `include/` carry their own MIT /
@@ -54,7 +55,7 @@ blending, scissor/viewport, VBOs, queries, and the exact TA words the MBX
 backend emits for known scenes). Host demos write frames when
 `N72_EGL_DUMP=/path/frame.ppm` is set (`N72_EGL_DUMP_EVERY=N` for a series).
 `N72_HOST_MBX=1` runs the host demos through the real MBX word emitter over a
-stub `/dev/mbx` (nothing is drawn; `N72_GLES_STATS=1` prints the words per
+stub device layer, `host/mbxmem_host.c` (nothing is drawn; `N72_GLES_STATS=1` prints the words per
 scene, `N72_GLES_VERBOSE=2` dumps them; `N72_GLES_MAX_WORDS=4096` forces the
 scene-splitting path).
 
@@ -69,8 +70,10 @@ display from `n72-ui`, so stop it first (`killall n72-ui`) and restart it
 afterwards. Everything prints to stdout; the GL library prints TA failures to
 stderr (`be_mbx: MBX_IOC_TA_FRAME failed: stage N status X`).
 
-Needs a kernel with `MBX_IOC_TA_FRAME` (+ `MBX_TA_DEPTH`), `MBX_IOC_FLIP` (else
-it falls back to 2D copies into the boot framebuffer) and the VGP microcode
+Needs a kernel with the apple-mbx render node (TA frames with `MBX_TA_DEPTH`;
+without it eglInitialize fails with a message naming the render node), KMS
+through n72-clcd for page flips (else 2D copies into the boot framebuffer)
+and the VGP microcode
 firmware (`apple-mbx/vgp.bin`) loaded at probe/recovery: the streams never
 carry the microcode.
 
@@ -200,8 +203,7 @@ match; for a 768-triangle mesh the draw calls take 0.4 to 0.6 ms instead of
 | `N72_GLES_DUMP=dir` | frame dumps of window surfaces into `dir`, every `N72_GLES_DUMP_EVERY` (60) frames, a ring of `N72_GLES_DUMP_KEEP` (3) files |
 | `N72_GLES_LOG_BIG=n` | log the first few draws of `n` vertices or more with the start of their positions (what kind of mesh a program sends); `N72_GLES_DUMP_BIG=dir` also dumps them |
 | `N72_GLES_PGO_SKIP=seconds` | start the profile counters (`PGO_GEN=1` builds) that long after the first frame (see `pgo/README`) |
-| `N72_MBX_LEGACY=1` | use `/dev/mbx` even when the DRM render node exists |
-| `N72_NOKMS=1` | flip with `MBX_IOC_FLIP` instead of through KMS |
+| `N72_NOKMS=1` | not through KMS: 2D copies into the boot framebuffer |
 | `N72_EGL_WIDTH`, `N72_EGL_HEIGHT` | host builds: the size of the screen (default 320x480) |
 
 ### Pixmap surfaces (GL into the caller's buffers, for n72-ui's GPU text)
@@ -210,7 +212,7 @@ match; for a 768-triangle mesh the draw calls take 0.4 to 0.6 ms instead of
 an MBX buffer the application owns (see `include/n72egl.h` for the struct,
 the alignment rules and the cache contract). No clear, no depth buffer,
 `glFinish()` renders and waits, `n72_egl_pixmap_retarget()` moves a surface
-to another buffer, `n72_egl_set_mbx_fd()` shares the caller's `/dev/mbx`.
+to another buffer, `n72_egl_set_mbx_fd()` shares the caller's render node fd.
 `./es1pixmap` (device: allocates a 320x480 buffer, CPU grid pattern, four
 blended A8 "glyphs" drawn over it under a scissor, pixel checks, `-s` copies
 it to the screen; expected: "samples ok" and on screen a white box, a yellow
@@ -333,7 +335,7 @@ GLES 1.1 Common profile entry points, float and fixed-point variants:
   frame first), `glFlush`/`glFinish` (submit the scene so far; later draws
   continue in a new scene that loads the colour and depth buffers).
 - Batching: one TA scene per frame. The whole frame's words go into one
-  user buffer (grown as needed, 4 MiB cap) and one `MBX_IOC_TA_FRAME` at
+  user buffer (grown as needed, 4 MiB cap) and one TA frame ioctl at
   `eglSwapBuffers`. State blocks are emitted only when the ISP/TSP/texture
   words change; triangles go into list blocks of 32 (`BLOCK_TRIS` in be_mbx.c).
 - EGL 1.4 subset: `eglGetDisplay(EGL_DEFAULT_DISPLAY)`, Initialize/Terminate,
@@ -427,25 +429,23 @@ window surfaces: `init` (allocate N GPU-renderable colour buffers and fill
 `acquire` (a buffer free for rendering; blocks until one is), `present(idx,
 interval)`, `finish`, `destroy`. The EGL layer renders straight into the
 acquired buffer (the TA target) and never copies. Implementations:
-`present_flip` (three `MBX_ALLOC_CONTIG` buffers, `MBX_IOC_FLIP` from a
-SCHED_FIFO thread that writes the address and then waits for the vblank that
-latches it; the GL thread blocks in `acquire` only when all three are busy),
-`present_copy` (one buffer + a 2D-engine copy into the boot framebuffer),
-`present_mem` (host), and `present_kms` (`src/present_kms.c`, the preferred
-one): the same three
-contiguous MBX buffers, exported as dma-bufs (`mbx_export`: PRIME from the
-render node, or `MBX_IOC_EXPORT`), imported as DRM framebuffers of
-`/dev/dri/card0` (the n72-clcd driver) and flipped with
-`DRM_IOCTL_MODE_PAGE_FLIP`; the flip thread waits for the flip's event, which
-comes at the vertical blank that shows the buffer. When the surface goes
-away and the DRM fd is closed, DRM gives the screen back to the console.
+`present_kms` (`src/present_kms.c`, the preferred one): three contiguous MBX
+buffers, exported as dma-bufs (`mbx_export`: PRIME from the render node),
+imported as DRM framebuffers of `/dev/dri/card0` (the n72-clcd driver) and
+flipped with `DRM_IOCTL_MODE_PAGE_FLIP` from a SCHED_FIFO thread that waits
+for the flip's event, which comes at the vertical blank that shows the
+buffer (the GL thread blocks in `acquire` only when all three are busy).
+When the surface goes away and the DRM fd is closed, DRM gives the screen
+back to the console. `present_copy` (`src/present_flip.c`: one buffer + a
+2D-engine copy into the boot framebuffer); `present_mem` (host).
 `gbm_surface`s (`src/gbm.c`) have their own ops, which hand the buffers to
 the program.
 
 Selection: `egl_plat_present()` in `src/egl_plat_mbx.c` returns
 `present_copy_ops` for `N72_WINDOW_NO_FLIP` windows or with `N72_NOFLIP` set,
 `present_kms_ops` when `/dev/dri/card0` exists (unless `N72_WINDOW_NO_KMS` or
-`N72_NOKMS`), else `present_flip_ops`. The GL side only sees `be_target`s.
+`N72_NOKMS`), else `present_copy_ops`; a window whose KMS presenter fails
+to initialise falls back to the copy. The GL side only sees `be_target`s.
 
 The depth buffer stays an MBX allocation (it is never scanned out).
 
