@@ -185,7 +185,9 @@ static void tl_route_update(struct mbx_backend *m)
 		}
 		break;
 	}
+#ifdef N72_HOST
 out:
+#endif
 	m->tl_denied = m->tl_denied_big = 0;
 #ifdef N72_HOST
 	n72_host_tl_split = m->tl_split;
