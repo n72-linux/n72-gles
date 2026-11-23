@@ -941,9 +941,10 @@ struct backend *be_mbx_create(int fd)
 	m->opt_tl_strips = mbx_env_int("N72_GLES_VGP_STRIPS", 1);	/* indexed lists: chain triangles that share an edge into strips */
 	m->opt_state_stats = getenv("N72_GLES_STATE_STATS") != NULL;
 	m->opt_tl_mesh = mbx_env_int("N72_GLES_VGP_MESH", 1);	/* big non-indexed lists: one index list per mesh, in strip order */
+#ifdef N72_HOST
+	m->tl_split = n72_host_force_split;
+#endif
 	m->opt_tl_quads = mbx_env_int("N72_GLES_VGP_QUADS", 1);	/* non-indexed lists: repeated vertices found by comparing, then strips */
-	m->opt_tl_split = mbx_env_int("N72_GLES_VGP_SPLIT", -1);	/* T&L draws may start new scenes (and go in pieces; no budget): 1 always, 0 never, unset: timed (tl_route_update) */
-	m->tl_split = m->opt_tl_split > 0;
 	{
 		const char *e = getenv("N72_GLES_BLEND_SCENE");
 

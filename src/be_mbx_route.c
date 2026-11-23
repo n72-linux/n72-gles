@@ -43,7 +43,6 @@
  * takes, smoothed, moved by 30 %) or, after a refusal, TLR_HOLD frames have
  * passed.
  *
- * N72_GLES_VGP_SPLIT=0 / 1 fix the answer (as before / always split);
  * TL_SMALL is the size for 1.
  */
 enum { TLR_IDLE, TLR_TRY, TLR_SPLIT, TLR_HELD };
@@ -54,6 +53,7 @@ enum { TLR_IDLE, TLR_TRY, TLR_SPLIT, TLR_HELD };
 
 #ifdef N72_HOST
 uint64_t (*n72_host_clock)(void);	/* tests: the clock tl_route_update reads */
+int n72_host_force_split;	/* tests: always split, no timed decision */
 int n72_host_tl_split, n72_host_tl_small_cpu;	/* tests: the routing in force */
 #endif
 
@@ -107,8 +107,12 @@ static void tl_route_update(struct mbx_backend *m)
 		m->tl_small_cpu = 0;
 		tlr_log("small draws back on the hardware (words of the frame)", m->frame_words, 0);
 	}
-	if (m->opt_tl_split >= 0)
+#ifdef N72_HOST
+	if (n72_host_force_split) {
+		m->tl_split = 1;
 		goto out;
+	}
+#endif
 
 	/* 2 or 3 */
 #ifdef N72_HOST

@@ -108,7 +108,7 @@ struct mbx_backend {
 	uint8_t tl_const_ok[TL_NCONST];
 	float tl_vp[6];
 	int tl_vp_ok;
-	int opt_tl_strips, opt_tl_split;	/* opt_tl_split: N72_GLES_VGP_SPLIT 0 never, 1 always, unset (-1) decided while running */
+	int opt_tl_strips;
 	/*
 	 * Untransformed vertices take more words than the culled, clipped
 	 * triangles of the CPU path, and a scene holds max_words: a frame that
@@ -189,6 +189,9 @@ static inline void bb_draw(struct mbx_backend *m)
 
 /* be_mbx.c */
 uint64_t mbx_now_us(void);
+#ifdef N72_HOST
+extern int n72_host_force_split;	/* tests: T&L draws always split (be_mbx_route.c) */
+#endif
 int mbx_env_int(const char *n, int def);
 int mbx_reserve(struct mbx_backend *m, uint32_t n);
 void mbx_end_block(struct mbx_backend *m);

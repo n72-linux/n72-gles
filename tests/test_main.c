@@ -2569,7 +2569,7 @@ static void sc_menu(void)
 
 /* the clock of the routing tests: a frame takes route_us_split if it was drawn with splitting on */
 extern uint64_t (*n72_host_clock)(void);
-extern int n72_host_tl_split, n72_host_tl_small_cpu;
+extern int n72_host_force_split, n72_host_tl_split, n72_host_tl_small_cpu;
 static uint64_t route_now;
 static uint32_t route_us_one, route_us_split;
 static uint64_t route_clock(void)
@@ -2892,12 +2892,12 @@ static void test_vgp(void)
 	      vgp_scene_name, vs.last_enables);
 	/* draws longer than a scene */
 	setenv("N72_GLES_MAX_WORDS", "30000", 1);
-	setenv("N72_GLES_VGP_SPLIT", "1", 1);
+	n72_host_force_split = 1;
 	vgp_scene_name = "draws longer than a scene";
 	vgp_compare(sc_long, &vs, 1);
 	CHECK(vs.scenes >= 3 && vs.vgp_prims >= 5, "%s: in pieces over %d scenes (%d primitives)", vgp_scene_name, vs.scenes,
 	      vs.vgp_prims);
-	unsetenv("N72_GLES_VGP_SPLIT");
+	n72_host_force_split = 0;
 	/* the default: no new scene for a T&L draw; what does not fit goes to the CPU path, and the next frames get a budget */
 	vgp_scene_name = "frames longer than a scene";
 	vgp_compare(sc_overflow, &vs, 1);

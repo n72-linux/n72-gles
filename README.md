@@ -177,10 +177,13 @@ measured and what it costs). Everything else keeps the CPU path, draw by draw.
 | `N72_GLES_VGP=1` | use the vertex processor where the state allows |
 | `N72_GLES_VGP_STATS=1` | at exit: draws and vertices per path, and what kept draws on the CPU |
 | `N72_GLES_VGP_STRIPS=0` | indexed lists as lists (default: triangles sharing an edge are chained into strips, fewer words) |
-| `N72_GLES_VGP_SPLIT` | `1`: T&L draws may start new scenes and go in pieces when the stream is full; `0`: such draws take the CPU path, and a frame that overflowed lowers the words T&L draws may use in the next ones; unset (default): decided while running, by timing the two ways when frames do not fit one scene (`tl_route_update` in `src/be_mbx.c`) |
 | `N72_GLES_VGP_MESH=0` | big non-indexed lists as they come (default: one index list per mesh, in strip order) |
 | `N72_GLES_VGP_QUADS=0` | non-indexed lists as they come (default: repeated vertices found by comparing, then strips) |
 | `N72_GLES_VP_SCISSOR` | the draw mask for a viewport that does not cover the target: `0` never, `1` always, `2` (default) where the mask is cheap (frames of a corner of a texture) |
+
+T&L draws that do not fit one scene are routed while running: the two ways (new scenes in
+pieces, or the CPU path) are timed on the frames that overflow, and the faster stays.
+`N72_GLES_VGP_STATS=1` logs the decisions (`tl_route_update` in `src/be_mbx_route.c`).
 
 `tests/vgp_device.c` (static, offscreen pbuffers) renders sixteen scenes with
 both paths, compares the pictures and prints CPU, TA and render times:
