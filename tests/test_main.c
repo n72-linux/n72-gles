@@ -890,17 +890,15 @@ static void test_ta_stream(void)
 		      "7-word vertices");
 		be->ops->tex_free(be, &tex);
 	}
-	/* lines, points, scissor mask rects, culling bits */
+	/* scissor mask rects */
 	{
 		memset(&t, 0, sizeof(t));
 		t.width = 320; t.height = 480; t.stride = 1280; t.gpu = 0x400000;
 		be->ops->begin(be, &t);
-		s.flags = BE_COLOR_WRITE | BE_SMOOTH | BE_CULL_CW;
+		s.flags = BE_COLOR_WRITE | BE_SMOOTH;
 		s.depth_func = 7; s.blend_src = 1; s.blend_dst = 0; s.tex = NULL;
 		s.scissor_x = 10; s.scissor_y = 20; s.scissor_w = 100; s.scissor_h = 200;
 		be->ops->state(be, &s);
-		be->ops->draw(be, BE_LINES, v, 2, 4.f);
-		be->ops->draw(be, BE_POINTS, v, 1, 6.f);
 		be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
 		be->ops->end(be);
 		i = find_word(0x22206f80, 0);	/* mask clear rect (full screen) */
@@ -908,12 +906,6 @@ static void test_ta_stream(void)
 		k = find_word(0x22207f80, i);	/* mask enable rect */
 		CHECK(k > 0 && host_ta_words[k + 7] == 0 && host_ta_words[k + 8] == fb(10) && host_ta_words[k + 9] == fb(20) &&
 		      host_ta_words[k + 10] == fb(1.f) && host_ta_words[k + 20] == fb(110) && host_ta_words[k + 21] == fb(220), "mask enable rect (%d)", k);
-		i = find_word(0x68020000, k);
-		CHECK(i > 0 && host_ta_words[i + 1] == fb(2.f) && host_ta_words[i + 2] == 0xb00e4000 && host_ta_words[i + 13] == 3, "line block (%d)", i);
-		k = find_word(0xe8020000, i);
-		CHECK(k > 0 && host_ta_words[k + 1] == fb(3.f) && host_ta_words[k + 8] == 3, "point block (%d)", k);
-		i = find_word(0x780a0000, k);
-		CHECK(i > 0, "list header with the CW cull bit");
 	}
 	be->ops->destroy(be);
 
@@ -1008,12 +1000,6 @@ static void test_ta_stream(void)
 		SMALL_SCENE(0xff0000ff, 1, 8, 8);
 		SMALL_SCENE(0xff0000ff, 1, 8, 8);
 		FRAME_IS(16, 16, MBX_TA_DISCARD, "(back to a corner)");
-		be->ops->begin(be, &t);
-		be->ext_w = 8; be->ext_h = 8;
-		be->ops->state(be, &s);
-		be->ops->draw(be, BE_POINTS, v, 1, 4.f);
-		be->ops->end(be);
-		FRAME_IS(512, 512, 0, "points: all of the texture");
 		be->ops->begin(be, &t);
 		be->ext_w = 0; be->ext_h = 0;
 		be->ops->state(be, &s);

@@ -44,9 +44,7 @@ struct be_vertex {
 
 /* Primitive kinds a backend draws (after CPU clipping). */
 enum be_prim {
-	BE_TRIANGLES,		/* 3 vertices each */
-	BE_LINES,		/* 2 vertices each, width in be_draw's size */
-	BE_POINTS,		/* 1 vertex each, diameter in size */
+	BE_TRIANGLES,		/* 3 vertices each (lines and points become triangles on the CPU) */
 };
 
 /* Flags in be_state.flags */
@@ -58,8 +56,6 @@ enum be_prim {
 #define BE_TEXTURE	(1u << 4)
 #define BE_COLOR_WRITE	(1u << 5)
 #define BE_SMOOTH	(1u << 6)	/* Gouraud (else flat: all vertices carry the same colour anyway) */
-#define BE_CULL_CW	(1u << 7)	/* hardware culling of clockwise triangles (optional) */
-#define BE_CULL_CCW	(1u << 8)
 #define BE_POLY_OFFSET	(1u << 9)
 
 struct gl_texture;

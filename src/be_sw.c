@@ -374,21 +374,6 @@ static void sw_state(struct backend *b, const struct be_state *st)
 	((struct sw_backend *)b)->st = *st;
 }
 
-static void quad_from_line(struct sw_backend *s, const struct be_vertex *a, const struct be_vertex *bb, float width)
-{
-	float dx = bb->x - a->x, dy = bb->y - a->y, len = sqrtf(dx * dx + dy * dy), nx, ny;
-	struct be_vertex q[4];
-
-	if (len == 0.f) { dx = 1; dy = 0; } else { dx /= len; dy /= len; }
-	nx = -dy * width * 0.5f; ny = dx * width * 0.5f;
-	q[0] = *a; q[0].x += nx; q[0].y += ny;
-	q[1] = *a; q[1].x -= nx; q[1].y -= ny;
-	q[2] = *bb; q[2].x += nx; q[2].y += ny;
-	q[3] = *bb; q[3].x -= nx; q[3].y -= ny;
-	raster_tri(s, &q[0], &q[1], &q[2]);
-	raster_tri(s, &q[1], &q[3], &q[2]);
-}
-
 static void sw_draw(struct backend *b, enum be_prim prim, const struct be_vertex *v, int n, float size)
 {
 	struct sw_backend *s = (struct sw_backend *)b;
@@ -399,23 +384,6 @@ static void sw_draw(struct backend *b, enum be_prim prim, const struct be_vertex
 		for (i = 0; i + 2 < n; i += 3)
 			raster_tri(s, &v[i], &v[i + 1], &v[i + 2]);
 		b->stat_tris += n / 3;
-		break;
-	case BE_LINES:
-		for (i = 0; i + 1 < n; i += 2)
-			quad_from_line(s, &v[i], &v[i + 1], size);
-		break;
-	case BE_POINTS:
-		for (i = 0; i < n; i++) {
-			struct be_vertex q[4];
-			float h = size * 0.5f;
-
-			q[0] = v[i]; q[0].x -= h; q[0].y -= h;
-			q[1] = v[i]; q[1].x -= h; q[1].y += h;
-			q[2] = v[i]; q[2].x += h; q[2].y -= h;
-			q[3] = v[i]; q[3].x += h; q[3].y += h;
-			raster_tri(s, &q[0], &q[1], &q[2]);
-			raster_tri(s, &q[1], &q[3], &q[2]);
-		}
 		break;
 	}
 }

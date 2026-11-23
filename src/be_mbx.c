@@ -55,8 +55,6 @@
 
 #define HDR_STRIP	0x48000000u
 #define HDR_LIST	0x78020000u
-#define HDR_LINES	0x68020000u
-#define HDR_POINTS	0xe8020000u
 #define VGP_ENABLES	0xb00e4000u
 #define FMT_XYZ		0x3u
 #define FMT_XYZC	0x503u
@@ -674,10 +672,6 @@ static void build_words(struct mbx_backend *m, const struct be_state *s, uint32_
 	*isp = w;
 
 	*hdr = HDR_LIST;
-	if (s->flags & BE_CULL_CCW)
-		*hdr |= 0x40000;
-	if (s->flags & BE_CULL_CW)
-		*hdr |= 0x80000;
 	if (s->flags & BE_POLY_OFFSET) {
 		int u = s->poly_offset;
 
@@ -744,11 +738,8 @@ static void mbx_draw(struct backend *b, enum be_prim prim, const struct be_verte
 	if (!b->frame_open)
 		return;
 	m->drew = 1;
-	if (prim == BE_TRIANGLES)
-		bb_draw(m);
-	else
-		bb_all(m);	/* wide lines and points reach past the box their centres are clipped to */
-	if (prim == BE_TRIANGLES && m->opt_state_stats) {
+	bb_draw(m);
+	if (m->opt_state_stats) {
 		/* screen area of this draw, for the state statistics */
 		double area = 0;
 
@@ -807,33 +798,6 @@ static void mbx_draw(struct backend *b, enum be_prim prim, const struct be_verte
 				end_block(m);
 		}
 		b->stat_tris += n / 3;
-		break;
-	case BE_LINES:
-		end_block(m);
-		if (reserve(m, (uint32_t)n * vw + n + 8))
-			goto full;
-		put(m, HDR_LINES | (m->last_hdr & 0x1ffff));
-		put(m, fbits(size * 0.5f));
-		put(m, VGP_ENABLES);
-		for (i = 0; i + 1 < n; i += 2) {
-			if (i)
-				put(m, 2);
-			put_vertex(m, &v[i], fmt);
-			put_vertex(m, &v[i + 1], fmt);
-		}
-		put(m, 3);
-		break;
-	case BE_POINTS:
-		end_block(m);
-		if (reserve(m, (uint32_t)n * (vw + 4) + 8))
-			goto full;
-		for (i = 0; i < n; i++) {
-			put(m, HDR_POINTS | (m->last_hdr & 0x1ffff));
-			put(m, fbits(size * 0.5f));
-			put(m, VGP_ENABLES);
-			put_vertex(m, &v[i], fmt);
-			put(m, 3);
-		}
 		break;
 	}
 	return;
