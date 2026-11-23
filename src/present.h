@@ -4,13 +4,11 @@
  *
  * A present backend owns N colour buffers the GPU can render into (as TA
  * targets) and shows one of them. Implementations:
- *   present_flip  three MBX_ALLOC_CONTIG buffers, MBX_IOC_FLIP at vblank
- *                 (a flip thread like n72-ui's)
- *   present_copy  one buffer, 2D-engine copy into the boot framebuffer
- *                 (kernels without MBX_IOC_FLIP, or N72_WINDOW_NO_FLIP)
- *   present_mem   host: malloc'd buffers, optional PPM dumps
- *   present_kms   the three contiguous buffers exported to KMS (n72-clcd)
+ *   present_kms   three contiguous buffers exported to KMS (n72-clcd)
  *                 as dma-bufs, DRM page flips with events (preferred)
+ *   present_copy  one buffer, 2D-engine copy into the boot framebuffer
+ *                 (no KMS, N72_NOKMS, or N72_WINDOW_NO_FLIP; present_flip.c)
+ *   present_mem   host: malloc'd buffers, optional PPM dumps
  */
 #ifndef PRESENT_H
 #define PRESENT_H
@@ -46,7 +44,6 @@ struct present_ops {
 };
 
 extern const struct present_ops present_kms_ops;
-extern const struct present_ops present_flip_ops;
 extern const struct present_ops present_copy_ops;
 extern const struct present_ops present_mem_ops;
 

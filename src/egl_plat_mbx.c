@@ -115,5 +115,5 @@ const struct present_ops *egl_plat_present(struct egl_display_plat *p, uint32_t 
 	if (!(flags & N72_WINDOW_NO_KMS) && !getenv("N72_NOKMS") &&
 	    access("/dev/dri/card0", F_OK) == 0)
 		return &present_kms_ops;
-	return &present_flip_ops;
+	return &present_copy_ops;	/* no KMS: copy into the boot framebuffer */
 }
