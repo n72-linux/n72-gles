@@ -81,11 +81,16 @@ endif
 else
 PGO_USE   ?= pgo/gcc
 PGO_DIR   ?= /tmp/n72gles-pgo
+# gcc names a .gcda after the object's path: relative to $(B) here, so that
+# the instrumented build (in another $(B)) and the profiled one agree on
+# pic#NAME.gcda. A missing file and a function changed since the profile are
+# warnings in the build's output: read them.
+PGO_NAMES  = -fprofile-prefix-path=$(abspath $(B))
 ifdef PGO_GEN
-PICFLAGS   = -fprofile-generate=$(PGO_DIR) -fprofile-update=prefer-atomic -DN72_PGO_GEN
+PICFLAGS   = -fprofile-generate=$(PGO_DIR) $(PGO_NAMES) -fprofile-update=prefer-atomic -DN72_PGO_GEN
 PGO_LINK   = -fprofile-generate=$(PGO_DIR)
 else ifneq ($(wildcard $(PGO_USE)/*.gcda),)
-PICFLAGS   = -fprofile-use=$(abspath $(PGO_USE)) -fprofile-correction -Wno-missing-profile
+PICFLAGS   = -fprofile-use=$(abspath $(PGO_USE)) $(PGO_NAMES) -fprofile-correction -Wno-error=coverage-mismatch
 endif
 endif
 ifdef LTO
