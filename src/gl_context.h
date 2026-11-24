@@ -153,6 +153,7 @@ struct be_tl_light {
 #define BE_TL_TEX		(1u << 4)	/* texture coordinates for unit 0 */
 #define BE_TL_CULL_CW		(1u << 5)	/* cull triangles that are clockwise in the target */
 #define BE_TL_CULL_CCW		(1u << 6)
+#define BE_TL_TEX_PLAIN		(1u << 7)	/* identity tex matrix and 1:1 storage scale (skip tex_rows) */
 
 struct be_tl {
 	uint32_t flags;
@@ -472,6 +473,7 @@ struct gl_context {
 	int xv_cap;
 	struct be_vertex *out;
 	int out_cap, out_n;
+	struct be_tl tl;		/* scratch for gl_vgp_draw (avoids ~700 B stack frame & canary) */
 
 	/* options (env N72_GLES_*) */
 	int opt_hw_scissor;
@@ -575,7 +577,11 @@ void gl_light_vertex(struct gl_context *c, const float *eye_pos, const float *ey
 
 /* gl_array.c */
 struct gl_buffer *gl_buffer_lookup(struct gl_context *c, GLuint name);
-const void *gl_array_ptr(struct gl_context *c, const struct gl_array *a);
+const void *gl_array_ptr_vbo(struct gl_context *c, const struct gl_array *a);
+static inline const void *gl_array_ptr(struct gl_context *c, const struct gl_array *a)
+{
+	return a->buffer ? gl_array_ptr_vbo(c, a) : a->ptr;
+}
 void gl_buffers_destroy_all(struct gl_context *c);
 
 /* gl_draw.c */

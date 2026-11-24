@@ -60,7 +60,7 @@ static void vgp_stats_print(void)
 				100.0 * (double)vgp_stat[i].verts / (double)(verts ? verts : 1), i ? "CPU: " : "", reason_name[i]);
 }
 
-static int vgp_count(int reason, int count, int ret)
+static __attribute__((noinline)) int vgp_count_slow(int reason, int count, int ret)
 {
 	if (vgp_stats < 0) {
 		vgp_stats = getenv("N72_GLES_VGP_STATS") != NULL;
@@ -79,9 +79,14 @@ static int vgp_count(int reason, int count, int ret)
 	}
 	return ret;
 }
+
+static inline int vgp_count(int reason, int count, int ret)
+{
+	return vgp_stats ? vgp_count_slow(reason, count, ret) : ret;
+}
 #define CPU(reason) return vgp_count(reason, count, 0)
 
-static int attr(struct be_tl_attr *a, struct gl_context *c, const struct gl_array *arr, int w_one)
+static inline int attr(struct be_tl_attr *a, struct gl_context *c, const struct gl_array *arr, int w_one)
 {
 	const uint8_t *p = gl_array_ptr(c, arr);
 	int n = arr->size;
@@ -112,12 +117,100 @@ static int attr(struct be_tl_attr *a, struct gl_context *c, const struct gl_arra
 	return 0;
 }
 
+static __attribute__((noinline)) int gl_vgp_lit(struct gl_context *c, struct be_tl *tl,
+						const struct gl_array *ca, const struct gl_array *na, int count)
+{
+	const float *ma = c->mat.ambient, *md = c->mat.diffuse, *m3 = (gl_mv_derived(c), c->mv_inv3);
+	float amb[3], spec_any = 0.f, s = 1.f, bias = 0.f;
+	int cm = c->en_color_material && ca->enabled, i;
+
+	if (c->en_color_material && !ca->enabled)
+		ma = md = c->color;	/* the current colour is the material */
+	if (na->enabled) {
+		const uint8_t *p = gl_array_ptr(c, na);
+
+		if (!p)
+			return vgp_count(R_NRM_TYPE, count, -1);
+		tl->nrm.ptr = p; tl->nrm.stride = na->real_stride; tl->nrm.bytes = 12; tl->nrm.words = 3; tl->nrm.fill = 0;
+		switch (na->type) {
+		case GL_FLOAT: tl->nrm.type = 3; break;
+		case GL_FIXED: tl->nrm.type = 11; break;
+		case GL_SHORT:
+			/*
+			 * (2 n + 1) / 65535, as MBXGLEngine does it: the scale and
+			 * the bias go into the matrix, the fourth short the input
+			 * register needs (after the three of the array) is 1.
+			 */
+			tl->nrm.type = 8; tl->nrm.bytes = 6; tl->nrm.words = 2; tl->nrm.fill = 0x00010000;
+			s = 2.f / 65535.f; bias = 0.5f;
+			break;
+		default: return vgp_count(R_NRM_TYPE, count, -1);
+		}
+	} else {
+		tl->nrm.ptr = (const uint8_t *)c->normal;
+		tl->nrm.stride = 0; tl->nrm.type = 3; tl->nrm.bytes = 12; tl->nrm.words = 3; tl->nrm.fill = 0;
+	}
+	if (c->en_normalize)
+		tl->flags |= BE_TL_NORMALIZE;
+	else if (c->en_rescale)
+		s *= c->mv_scale;
+	for (i = 0; i < 3; i++) {
+		tl->nmat[i * 4] = m3[i * 3] * s; tl->nmat[i * 4 + 1] = m3[i * 3 + 1] * s;
+		tl->nmat[i * 4 + 2] = m3[i * 3 + 2] * s;
+		tl->nmat[i * 4 + 3] = (tl->nmat[i * 4] + tl->nmat[i * 4 + 1] + tl->nmat[i * 4 + 2]) * bias;
+	}
+	amb[0] = c->light_model_ambient[0]; amb[1] = c->light_model_ambient[1]; amb[2] = c->light_model_ambient[2];
+	for (i = 0; i < GLES_MAX_LIGHTS; i++) {
+		const struct gl_light *l = &c->light[i];
+		struct be_tl_light *o;
+		float hx, hy, hz, hl;
+		int k;
+
+		if (!c->light_on[i])
+			continue;
+		if (l->position[3] != 0.f)
+			return vgp_count(R_LOCAL_LIGHT, count, -1);
+		o = &tl->light[tl->nlights++];
+		o->dir[3] = o->half[3] = o->diffuse[3] = o->specular[3] = 0.f;
+		o->dir[0] = l->position[0]; o->dir[1] = l->position[1]; o->dir[2] = l->position[2];
+		hx = o->dir[0]; hy = o->dir[1]; hz = o->dir[2] + 1.f;
+		hl = sqrtf(hx * hx + hy * hy + hz * hz);
+		hl = hl > 0.f ? 1.f / hl : 0.f;
+		o->half[0] = hx * hl; o->half[1] = hy * hl; o->half[2] = hz * hl;
+		for (k = 0; k < 3; k++) {
+			amb[k] += l->ambient[k];
+			o->diffuse[k] = cm ? l->diffuse[k] : md[k] * l->diffuse[k];
+			o->specular[k] = c->mat.specular[k] * l->specular[k];
+			spec_any += fabsf(o->specular[k]);
+		}
+	}
+	if (spec_any != 0.f) {
+		if (c->mat.shininess <= 0.f)
+			return vgp_count(R_SHININESS, count, -1);	/* pow(0, 0): keep the CPU's answer */
+		tl->flags |= BE_TL_SPECULAR;
+		tl->shininess = c->mat.shininess;
+	}
+	if (cm) {
+		tl->base[0] = amb[0]; tl->base[1] = amb[1]; tl->base[2] = amb[2]; tl->base[3] = 1.f;
+		tl->emission[0] = c->mat.emission[0]; tl->emission[1] = c->mat.emission[1];
+		tl->emission[2] = c->mat.emission[2]; tl->emission[3] = 0.f;
+		tl->flags |= BE_TL_COLOR_MATERIAL;
+	} else {
+		tl->base[0] = c->mat.emission[0] + ma[0] * amb[0];
+		tl->base[1] = c->mat.emission[1] + ma[1] * amb[1];
+		tl->base[2] = c->mat.emission[2] + ma[2] * amb[2];
+		tl->base[3] = md[3];
+	}
+	tl->flags |= BE_TL_LIT;
+	return 0;
+}
+
 int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 		const uint8_t *idx8, const uint16_t *idx16)
 {
-	struct be_tl tl;
+	struct be_tl *tl = &c->tl;
 	const struct gl_array *ca = &c->va_color, *na = &c->va_normal, *ta = &c->va_tex[0];
-	int textured = (c->bstate.flags & BE_TEXTURE) != 0, lit = c->en_lighting, i;
+	int textured = (c->bstate.flags & BE_TEXTURE) != 0, lit = c->en_lighting;
 
 	if (!c->opt_vgp || !c->be->ops->draw_tl || !c->target)
 		return 0;
@@ -138,13 +231,15 @@ int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 	if (c->en_cull && c->cull_face == GL_FRONT_AND_BACK)
 		return 1;	/* nothing to draw */
 
-	memset(&tl, 0, offsetof(struct be_tl, light));	/* (the lights, half a kilobyte, are written as they are counted) */
-	if (attr(&tl.pos, c, &c->va_vertex, 1))
+	tl->flags = 0;
+	tl->nlights = 0;
+	tl->col.ptr = NULL;
+	if (attr(&tl->pos, c, &c->va_vertex, 1))
 		CPU(R_POS_TYPE);
-	tl.mvp = c->mvp;
-	tl.vp[0] = c->vp_ox; tl.vp[1] = c->vp_sx; tl.vp[2] = c->vp_oy; tl.vp[3] = c->vp_sy;
-	tl.vp[4] = c->vp_oz; tl.vp[5] = c->vp_sz;
-	tl.mode = mode; tl.first = first; tl.count = count; tl.idx8 = idx8; tl.idx16 = idx16;
+	tl->mvp = c->mvp;
+	tl->vp[0] = c->vp_ox; tl->vp[1] = c->vp_sx; tl->vp[2] = c->vp_oy; tl->vp[3] = c->vp_sy;
+	tl->vp[4] = c->vp_oz; tl->vp[5] = c->vp_sz;
+	tl->mode = mode; tl->first = first; tl->count = count; tl->idx8 = idx8; tl->idx16 = idx16;
 
 	if (c->en_cull) {
 		/* as gl_update_bstate: GL front = CCW in GL window space = CW in a y-down target */
@@ -152,29 +247,34 @@ int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 		int front_is_cw = (c->front_face == GL_CCW) != y_up;
 		int cull_cw = c->cull_face == GL_FRONT ? front_is_cw : !front_is_cw;
 
-		tl.flags |= cull_cw ? BE_TL_CULL_CW : BE_TL_CULL_CCW;
+		tl->flags |= cull_cw ? BE_TL_CULL_CW : BE_TL_CULL_CCW;
 	}
 
 	if (textured) {
-		const float *m = c->tex[0][c->tex_sp[0]];
 		float us = c->bound[0]->u_scale, vs = c->bound[0]->v_scale;
 
-		if (m[3] != 0.f || m[7] != 0.f || m[11] != 0.f || m[15] != 1.f)
-			CPU(R_TEX_PROJ);
+		if (c->tex_identity[0] && us == 1.f && vs == 1.f) {
+			tl->flags |= BE_TL_TEX_PLAIN;
+		} else {
+			const float *m = c->tex[0][c->tex_sp[0]];
+
+			if (m[3] != 0.f || m[7] != 0.f || m[11] != 0.f || m[15] != 1.f)
+				CPU(R_TEX_PROJ);
+			tl->tex_rows[0] = m[0] * us; tl->tex_rows[1] = m[4] * us; tl->tex_rows[2] = m[8] * us; tl->tex_rows[3] = m[12] * us;
+			tl->tex_rows[4] = m[1] * vs; tl->tex_rows[5] = m[5] * vs; tl->tex_rows[6] = m[9] * vs; tl->tex_rows[7] = m[13] * vs;
+		}
 		if (ta->enabled) {
 			if (ta->size > 3)
 				CPU(R_TEX_PROJ);
-			if (attr(&tl.tex, c, ta, 1))
+			if (attr(&tl->tex, c, ta, 1))
 				CPU(R_TEX_TYPE);
 		} else {
 			if (c->texcoord[0][3] != 1.f)
 				CPU(R_TEX_PROJ);
-			tl.tex.ptr = (const uint8_t *)c->texcoord[0];
-			tl.tex.stride = 0; tl.tex.type = 3; tl.tex.bytes = 12; tl.tex.words = 3;
+			tl->tex.ptr = (const uint8_t *)c->texcoord[0];
+			tl->tex.stride = 0; tl->tex.type = 3; tl->tex.bytes = 12; tl->tex.words = 3; tl->tex.fill = 0;
 		}
-		tl.tex_rows[0] = m[0] * us; tl.tex_rows[1] = m[4] * us; tl.tex_rows[2] = m[8] * us; tl.tex_rows[3] = m[12] * us;
-		tl.tex_rows[4] = m[1] * vs; tl.tex_rows[5] = m[5] * vs; tl.tex_rows[6] = m[9] * vs; tl.tex_rows[7] = m[13] * vs;
-		tl.flags |= BE_TL_TEX;
+		tl->flags |= BE_TL_TEX;
 	}
 
 	if (ca->enabled && (!lit || c->en_color_material)) {
@@ -182,103 +282,24 @@ int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 
 		if (!p || ca->size != 4)
 			CPU(R_COL_TYPE);
-		tl.col.ptr = p; tl.col.stride = ca->real_stride; tl.col.bytes = 16; tl.col.words = 4;
+		tl->col.ptr = p; tl->col.stride = ca->real_stride; tl->col.bytes = 16; tl->col.words = 4; tl->col.fill = 0;
 		switch (ca->type) {
-		case GL_UNSIGNED_BYTE: tl.col.type = 5; tl.col.bytes = 4; tl.col.words = 1; break;
-		case GL_FLOAT: tl.col.type = 4; break;
-		case GL_FIXED: tl.col.type = 12; break;
+		case GL_UNSIGNED_BYTE: tl->col.type = 5; tl->col.bytes = 4; tl->col.words = 1; break;
+		case GL_FLOAT: tl->col.type = 4; break;
+		case GL_FIXED: tl->col.type = 12; break;
 		default: CPU(R_COL_TYPE);
 		}
 	}
-	memcpy(tl.color, c->color, 16);
 
-	if (lit) {
-		const float *ma = c->mat.ambient, *md = c->mat.diffuse, *m3 = (gl_mv_derived(c), c->mv_inv3);
-		float amb[3], spec_any = 0.f, s = 1.f;
-		int cm = c->en_color_material && ca->enabled;
-
-		if (c->en_color_material && !ca->enabled)
-			ma = md = c->color;	/* the current colour is the material */
-		float bias = 0.f;
-
-		if (na->enabled) {
-			const uint8_t *p = gl_array_ptr(c, na);
-
-			if (!p)
-				CPU(R_NRM_TYPE);
-			tl.nrm.ptr = p; tl.nrm.stride = na->real_stride; tl.nrm.bytes = 12; tl.nrm.words = 3;
-			switch (na->type) {
-			case GL_FLOAT: tl.nrm.type = 3; break;
-			case GL_FIXED: tl.nrm.type = 11; break;
-			case GL_SHORT:
-				/*
-				 * (2 n + 1) / 65535, as MBXGLEngine does it: the scale and
-				 * the bias go into the matrix, the fourth short the input
-				 * register needs (after the three of the array) is 1.
-				 */
-				tl.nrm.type = 8; tl.nrm.bytes = 6; tl.nrm.words = 2; tl.nrm.fill = 0x00010000;
-				s = 2.f / 65535.f; bias = 0.5f;
-				break;
-			default: CPU(R_NRM_TYPE);
-			}
-		} else {
-			tl.nrm.ptr = (const uint8_t *)c->normal;
-			tl.nrm.stride = 0; tl.nrm.type = 3; tl.nrm.bytes = 12; tl.nrm.words = 3;
+	if (!lit) {
+		if (!tl->col.ptr) {
+			tl->color[0] = c->color[0]; tl->color[1] = c->color[1];
+			tl->color[2] = c->color[2]; tl->color[3] = c->color[3];
 		}
-		if (c->en_normalize)
-			tl.flags |= BE_TL_NORMALIZE;
-		else if (c->en_rescale)
-			s *= c->mv_scale;
-		for (i = 0; i < 3; i++) {
-			tl.nmat[i * 4] = m3[i * 3] * s; tl.nmat[i * 4 + 1] = m3[i * 3 + 1] * s;
-			tl.nmat[i * 4 + 2] = m3[i * 3 + 2] * s;
-			tl.nmat[i * 4 + 3] = (tl.nmat[i * 4] + tl.nmat[i * 4 + 1] + tl.nmat[i * 4 + 2]) * bias;
-		}
-		amb[0] = c->light_model_ambient[0]; amb[1] = c->light_model_ambient[1]; amb[2] = c->light_model_ambient[2];
-		for (i = 0; i < GLES_MAX_LIGHTS; i++) {
-			const struct gl_light *l = &c->light[i];
-			struct be_tl_light *o;
-			float hx, hy, hz, hl;
-			int k;
-
-			if (!c->light_on[i])
-				continue;
-			if (l->position[3] != 0.f)
-				CPU(R_LOCAL_LIGHT);
-			o = &tl.light[tl.nlights++];
-			o->dir[3] = o->half[3] = o->diffuse[3] = o->specular[3] = 0.f;
-			o->dir[0] = l->position[0]; o->dir[1] = l->position[1]; o->dir[2] = l->position[2];
-			hx = o->dir[0]; hy = o->dir[1]; hz = o->dir[2] + 1.f;
-			hl = sqrtf(hx * hx + hy * hy + hz * hz);
-			hl = hl > 0.f ? 1.f / hl : 0.f;
-			o->half[0] = hx * hl; o->half[1] = hy * hl; o->half[2] = hz * hl;
-			for (k = 0; k < 3; k++) {
-				amb[k] += l->ambient[k];
-				o->diffuse[k] = cm ? l->diffuse[k] : md[k] * l->diffuse[k];
-				o->specular[k] = c->mat.specular[k] * l->specular[k];
-				spec_any += fabsf(o->specular[k]);
-			}
-		}
-		if (spec_any != 0.f) {
-			if (c->mat.shininess <= 0.f)
-				CPU(R_SHININESS);	/* pow(0, 0): keep the CPU's answer */
-			tl.flags |= BE_TL_SPECULAR;
-			tl.shininess = c->mat.shininess;
-		}
-		if (cm) {
-			tl.base[0] = amb[0]; tl.base[1] = amb[1]; tl.base[2] = amb[2]; tl.base[3] = 1.f;
-			tl.emission[0] = c->mat.emission[0]; tl.emission[1] = c->mat.emission[1];
-			tl.emission[2] = c->mat.emission[2]; tl.emission[3] = 0.f;
-			tl.flags |= BE_TL_COLOR_MATERIAL;
-		} else {
-			tl.base[0] = c->mat.emission[0] + ma[0] * amb[0];
-			tl.base[1] = c->mat.emission[1] + ma[1] * amb[1];
-			tl.base[2] = c->mat.emission[2] + ma[2] * amb[2];
-			tl.base[3] = md[3];
-		}
-		tl.flags |= BE_TL_LIT;
+	} else if (gl_vgp_lit(c, tl, ca, na, count)) {
+		return 0;
 	}
-	if (c->be->ops->draw_tl(c->be, &tl))
+	if (c->be->ops->draw_tl(c->be, tl))
 		CPU(R_BACKEND);
 	return vgp_count(R_DRAWN, count, 1);
 }

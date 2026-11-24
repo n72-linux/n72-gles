@@ -18,14 +18,15 @@ int mat4_is_identity(const mat4 m)
 }
 
 /*
- * out = a * b (column major: out[col][row]). A column's four results are
- * made side by side: the ARM1176's VFP takes a multiply-add a cycle but has
- * its result eight later, and one element after the other (each a chain of
- * four) left it waiting. The same products and sums, in the same order.
+ * out = a * b (column major: out[col][row]), writing straight to out when
+ * it does not alias a or b (avoids a 64-byte stack buffer, memcpy and canary).
+ * A column's four results are made side by side: the ARM1176's VFP takes a
+ * multiply-add a cycle but has its result eight later, and one element after
+ * the other (each a chain of four) left it waiting. The same products and
+ * sums, in the same order.
  */
-void mat4_mul(mat4 out, const mat4 a, const mat4 b)
+static void mat4_mul_noalias(float *restrict out, const float *restrict a, const float *restrict b)
 {
-	mat4 t;
 	int i;
 
 	for (i = 0; i < 16; i += 4) {	/* column of b */
@@ -35,8 +36,15 @@ void mat4_mul(mat4 out, const mat4 a, const mat4 b)
 		o0 += a[4] * b1; o1 += a[5] * b1; o2 += a[6] * b1; o3 += a[7] * b1;
 		o0 += a[8] * b2; o1 += a[9] * b2; o2 += a[10] * b2; o3 += a[11] * b2;
 		o0 += a[12] * b3; o1 += a[13] * b3; o2 += a[14] * b3; o3 += a[15] * b3;
-		t[i] = o0; t[i + 1] = o1; t[i + 2] = o2; t[i + 3] = o3;
+		out[i] = o0; out[i + 1] = o1; out[i + 2] = o2; out[i + 3] = o3;
 	}
+}
+
+void mat4_mul(mat4 out, const mat4 a, const mat4 b)
+{
+	mat4 t;
+
+	mat4_mul_noalias(t, a, b);
 	memcpy(out, t, sizeof(t));
 }
 
@@ -125,7 +133,7 @@ void gl_update_matrices(struct gl_context *c)
 				o[i + 3] = w;
 			}
 		} else {
-			mat4_mul(c->mvp, p, m);
+			mat4_mul_noalias(c->mvp, p, m);
 		}
 		if (c->mv_dirty)
 			c->mv_derived_dirty = 1;

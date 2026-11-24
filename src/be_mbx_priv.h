@@ -50,6 +50,7 @@
 #define TL_C_SHIN	0x0e		/* x = shininess */
 #define TL_C_K		0x0f		/* (0, 256/255, 0, 1) */
 #define TL_C_LIGHT	0x30		/* 4 per light: direction, half vector, diffuse, specular */
+#define TL_WIN		96		/* vertices per non-indexed quad window */
 
 /* a program for the vertex processor (tl_build): position independent, no jumps */
 struct tl_prog {
@@ -111,9 +112,12 @@ struct mbx_backend {
 	} tl_built[TL_NBUILT];
 	int tl_built_next;
 	float tl_const[TL_NCONST][4];
+	uint32_t tl_mvp_raw[16];	/* raw column-major MVP last sent to TL_C_MVP..TL_C_FAR (valid when tl_const_ok[0]) */
+	uint32_t tl_color_raw[4];	/* raw tl->color last sent to TL_C_COLOR (valid when tl_const_ok[TL_C_COLOR]) */
 	uint8_t tl_const_ok[TL_NCONST];
 	float tl_vp[6];
 	int tl_vp_ok;
+	uint16_t tl_win0[TL_WIN];	/* scratch for a single-window non-indexed quad list */
 	int opt_tl_strips;
 	/*
 	 * Untransformed vertices take more words than the culled, clipped

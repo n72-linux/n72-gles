@@ -769,7 +769,7 @@ static int dt_on = -1;			/* N72_GLES_DRAWTIME: per-draw timing */
 static int state_stats = -1;		/* N72_GLES_STATE_STATS (gl_state_stats), read once */
 static uint64_t dt[4];
 
-static uint64_t dt_now(void)
+static __attribute__((noinline)) uint64_t dt_now(void)
 {
 	struct timespec ts;
 
@@ -903,14 +903,12 @@ static int fast_tris(struct draw_env *e, GLint first, GLsizei count, const uint8
  * set. Refuse the draw (GL_INVALID_OPERATION) instead of crashing, and say
  * which array, once per array.
  */
-static int array_ok(struct gl_context *c, const struct gl_array *a, const char *name)
+static __attribute__((noinline)) int array_warn_bad(struct gl_context *c, const struct gl_array *a,
+						    const void *p, const char *name)
 {
 	static unsigned warned;
-	const void *p = gl_array_ptr(c, a);
 	unsigned bit = (unsigned)name[0] & 31;
 
-	if ((uintptr_t)p >= 4096)
-		return 1;
 	if (!(warned & 1u << bit)) {
 		warned |= 1u << bit;
 		fprintf(stderr, "n72-gles: draw refused: %s array at %p (pointer %p, buffer %u, "
@@ -919,7 +917,16 @@ static int array_ok(struct gl_context *c, const struct gl_array *a, const char *
 	return 0;
 }
 
-static int arrays_ok(struct gl_context *c)
+static inline int array_ok(struct gl_context *c, const struct gl_array *a, const char *name)
+{
+	const void *p = gl_array_ptr(c, a);
+
+	if ((uintptr_t)p >= 4096)
+		return 1;
+	return array_warn_bad(c, a, p, name);
+}
+
+static inline int arrays_ok(struct gl_context *c)
 {
 	int tex = c->en_tex[0] && c->bound[0] && c->bound[0]->complete;
 
@@ -929,79 +936,12 @@ static int arrays_ok(struct gl_context *c)
 	       (!tex || !c->va_tex[0].enabled || array_ok(c, &c->va_tex[0], "texcoord"));
 }
 
-static void draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
-		 int indexed, const void *indices, GLenum itype)
+static __attribute__((noinline)) void draw_cpu(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
+					       const uint8_t *idx8, const uint16_t *idx16)
 {
 	struct draw_env e;
-	const uint8_t *idx8 = NULL;
-	const uint16_t *idx16 = NULL;
 	int lo, hi, i;
 	float psize;
-
-	if (mode > GL_TRIANGLE_FAN)
-		GL_ERR(GL_INVALID_ENUM);
-	if (count < 0 || first < 0)
-		GL_ERR(GL_INVALID_VALUE);
-	if (indexed && itype != GL_UNSIGNED_BYTE && itype != GL_UNSIGNED_SHORT)
-		GL_ERR(GL_INVALID_ENUM);
-	if (!c->va_vertex.enabled || count == 0 || !c->target)
-		return;
-	if (indexed && !indices && !c->element_buffer)
-		return;
-	if (!arrays_ok(c))
-		GL_ERR(GL_INVALID_OPERATION);
-	if (dt_on < 0)
-		dt_on = getenv("N72_GLES_DRAWTIME") != NULL;
-	if (dt_on)
-		dt[0] = dt_now();
-	if (gl_begin_frame(c))
-		return;
-	if (dt_on)
-		dt[1] = dt_now();
-
-	if (indexed) {
-		if (c->element_buffer) {
-			struct gl_buffer *b = gl_buffer_lookup(c, c->element_buffer);
-
-			if (!b || !b->data)
-				return;
-			indices = (const uint8_t *)b->data + (uintptr_t)indices;
-		}
-		if (itype == GL_UNSIGNED_BYTE)
-			idx8 = indices;
-		else
-			idx16 = indices;
-	}
-
-	gl_update_matrices(c);
-	gl_tex_unit0_prepare(c);
-	if (dt_on)
-		dt[2] = dt_now();
-	if (c->state_dirty)
-		gl_update_bstate(c);
-	if (c->scissor_empty)
-		return;
-	if (state_stats < 0)
-		state_stats = getenv("N72_GLES_STATE_STATS") != NULL;
-	if (state_stats)
-		gl_state_stats(c, count);
-	/* the backend holds this state already unless it or the state changed since it was sent */
-	if (c->bstate_sent_be != c->be || c->bstate_sent_gen != c->bstate_gen || c->bstate_sent_epoch != c->be->state_epoch) {
-		c->be->ops->state(c->be, &c->bstate);
-		c->bstate_sent_be = c->be;
-		c->bstate_sent_gen = c->bstate_gen;
-		c->bstate_sent_epoch = c->be->state_epoch;
-	}
-	if (dt_on)
-		dt[3] = dt_now();
-	/* hardware transform & lighting, when the backend has it and the state allows */
-	if (gl_vgp_draw(c, mode, first, count, idx8, idx16)) {
-		if (dt_on)
-			fprintf(stderr, "draw %d (vgp): begin %u, tex %u, state %u, rest %u us\n", count,
-				(unsigned)(dt[1] - dt[0]), (unsigned)(dt[2] - dt[1]), (unsigned)(dt[3] - dt[2]),
-				(unsigned)(dt_now() - dt[3]));
-		return;
-	}
 
 	/* the CPU path: the range of vertices the draw uses */
 	if (idx8) {
@@ -1103,6 +1043,82 @@ static void draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 		fprintf(stderr, "draw %d: begin %u, tex %u, state %u, rest %u us\n", count,
 			(unsigned)(dt[1] - dt[0]), (unsigned)(dt[2] - dt[1]), (unsigned)(dt[3] - dt[2]),
 			(unsigned)(dt_now() - dt[3]));
+}
+
+static void draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
+		 int indexed, const void *indices, GLenum itype)
+{
+	const uint8_t *idx8 = NULL;
+	const uint16_t *idx16 = NULL;
+
+	if (mode > GL_TRIANGLE_FAN)
+		GL_ERR(GL_INVALID_ENUM);
+	if (count < 0 || first < 0)
+		GL_ERR(GL_INVALID_VALUE);
+	if (indexed && itype != GL_UNSIGNED_BYTE && itype != GL_UNSIGNED_SHORT)
+		GL_ERR(GL_INVALID_ENUM);
+	if (!c->va_vertex.enabled || count == 0 || !c->target)
+		return;
+	if (indexed && !indices && !c->element_buffer)
+		return;
+	if (!arrays_ok(c))
+		GL_ERR(GL_INVALID_OPERATION);
+	if (dt_on < 0)
+		dt_on = getenv("N72_GLES_DRAWTIME") != NULL;
+	if (dt_on)
+		dt[0] = dt_now();
+	if (!c->frame_open && gl_begin_frame(c))
+		return;
+	if (dt_on)
+		dt[1] = dt_now();
+
+	if (indexed) {
+		if (c->element_buffer) {
+			struct gl_buffer *b = gl_buffer_lookup(c, c->element_buffer);
+
+			if (!b || !b->data)
+				return;
+			indices = (const uint8_t *)b->data + (uintptr_t)indices;
+		}
+		if (itype == GL_UNSIGNED_BYTE)
+			idx8 = indices;
+		else
+			idx16 = indices;
+	}
+
+	if (c->mv_dirty || c->proj_dirty || c->tex_identity[0] < 0 || c->tex_identity[1] < 0)
+		gl_update_matrices(c);
+	if (c->en_tex[0] && (!c->bound[0] || c->bound[0]->dirty))
+		gl_tex_unit0_prepare(c);
+	if (dt_on)
+		dt[2] = dt_now();
+	if (c->state_dirty)
+		gl_update_bstate(c);
+	if (c->scissor_empty)
+		return;
+	if (state_stats < 0)
+		state_stats = getenv("N72_GLES_STATE_STATS") != NULL;
+	if (state_stats)
+		gl_state_stats(c, count);
+	/* the backend holds this state already unless it or the state changed since it was sent */
+	if (c->bstate_sent_be != c->be || c->bstate_sent_gen != c->bstate_gen || c->bstate_sent_epoch != c->be->state_epoch) {
+		c->be->ops->state(c->be, &c->bstate);
+		c->bstate_sent_be = c->be;
+		c->bstate_sent_gen = c->bstate_gen;
+		c->bstate_sent_epoch = c->be->state_epoch;
+	}
+	if (dt_on)
+		dt[3] = dt_now();
+	/* hardware transform & lighting, when the backend has it and the state allows */
+	if (gl_vgp_draw(c, mode, first, count, idx8, idx16)) {
+		if (dt_on)
+			fprintf(stderr, "draw %d (vgp): begin %u, tex %u, state %u, rest %u us\n", count,
+				(unsigned)(dt[1] - dt[0]), (unsigned)(dt[2] - dt[1]), (unsigned)(dt[3] - dt[2]),
+				(unsigned)(dt_now() - dt[3]));
+		return;
+	}
+
+	draw_cpu(c, mode, first, count, idx8, idx16);
 }
 
 GL_API void GL_APIENTRY glDrawArrays(GLenum mode, GLint first, GLsizei count)

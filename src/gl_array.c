@@ -128,17 +128,14 @@ struct gl_buffer *gl_buffer_lookup(struct gl_context *c, GLuint name)
 	return NULL;
 }
 
-/* Resolve an array's pointer: client memory, or an offset into its VBO. */
-const void *gl_array_ptr(struct gl_context *c, const struct gl_array *a)
+/* Resolve an array's pointer when backed by a VBO (a->buffer != 0). */
+const void *gl_array_ptr_vbo(struct gl_context *c, const struct gl_array *a)
 {
-	if (a->buffer) {
-		struct gl_buffer *b = gl_buffer_lookup(c, a->buffer);
+	struct gl_buffer *b = gl_buffer_lookup(c, a->buffer);
 
-		if (!b || !b->data)
-			return NULL;
-		return (const uint8_t *)b->data + (uintptr_t)a->ptr;
-	}
-	return a->ptr;
+	if (!b || !b->data)
+		return NULL;
+	return (const uint8_t *)b->data + (uintptr_t)a->ptr;
 }
 
 void gl_buffers_destroy_all(struct gl_context *c)
