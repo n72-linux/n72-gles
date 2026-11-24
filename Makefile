@@ -53,7 +53,8 @@ HOSTCC    ?= cc
 OPT       ?= -O2
 ARMFLAGS   = $(OPT) -mcpu=arm1176jzf-s -mfpu=vfpv2 -mfloat-abi=hard -ffunction-sections -fdata-sections \
              -Wall -Wextra -Wno-unused-parameter -std=gnu11 -Iinclude -Isrc -idirafter $(KHDR) -idirafter $(UAPI)
-HOSTFLAGS  = -O2 -g -Wall -Wextra -Wno-unused-parameter -std=gnu11 -Iinclude -Isrc -Ihost \
+# -ffp-contract=off: the ARM1176's VFPv2 has no fused multiply-add, so the host rounds as the iPod does
+HOSTFLAGS  = -O2 -g -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -std=gnu11 -Iinclude -Isrc -Ihost \
              -idirafter $(UAPI) -DN72_HOST
 
 # Profile-guided build of the shared library (see pgo/README). The ARM1176
