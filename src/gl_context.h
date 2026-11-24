@@ -84,6 +84,8 @@ enum be_texfmt {
 	BE_TEX_A8,
 	BE_TEX_L8,
 	BE_TEX_LA88,		/* L in the low byte */
+	BE_TEX_PVRTC2,		/* 2bpp PVRTC (IMG_texture_compression_pvrtc) */
+	BE_TEX_PVRTC4,		/* 4bpp PVRTC (IMG_texture_compression_pvrtc) */
 };
 
 /* Combine class for the TSP combine table: 0 A, 1 L, 2 LA, 3 RGB, 4 RGBA */
@@ -248,6 +250,7 @@ struct gl_texture {
 	int lw, lh;			/* log2 of the storage size */
 	float u_scale, v_scale;		/* w / sw, h / sh: applied to texture coordinates */
 	int levels;			/* levels present (1 unless mipmapped) */
+	uint16_t mip_mask;		/* compressed levels uploaded (bit i = level i) */
 	enum be_texfmt fmt;
 	int texclass;			/* BE_TEXCLASS_* */
 	GLenum gl_format;		/* as uploaded */

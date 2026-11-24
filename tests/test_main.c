@@ -3324,6 +3324,167 @@ static void test_state_resend(void)
 	unsetenv("N72_HOST_MBX");
 }
 
+static void test_pvrtc(void)
+{
+	static const GLfloat tri[6] = { -1, -1, 1, -1, 0, 1 };
+	static const GLfloat uv[6] = { 0, 0, 1, 0, 0.5f, 1 };
+	uint8_t buf[2048];
+	GLint nfmt = -1, fmts[8] = { 0 };
+	GLuint tex, fb;
+	const char *ext;
+	unsigned i;
+
+	printf("PVRTC compressed textures\n");
+	setenv("N72_HOST_MBX", "1", 1);
+	setup(0);
+	ext = (const char *)glGetString(GL_EXTENSIONS);
+	CHECK(ext && strstr(ext, "GL_IMG_texture_compression_pvrtc") != NULL, "GL_EXTENSIONS lists IMG_texture_compression_pvrtc");
+	glGetIntegerv(GL_NUM_COMPRESSED_TEXTURE_FORMATS, &nfmt);
+	glGetIntegerv(GL_COMPRESSED_TEXTURE_FORMATS, fmts);
+	CHECK(nfmt == 4 && fmts[0] == GL_COMPRESSED_RGB_PVRTC_4BPPV1_IMG &&
+	      fmts[1] == GL_COMPRESSED_RGB_PVRTC_2BPPV1_IMG &&
+	      fmts[2] == GL_COMPRESSED_RGBA_PVRTC_4BPPV1_IMG &&
+	      fmts[3] == GL_COMPRESSED_RGBA_PVRTC_2BPPV1_IMG,
+	      "compressed texture format queries (%d: %#x %#x %#x %#x)", nfmt, fmts[0], fmts[1], fmts[2], fmts[3]);
+
+	memset(buf, 0x5a, sizeof(buf));
+	glGenTextures(1, &tex);
+	glBindTexture(GL_TEXTURE_2D, tex);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+
+	/* validation errors */
+	glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGBA_PVRTC_4BPPV1_IMG, 64, 64, 0, 1024, buf);
+	CHECK(glGetError() == GL_INVALID_VALUE, "PVRTC wrong imageSize -> GL_INVALID_VALUE");
+	glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGBA_PVRTC_4BPPV1_IMG, 48, 48, 0, 1152, buf);
+	CHECK(glGetError() == GL_INVALID_VALUE, "PVRTC NPOT -> GL_INVALID_VALUE");
+	glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGBA_PVRTC_4BPPV1_IMG, 4, 4, 0, 32, buf);
+	CHECK(glGetError() == GL_INVALID_VALUE, "PVRTC base < 8 -> GL_INVALID_VALUE");
+
+	glEnable(GL_TEXTURE_2D);
+	glEnableClientState(GL_VERTEX_ARRAY);
+	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+	glVertexPointer(2, GL_FLOAT, 0, tri);
+	glTexCoordPointer(2, GL_FLOAT, 0, uv);
+
+	/* check TA texture words for all 4 PVRTC formats */
+	{
+		static const struct {
+			GLenum ifmt;
+			int w, h, size;
+			uint32_t hw_fmt, combine;
+		} cases[4] = {
+			{ GL_COMPRESSED_RGB_PVRTC_4BPPV1_IMG,  64, 64, 2048, 0x38000, 0x86086610 },
+			{ GL_COMPRESSED_RGBA_PVRTC_4BPPV1_IMG, 64, 64, 2048, 0x38000, 0x86084610 },
+			{ GL_COMPRESSED_RGB_PVRTC_2BPPV1_IMG,  32, 16,  128, 0x20000, 0x86086610 },
+			{ GL_COMPRESSED_RGBA_PVRTC_2BPPV1_IMG, 32, 32,  256, 0x20000, 0x86084610 },
+		};
+		int k;
+
+		for (k = 0; k < 4; k++) {
+			uint32_t w1 = 0, w2 = 0, w3 = 0;
+			int found = 0;
+
+			glCompressedTexImage2D(GL_TEXTURE_2D, 0, cases[k].ifmt, cases[k].w, cases[k].h, 0, cases[k].size, buf);
+			CHECK(glGetError() == GL_NO_ERROR, "PVRTC case %d upload error", k);
+			host_ta_log_count = 0;
+			glDrawArrays(GL_TRIANGLES, 0, 3);
+			glFinish();
+			for (i = 0; i + 6 < host_ta_log_count; i++) {
+				if (host_ta_log[i] == 0x10000067u) {
+					w1 = host_ta_log[i + 3];
+					w2 = host_ta_log[i + 4];
+					w3 = host_ta_log[i + 5];
+					found = 1;
+					break;
+				}
+			}
+			CHECK(found && (w1 & 0x3c000u) == cases[k].hw_fmt && (w2 & (0x7fu << 18)) == 0 && w3 == cases[k].combine,
+			      "PVRTC case %d TA words: w1=%08x (fmt %05x) w2=%08x w3=%08x",
+			      k, w1, cases[k].hw_fmt, w2, w3);
+		}
+	}
+
+	/* FBO attachment of a PVRTC texture must be unsupported */
+	glGenFramebuffersOES(1, &fb);
+	glBindFramebufferOES(GL_FRAMEBUFFER_OES, fb);
+	glFramebufferTexture2DOES(GL_FRAMEBUFFER_OES, GL_COLOR_ATTACHMENT0_OES, GL_TEXTURE_2D, tex, 0);
+	CHECK(glCheckFramebufferStatusOES(GL_FRAMEBUFFER_OES) == GL_FRAMEBUFFER_UNSUPPORTED_OES,
+	      "PVRTC FBO attachment unsupported (%#x)", glCheckFramebufferStatusOES(GL_FRAMEBUFFER_OES));
+	glBindFramebufferOES(GL_FRAMEBUFFER_OES, 0);
+	glDeleteFramebuffersOES(1, &fb);
+
+	/* whole-level glCompressedTexSubImage2D ok; partial rejected */
+	glCompressedTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 32, 32, GL_COMPRESSED_RGBA_PVRTC_2BPPV1_IMG, 256, buf);
+	CHECK(glGetError() == GL_NO_ERROR, "PVRTC whole-level CompressedTexSubImage2D");
+	glCompressedTexSubImage2D(GL_TEXTURE_2D, 0, 4, 0, 16, 16, GL_COMPRESSED_RGBA_PVRTC_2BPPV1_IMG, 64, buf);
+	CHECK(glGetError() == GL_INVALID_VALUE, "PVRTC partial CompressedTexSubImage2D -> GL_INVALID_VALUE");
+
+	/* mipmap chain (with N72_GLES_MIPMAP=1): incomplete chain keeps HW mip bit off; complete chain enables it */
+	{
+		uint32_t w2 = 0;
+
+		glDeleteTextures(1, &tex);
+		teardown();
+		setenv("N72_GLES_MIPMAP", "1", 1);
+		setup(0);
+		glGenTextures(1, &tex);
+		glBindTexture(GL_TEXTURE_2D, tex);
+		glEnable(GL_TEXTURE_2D);
+		glEnableClientState(GL_VERTEX_ARRAY);
+		glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+		glVertexPointer(2, GL_FLOAT, 0, tri);
+		glTexCoordPointer(2, GL_FLOAT, 0, uv);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGBA_PVRTC_4BPPV1_IMG, 16, 16, 0, 128, buf);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_NEAREST);
+		host_ta_log_count = 0;
+		glDrawArrays(GL_TRIANGLES, 0, 3);
+		glFinish();
+		for (i = 0; i + 6 < host_ta_log_count; i++)
+			if (host_ta_log[i] == 0x10000067u) {
+				w2 = host_ta_log[i + 4];
+				break;
+			}
+		CHECK((w2 & 0x60000000u) == 0, "PVRTC incomplete mip chain does not set HW mip bit (w2=%08x)", w2);
+
+		/* upload levels 1..4 (grows store from 1 level -> 5 levels, exact MBXGLEngine offsets) */
+		glCompressedTexImage2D(GL_TEXTURE_2D, 1, GL_COMPRESSED_RGBA_PVRTC_4BPPV1_IMG, 8, 8, 0, 32, buf);
+		glCompressedTexImage2D(GL_TEXTURE_2D, 2, GL_COMPRESSED_RGBA_PVRTC_4BPPV1_IMG, 4, 4, 0, 32, buf);
+		glCompressedTexImage2D(GL_TEXTURE_2D, 3, GL_COMPRESSED_RGBA_PVRTC_4BPPV1_IMG, 2, 2, 0, 32, buf);
+		glCompressedTexImage2D(GL_TEXTURE_2D, 4, GL_COMPRESSED_RGBA_PVRTC_4BPPV1_IMG, 1, 1, 0, 32, buf);
+		CHECK(glGetError() == GL_NO_ERROR, "PVRTC mip chain levels 1..4 uploaded");
+		{
+			struct gl_texture *t = gl_tex_lookup(gl_cur, tex);
+
+			CHECK(t && t->levels == 5 && t->store_size == 256 &&
+			      t->level_off[0] == 0 && t->level_off[1] == 128 && t->level_off[2] == 160 &&
+			      t->level_off[3] == 192 && t->level_off[4] == 224,
+			      "PVRTC 16x16 4bpp mip offsets (%u: %u %u %u %u %u)", t ? t->store_size : 0,
+			      t ? t->level_off[0] : 0, t ? t->level_off[1] : 0, t ? t->level_off[2] : 0,
+			      t ? t->level_off[3] : 0, t ? t->level_off[4] : 0);
+		}
+		host_ta_log_count = 0;
+		glDrawArrays(GL_TRIANGLES, 0, 3);
+		glFinish();
+		for (i = 0; i + 6 < host_ta_log_count; i++)
+			if (host_ta_log[i] == 0x10000067u) {
+				w2 = host_ta_log[i + 4];
+				break;
+			}
+		CHECK((w2 & 0xe0000000u) == 0xa0000000u, "PVRTC complete mip chain enables HW mipmap bit (w2=%08x)", w2);
+		unsetenv("N72_GLES_MIPMAP");
+	}
+
+	glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+	glDisableClientState(GL_VERTEX_ARRAY);
+	glDisable(GL_TEXTURE_2D);
+	glDeleteTextures(1, &tex);
+	teardown();
+	unsetenv("N72_HOST_MBX");
+}
+
 int main(void)
 {
 	test_pixmap();
@@ -3352,6 +3513,7 @@ int main(void)
 	test_ta_stream();
 	test_vgp();
 	test_state_resend();
+	test_pvrtc();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures != 0;
 }

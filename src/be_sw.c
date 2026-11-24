@@ -37,12 +37,15 @@ static uint32_t sw_tex_index(const struct gl_texture *t, int level, int x, int y
 static int sw_tex_alloc(struct backend *b, struct gl_texture *t)
 {
 	uint32_t off = 0;
-	int i, ww, hh;
+	int pvrtc = pixfmt_is_pvrtc(t->fmt), i, ww, hh;
 
 	(void)b;
 	for (i = 0, ww = t->sw, hh = t->sh; i < t->levels; i++) {
 		t->level_off[i] = off;
-		off += (uint32_t)(ww < 16 ? 16 : ww) * hh * pixfmt_bpp(t->fmt);
+		if (pvrtc)
+			off += pvrtc_level_bytes(t->fmt, ww, hh);
+		else
+			off += (uint32_t)(ww < 16 ? 16 : ww) * hh * pixfmt_bpp(t->fmt);
 		ww = ww > 1 ? ww / 2 : 1;
 		hh = hh > 1 ? hh / 2 : 1;
 	}
@@ -50,7 +53,7 @@ static int sw_tex_alloc(struct backend *b, struct gl_texture *t)
 	t->store = calloc(1, off);
 	if (!t->store)
 		return -1;
-	t->twiddled = 0;
+	t->twiddled = pvrtc;
 	return 0;
 }
 
@@ -94,6 +97,8 @@ static inline uint32_t fetch_texel(const struct gl_texture *t, int level, int x,
 		y &= h - 1;
 	else
 		y = y < 0 ? 0 : y >= h ? h - 1 : y;
+	if (pixfmt_is_pvrtc(t->fmt))
+		return 0xff000000u;
 	return pixfmt_read(t->fmt, base + (size_t)sw_tex_index(t, level, x, y) * pixfmt_bpp(t->fmt));
 }
 

@@ -60,6 +60,7 @@ static const uint32_t combine_tab[5][5] = {
 static const uint32_t texfmt_bits[] = {
 	[BE_TEX_ARGB8888] = 0x18000, [BE_TEX_RGB565] = 0x04000, [BE_TEX_ARGB4444] = 0x08000,
 	[BE_TEX_ARGB1555] = 0x00000, [BE_TEX_A8] = 0x14000, [BE_TEX_L8] = 0x14000, [BE_TEX_LA88] = 0x10000,
+	[BE_TEX_PVRTC2] = 0x20000, [BE_TEX_PVRTC4] = 0x38000,
 };
 
 uint64_t mbx_now_us(void)
@@ -235,14 +236,18 @@ static int mbx_tex_alloc(struct backend *b, struct gl_texture *t)
 {
 	struct mbx_backend *m = (struct mbx_backend *)b;
 	struct mbx_buf buf;
-	int twiddled = m->opt_twiddle && !t->rt && !t->linear, i, ww, hh;
+	int pvrtc = pixfmt_is_pvrtc(t->fmt);
+	int twiddled = pvrtc || (m->opt_twiddle && !t->rt && !t->linear), i, ww, hh;
 	uint32_t off = 0, bpp = pixfmt_bpp(t->fmt);
 
 	if (t->levels > 1 && (!m->opt_mipmap || !twiddled))
 		t->levels = 1;	/* mip chains only with the twiddled layout (where their placement is known) */
 	for (i = 0, ww = t->sw, hh = t->sh; i < t->levels; i++) {
 		t->level_off[i] = off;
-		off += (uint32_t)(twiddled ? ww * hh : (ww < 16 ? 16 : ww) * hh) * bpp;
+		if (pvrtc)
+			off += pvrtc_level_bytes(t->fmt, ww, hh);
+		else
+			off += (uint32_t)(twiddled ? ww * hh : (ww < 16 ? 16 : ww) * hh) * bpp;
 		ww = ww > 1 ? ww / 2 : 1;
 		hh = hh > 1 ? hh / 2 : 1;
 	}
@@ -472,7 +477,8 @@ static void tex_words(struct mbx_backend *m, const struct be_state *s, uint32_t 
 		w1 |= 1;
 	/* filters: bit 31 bilinear, 30 trilinear (2 passes), 29 mipmap */
 	*passes = 1;
-	if (t->levels > 1) {
+	if (t->levels > 1 && (!pixfmt_is_pvrtc(t->fmt) ||
+			      (t->mip_mask & ((1u << t->levels) - 1u)) == ((1u << t->levels) - 1u))) {
 		switch (t->min_filter) {
 		case GL_NEAREST_MIPMAP_NEAREST: min_bits = 0x20000000; break;
 		case GL_LINEAR_MIPMAP_NEAREST: min_bits = 0xa0000000; break;

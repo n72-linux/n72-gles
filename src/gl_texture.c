@@ -74,11 +74,11 @@ static void tex_release_store(struct gl_context *c, struct gl_texture *t)
 	t->store = NULL;
 	t->store_size = 0;
 	t->levels = 0;
+	t->mip_mask = 0;
 	t->complete = 0;
 	t->has_alpha = 0;
 	t->rt = 0;		/* re-laid-out again if it is still attached (gl_tex_make_rt) */
 	t->ext.valid = 0;
-	t->linear = 0;
 	t->gen++;
 }
 
@@ -359,6 +359,7 @@ static inline uint32_t read_gl_pixel(GLenum format, GLenum type, const uint8_t *
 	}
 }
 
+#ifdef N72_GLES_DEBUG
 /* Does the client image hold a texel that is not fully opaque? */
 static int image_has_alpha(GLenum format, GLenum type, const uint8_t *src, int w, int h, int row)
 {
@@ -393,6 +394,7 @@ static int image_has_alpha(GLenum format, GLenum type, const uint8_t *src, int w
 	}
 	return 0;
 }
+#endif
 
 /*
  * Uploads without arithmetic. Most client formats are the store's format
@@ -403,8 +405,7 @@ static int image_has_alpha(GLenum format, GLenum type, const uint8_t *src, int w
  */
 enum { CONV_NONE = 0, CONV_COPY, CONV_ROT4, CONV_ROT1, CONV_SWAP_RB };
 
-int gl_opt_fast_upload = -1;	/* N72_GLES_FAST_UPLOAD (1); the tests compare both paths */
-int gl_opt_stream_linear = -1;	/* N72_GLES_STREAM_LINEAR (0), see gl_tex_make_linear() */
+int gl_opt_fast_upload = -1;	/* 1: direct word copy path; tests compare both paths */
 
 static int direct_conv(const struct gl_texture *t, GLenum format, GLenum type)
 {
@@ -418,6 +419,9 @@ static int direct_conv(const struct gl_texture *t, GLenum format, GLenum type)
 	case BE_TEX_ARGB1555: return CONV_ROT1;
 	case BE_TEX_ARGB8888:
 		return format == GL_BGRA_EXT ? CONV_COPY : format == GL_RGBA ? CONV_SWAP_RB : CONV_NONE;
+	case BE_TEX_PVRTC2:
+	case BE_TEX_PVRTC4:
+		return CONV_NONE;
 	}
 	return CONV_NONE;
 }
@@ -686,15 +690,8 @@ static void store_rect(struct gl_context *c, struct gl_texture *t, int level, in
 			     (size_t)c->unpack_skip_pixels * (size_t)ps;
 	int conv;
 
+#ifdef N72_GLES_DEBUG
 	{
-		/*
-		 * has_alpha is only a label in N72_GLES_STATE_STATS's table.
-		 * Finding it out is a pass of its own over the client's image,
-		 * repeated on every upload for as long as the texture has seen
-		 * nothing but opaque texels: an emulator's XRGB8888 frames paid
-		 * for it every frame (256x240: the second pass over 245 KiB).
-		 * Only looked for when that table is asked for.
-		 */
 		static int stats = -1;
 
 		if (stats < 0)
@@ -702,23 +699,17 @@ static void store_rect(struct gl_context *c, struct gl_texture *t, int level, in
 		if (stats && !t->has_alpha)
 			t->has_alpha = image_has_alpha(format, type, src, w, h, row);
 	}
-	{
-		/* N72_GLES_LOG_UPLOADS=1: what is uploaded, and how often (per-frame uploads cost) */
-		static int on = -1, n;
-
-		if (on < 0)
-			on = getenv("N72_GLES_LOG_UPLOADS") != NULL;
-		if (on && (++n <= 40 || n % 200 == 0))
-			fprintf(stderr, "n72-gles: upload #%d tex %u level %d %dx%d at %d,%d of %dx%d, format %x type %x, store fmt %d%s\n",
-				n, t->name, level, w, h, x0, y0, t->w, t->h, format, type, (int)t->fmt,
-				t->twiddled ? " twiddled" : "");
-	}
+#endif
 	if (w <= 0 || h <= 0)
 		return;
 	if (gl_opt_fast_upload < 0) {
-		const char *e = getenv("N72_GLES_FAST_UPLOAD");	/* 0: every texel through the general path */
+#if defined(N72_HOST) || defined(N72_GLES_DEBUG)
+		const char *e = getenv("N72_GLES_FAST_UPLOAD");
 
 		gl_opt_fast_upload = e ? atoi(e) != 0 : 1;
+#else
+		gl_opt_fast_upload = 1;
+#endif
 	}
 	conv = gl_opt_fast_upload ? direct_conv(t, format, type) : CONV_NONE;
 	{
@@ -783,28 +774,7 @@ static void gen_mip_level(struct gl_context *c, struct gl_texture *t, int level)
 		}
 }
 
-static int gl_tex_make_linear(struct gl_context *c, struct gl_texture *t);
-
-/*
- * Level 0 was uploaded again into the same storage. From the third time on
- * the texture counts as a stream of frames. The uploads themselves are
- * word copies in either layout (store_rows / store_blocks), so a stream
- * keeps the twiddled layout the GPU samples fastest; N72_GLES_STREAM_LINEAR=1
- * re-lays it out linear in its own format instead (one memcpy a row), to
- * compare the two on the device.
- */
-static void tex_streamed(struct gl_context *c, struct gl_texture *t, int w, int h)
-{
-	if (t->uploads < 3 && ++t->uploads < 3)
-		return;
-	if (gl_opt_stream_linear < 0) {
-		const char *e = getenv("N72_GLES_STREAM_LINEAR");
-
-		gl_opt_stream_linear = e ? atoi(e) != 0 : 0;
-	}
-	if (gl_opt_stream_linear && t->twiddled && !t->rt && t->levels == 1 && w * h >= 64 * 64)
-		gl_tex_make_linear(c, t);
-}
+/* ---------------------------------------------------------- tex image */
 
 GL_API void GL_APIENTRY glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei w,
 				     GLsizei h, GLint border, GLenum format, GLenum type, const void *pixels)
@@ -867,8 +837,6 @@ GL_API void GL_APIENTRY glTexImage2D(GLenum target, GLint level, GLint internalf
 		if (!realloced && t->twiddled && fmt == BE_TEX_ARGB8888 && pixels && ++t->uploads >= 3 &&
 		    w * h >= 64 * 64)
 			gl_tex_make_rt(c, t);
-		else if (!realloced && fmt != BE_TEX_ARGB8888 && pixels)
-			tex_streamed(c, t, w, h);
 		t->texclass = fmt == BE_TEX_ARGB8888 && format == GL_RGB ? BE_TEXCLASS_RGB : gl_tex_class_of(fmt);
 		if (t->rt)	/* a render target keeps its ARGB8888 storage; colours convert */
 			t->texclass = format == GL_RGB || format == GL_LUMINANCE ? BE_TEXCLASS_RGB : BE_TEXCLASS_RGBA;
@@ -923,9 +891,6 @@ GL_API void GL_APIENTRY glTexSubImage2D(GLenum target, GLint level, GLint x, GLi
 	if (level >= t->levels || !pixels)
 		return;
 	tex_before_modify(c, t);
-	/* whole rows of most of the image, again and again: an emulator's or a video's frames */
-	if (level == 0 && x == 0 && w == t->w && h * 2 >= t->h)
-		tex_streamed(c, t, w, h);
 	store_rect(c, t, level, x, y, w, h, format, type, pixels);
 	if (t->generate_mipmap && level == 0) {
 		int i;
@@ -937,25 +902,164 @@ GL_API void GL_APIENTRY glTexSubImage2D(GLenum target, GLint level, GLint x, GLi
 	t->ext.valid = 0;
 }
 
+static int pvrtc_format_of(GLenum ifmt, enum be_texfmt *out, int *texclass, GLenum *gl_format)
+{
+	switch (ifmt) {
+	case GL_COMPRESSED_RGB_PVRTC_4BPPV1_IMG:
+		*out = BE_TEX_PVRTC4; *texclass = BE_TEXCLASS_RGB; *gl_format = GL_RGB; return 0;
+	case GL_COMPRESSED_RGB_PVRTC_2BPPV1_IMG:
+		*out = BE_TEX_PVRTC2; *texclass = BE_TEXCLASS_RGB; *gl_format = GL_RGB; return 0;
+	case GL_COMPRESSED_RGBA_PVRTC_4BPPV1_IMG:
+		*out = BE_TEX_PVRTC4; *texclass = BE_TEXCLASS_RGBA; *gl_format = GL_RGBA; return 0;
+	case GL_COMPRESSED_RGBA_PVRTC_2BPPV1_IMG:
+		*out = BE_TEX_PVRTC2; *texclass = BE_TEXCLASS_RGBA; *gl_format = GL_RGBA; return 0;
+	default:
+		return -1;
+	}
+}
+
 GL_API void GL_APIENTRY glCompressedTexImage2D(GLenum target, GLint level, GLenum ifmt, GLsizei w,
 					       GLsizei h, GLint border, GLsizei size, const void *data)
 {
-	(void)target; (void)level; (void)ifmt; (void)w; (void)h; (void)border; (void)size; (void)data;
-	gl_set_error(GL_INVALID_ENUM);	/* no compressed formats */
+	struct gl_context *c = gl_cur;
+	struct gl_texture *t = unit_tex(c, c->active_texture - GL_TEXTURE0);
+	enum be_texfmt fmt;
+	int texclass, maxlevels, realloced = 0;
+	GLenum gl_format;
+	uint32_t expected;
+
+	if (target != GL_TEXTURE_2D)
+		GL_ERR(GL_INVALID_ENUM);
+	if (pvrtc_format_of(ifmt, &fmt, &texclass, &gl_format))
+		GL_ERR(GL_INVALID_ENUM);
+	if (level < 0 || level > 10 || border != 0 || w < 0 || h < 0 || w > GLES_MAX_TEX_SIZE ||
+	    h > GLES_MAX_TEX_SIZE || size < 0)
+		GL_ERR(GL_INVALID_VALUE);
+	if (!c->be)
+		return;
+	if (w == 0 || h == 0) {
+		if (level == 0) {
+			tex_before_modify(c, t);
+			tex_release_store(c, t);
+			t->w = t->h = 0;
+		}
+		return;
+	}
+	if ((w & (w - 1)) || (h & (h - 1)))
+		GL_ERR(GL_INVALID_VALUE);
+	expected = pvrtc_level_bytes(fmt, w, h);
+	if ((uint32_t)size != expected)
+		GL_ERR(GL_INVALID_VALUE);
+	if (level == 0) {
+		if (w < 8 || h < 8)
+			GL_ERR(GL_INVALID_VALUE);
+		tex_before_modify(c, t);
+		if (t->store && (t->w != w || t->h != h || t->fmt != fmt || t->rt))
+			tex_release_store(c, t);
+		if (!t->store) {
+			realloced = 1;
+			t->w = w; t->h = h;
+			t->sw = w; t->sh = h;
+			t->lw = log2i(w); t->lh = log2i(h);
+			t->u_scale = 1.f;
+			t->v_scale = 1.f;
+			t->fmt = fmt;
+			t->gl_format = gl_format;
+			maxlevels = (t->lw > t->lh ? t->lw : t->lh) + 1;
+			t->levels = mip_filter(t->min_filter) ? maxlevels : 1;
+			if (c->be->ops->tex_alloc(c->be, t))
+				GL_ERR(GL_OUT_OF_MEMORY);
+		}
+		t->texclass = texclass;
+		t->gl_format = gl_format;
+		t->has_alpha = texclass == BE_TEXCLASS_RGBA;
+		t->mip_mask = 1;
+		if (data)
+			memcpy(t->store, data, expected);
+		t->dirty = 1;
+		t->ext.valid = 0;
+		t->gen++;
+		tex_check_complete(t);
+		c->state_dirty |= 2;
+		if (realloced)
+			gl_fbo_texture_respecified(c, t);
+		return;
+	}
+	/* mip level: must match level 0's format and dimensions */
+	if (!t->store || t->fmt != fmt || t->texclass != texclass ||
+	    w != (t->w >> level ? t->w >> level : 1) || h != (t->h >> level ? t->h >> level : 1))
+		GL_ERR(GL_INVALID_OPERATION);
+	tex_before_modify(c, t);
+	if (level >= t->levels) {
+		/* level 0 was allocated without mip storage (min_filter was LINEAR/NEAREST): grow to full chain */
+		uint32_t keep_size = t->store_size;
+		void *keep = malloc(keep_size);
+
+		if (!keep)
+			GL_ERR(GL_OUT_OF_MEMORY);
+		memcpy(keep, t->store, keep_size);
+		c->be->ops->tex_free(c->be, t);
+		t->store = NULL;
+		t->levels = (t->lw > t->lh ? t->lw : t->lh) + 1;
+		if (c->be->ops->tex_alloc(c->be, t)) {
+			free(keep);
+			t->complete = 0;
+			GL_ERR(GL_OUT_OF_MEMORY);
+		}
+		memcpy(t->store, keep, keep_size);
+		free(keep);
+		t->gen++;
+		c->state_dirty |= 2;
+		if (level >= t->levels)
+			return;
+	}
+	if (data)
+		memcpy((uint8_t *)t->store + t->level_off[level], data, expected);
+	t->mip_mask |= (uint16_t)(1u << level);
+	t->dirty = 1;
+	t->ext.valid = 0;
+	t->gen++;
+	tex_check_complete(t);
+	c->state_dirty |= 2;
 }
 
 GL_API void GL_APIENTRY glCompressedTexSubImage2D(GLenum target, GLint level, GLint x, GLint y,
 						  GLsizei w, GLsizei h, GLenum fmt, GLsizei size, const void *data)
 {
-	(void)target; (void)level; (void)x; (void)y; (void)w; (void)h; (void)fmt; (void)size; (void)data;
-	gl_set_error(GL_INVALID_ENUM);
+	struct gl_context *c = gl_cur;
+	struct gl_texture *t = unit_tex(c, c->active_texture - GL_TEXTURE0);
+	enum be_texfmt be_fmt;
+	int texclass, lw, lh;
+	GLenum gl_format;
+	uint32_t expected;
+
+	if (target != GL_TEXTURE_2D)
+		GL_ERR(GL_INVALID_ENUM);
+	if (pvrtc_format_of(fmt, &be_fmt, &texclass, &gl_format))
+		GL_ERR(GL_INVALID_ENUM);
+	if (!t->store || level < 0 || level >= 11 || t->fmt != be_fmt || t->texclass != texclass)
+		GL_ERR(GL_INVALID_OPERATION);
+	lw = t->w >> level ? t->w >> level : 1;
+	lh = t->h >> level ? t->h >> level : 1;
+	/* IMG_texture_compression_pvrtc allows whole-level updates only */
+	if (x != 0 || y != 0 || w != lw || h != lh || size < 0)
+		GL_ERR(GL_INVALID_VALUE);
+	expected = pvrtc_level_bytes(be_fmt, w, h);
+	if ((uint32_t)size != expected)
+		GL_ERR(GL_INVALID_VALUE);
+	if (level >= t->levels || !data)
+		return;
+	tex_before_modify(c, t);
+	memcpy((uint8_t *)t->store + t->level_off[level], data, expected);
+	t->dirty = 1;
+	t->ext.valid = 0;
 }
 
 void gl_tex_generate_mipmap(struct gl_context *c, struct gl_texture *t)
 {
 	int i;
 
-	if (!t->store)
+	if (!t->store || pixfmt_is_pvrtc(t->fmt))
 		return;
 	tex_before_modify(c, t);
 	for (i = 0; i + 1 < t->levels; i++)
@@ -977,7 +1081,7 @@ int gl_tex_make_rt(struct gl_context *c, struct gl_texture *t)
 	uint32_t *keep;
 	int x, y, bpp, oldclass = t->texclass;
 
-	if (!c->be || !t->store)
+	if (!c->be || !t->store || pixfmt_is_pvrtc(t->fmt))
 		return -1;
 	if (t->rt)
 		return 0;
@@ -1014,53 +1118,6 @@ int gl_tex_make_rt(struct gl_context *c, struct gl_texture *t)
 	t->ext.valid = 0;
 	t->gen++;
 	tex_check_complete(t);
-	c->state_dirty |= 2;
-	return 0;
-}
-
-/*
- * Re-lay a twiddled texture out linear (rows with a stride) in the format
- * it has: level 0 only, pixels kept. The hardware samples linear textures
- * of every format (texture word 2's stride field; es1cube -F 565 was right
- * on the device while linear was the default layout), but fetches them
- * slower than twiddled ones, so this is only for streams, and optional.
- */
-static int gl_tex_make_linear(struct gl_context *c, struct gl_texture *t)
-{
-	const struct be_ops *ops;
-	uint8_t *keep;
-	int x, y, bpp;
-
-	if (!c->be || !t->store || t->levels != 1)
-		return -1;
-	if (!t->twiddled)
-		return 0;
-	ops = c->be->ops;
-	bpp = pixfmt_bpp(t->fmt);
-	keep = malloc((size_t)t->sw * t->sh * bpp);
-	if (!keep)
-		return -1;
-	for (y = 0; y < t->sh; y++)
-		for (x = 0; x < t->sw; x++)
-			memcpy(keep + ((size_t)y * t->sw + x) * bpp,
-			       (const uint8_t *)t->store + (size_t)ops->tex_index(t, 0, x, y) * bpp, bpp);
-	ops->tex_free(c->be, t);
-	t->store = NULL;
-	t->linear = 1;
-	if (ops->tex_alloc(c->be, t)) {
-		free(keep);
-		t->store = NULL;
-		t->linear = 0;
-		t->complete = 0;
-		return -1;
-	}
-	for (y = 0; y < t->sh; y++)
-		memcpy((uint8_t *)t->store + (size_t)ops->tex_index(t, 0, 0, y) * bpp,
-		       keep + (size_t)y * t->sw * bpp, (size_t)t->sw * bpp);
-	free(keep);
-	t->dirty = 1;
-	t->ext.valid = 0;
-	t->gen++;
 	c->state_dirty |= 2;
 	return 0;
 }
@@ -1249,7 +1306,7 @@ GL_API void GL_APIENTRY glCopyTexSubImage2D(GLenum target, GLint level, GLint xo
 
 	if (target != GL_TEXTURE_2D)
 		GL_ERR(GL_INVALID_ENUM);
-	if (!t->store)
+	if (!t->store || pixfmt_is_pvrtc(t->fmt))
 		GL_ERR(GL_INVALID_OPERATION);
 	tmp = malloc((size_t)(w ? w : 1) * (h ? h : 1) * 4);
 	if (!tmp)
@@ -1354,10 +1411,13 @@ GL_API void GL_APIENTRY glGetTexParameteriv(GLenum target, GLenum pname, GLint *
 
 GL_API void GL_APIENTRY glGetTexParameterxv(GLenum target, GLenum pname, GLfixed *v)
 {
+	GLenum err = gl_cur->error;
 	GLint i = 0;
 
 	glGetTexParameteriv(target, pname, &i);
-	v[0] = i;
+	if (gl_cur->error != err)
+		return;
+	v[0] = pname == GL_GENERATE_MIPMAP ? (i ? 0x10000 : 0) : (GLfixed)i;
 }
 
 /* --------------------------------------------------------------- env */
@@ -1481,13 +1541,18 @@ GL_API void GL_APIENTRY glGetTexEnviv(GLenum target, GLenum pname, GLint *v)
 
 GL_API void GL_APIENTRY glGetTexEnvxv(GLenum target, GLenum pname, GLfixed *v)
 {
+	GLenum err = gl_cur->error;
 	float f[4] = { 0, 0, 0, 0 };
 
 	glGetTexEnvfv(target, pname, f);
+	if (gl_cur->error != err)
+		return;
 	if (pname == GL_TEXTURE_ENV_COLOR) {
-		v[0] = (GLfixed)(f[0] * 65536.f); v[1] = (GLfixed)(f[1] * 65536.f);
-		v[2] = (GLfixed)(f[2] * 65536.f); v[3] = (GLfixed)(f[3] * 65536.f);
+		v[0] = gl_f2x(f[0]); v[1] = gl_f2x(f[1]);
+		v[2] = gl_f2x(f[2]); v[3] = gl_f2x(f[3]);
+	} else if (pname == GL_RGB_SCALE || pname == GL_ALPHA_SCALE) {
+		v[0] = gl_f2x(f[0]);
 	} else {
-		v[0] = (GLfixed)f[0];
+		v[0] = (GLfixed)(GLint)f[0];
 	}
 }

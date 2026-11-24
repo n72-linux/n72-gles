@@ -6,6 +6,27 @@
 #include <stdint.h>
 #include "gl_context.h"
 
+static inline int pixfmt_is_pvrtc(enum be_texfmt f)
+{
+	return f == BE_TEX_PVRTC2 || f == BE_TEX_PVRTC4;
+}
+
+/*
+ * PVRTC level size in bytes (IMG_texture_compression_pvrtc): 64-bit blocks,
+ * at least 2x2 blocks (32 bytes) per level.
+ */
+static inline uint32_t pvrtc_level_bytes(enum be_texfmt f, int w, int h)
+{
+	uint32_t bw = f == BE_TEX_PVRTC2 ? (uint32_t)w >> 3 : (uint32_t)w >> 2;
+	uint32_t bh = (uint32_t)h >> 2;
+
+	if (bw < 2)
+		bw = 2;
+	if (bh < 2)
+		bh = 2;
+	return bw * bh * 8u;
+}
+
 static inline int pixfmt_bpp(enum be_texfmt f)
 {
 	switch (f) {
@@ -51,6 +72,9 @@ static inline uint32_t pixfmt_read(enum be_texfmt f, const void *p)
 
 		return a << 24 | l << 16 | l << 8 | l;
 	}
+	case BE_TEX_PVRTC2:
+	case BE_TEX_PVRTC4:
+		return 0;
 	}
 	return 0;
 }
@@ -68,6 +92,9 @@ static inline void pixfmt_write(enum be_texfmt f, void *p, uint32_t abgr)
 	case BE_TEX_A8: *(uint8_t *)p = (uint8_t)a; break;
 	case BE_TEX_L8: *(uint8_t *)p = (uint8_t)r; break;
 	case BE_TEX_LA88: *(uint16_t *)p = (uint16_t)(a << 8 | r); break;
+	case BE_TEX_PVRTC2:
+	case BE_TEX_PVRTC4:
+		break;
 	}
 }
 

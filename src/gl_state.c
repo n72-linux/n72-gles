@@ -509,7 +509,8 @@ GL_API const GLubyte *GL_APIENTRY glGetString(GLenum name)
 	case GL_VERSION: return (const GLubyte *)"OpenGL ES-CM 1.1";
 	case GL_EXTENSIONS: return (const GLubyte *)"GL_OES_read_format GL_OES_point_size_array "
 						"GL_OES_framebuffer_object GL_OES_rgb8_rgba8 GL_OES_depth24 "
-						"GL_EXT_texture_format_BGRA8888 GL_EXT_discard_framebuffer GL_EXT_unpack_subimage";
+						"GL_EXT_texture_format_BGRA8888 GL_EXT_discard_framebuffer GL_EXT_unpack_subimage "
+						"GL_IMG_texture_compression_pvrtc";
 	default: GL_ERR_RET(GL_INVALID_ENUM, NULL);
 	}
 }
@@ -1006,8 +1007,13 @@ static int get_float(struct gl_context *c, GLenum pname, float *v, int *is_int)
 	case GL_SMOOTH_POINT_SIZE_RANGE: *is_int = 0; v[0] = 1; v[1] = 1; return 2;
 	case GL_ALIASED_LINE_WIDTH_RANGE: *is_int = 0; v[0] = 1; v[1] = 64; return 2;
 	case GL_SMOOTH_LINE_WIDTH_RANGE: *is_int = 0; v[0] = 1; v[1] = 1; return 2;
-	case GL_NUM_COMPRESSED_TEXTURE_FORMATS: v[0] = 0; return 1;
-	case GL_COMPRESSED_TEXTURE_FORMATS: return 0;
+	case GL_NUM_COMPRESSED_TEXTURE_FORMATS: v[0] = 4; return 1;
+	case GL_COMPRESSED_TEXTURE_FORMATS:
+		v[0] = GL_COMPRESSED_RGB_PVRTC_4BPPV1_IMG;
+		v[1] = GL_COMPRESSED_RGB_PVRTC_2BPPV1_IMG;
+		v[2] = GL_COMPRESSED_RGBA_PVRTC_4BPPV1_IMG;
+		v[3] = GL_COMPRESSED_RGBA_PVRTC_2BPPV1_IMG;
+		return 4;
 	case GL_IMPLEMENTATION_COLOR_READ_TYPE_OES: v[0] = GL_UNSIGNED_BYTE; return 1;
 	case GL_IMPLEMENTATION_COLOR_READ_FORMAT_OES: v[0] = GL_RGBA; return 1;
 	default:
