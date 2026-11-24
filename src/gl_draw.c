@@ -754,7 +754,7 @@ static void fog_pass_flush(struct draw_env *e)
 	c->be->ops->state(c->be, &s);
 	c->be->ops->draw(c->be, BE_TRIANGLES, e->fog_out, e->fog_n, 0.f);
 	e->fog_n = 0;
-	c->state_dirty = 1;
+	c->bstate_sent_be = NULL;
 }
 
 /*

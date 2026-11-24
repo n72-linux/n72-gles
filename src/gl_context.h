@@ -71,6 +71,7 @@ struct be_state {
 	int16_t poly_offset;	/* units, clamped */
 	uint32_t env_color;	/* ABGR */
 	struct gl_texture *tex;	/* unit 0's texture when BE_TEXTURE */
+	uint32_t tex_gen;	/* tex->gen when BE_TEXTURE (catches parameter/storage changes on the same texture) */
 	int scissor_x, scissor_y, scissor_w, scissor_h;	/* in target pixels, y down; w <= 0: off */
 };
 
@@ -265,6 +266,7 @@ struct gl_texture {
 	int linear;			/* a stream kept in rows (N72_GLES_STREAM_LINEAR): the backend must not twiddle it */
 	int uploads;			/* level-0 re-uploads into the same storage (streamed textures) */
 	uint32_t used_frame;		/* backend frame number that last referenced it */
+	uint32_t gen;			/* bumped on parameter/storage changes (detected by gl_update_bstate) */
 	int dirty;
 	struct gl_texture *next;	/* hash chain */
 };
@@ -451,6 +453,7 @@ struct gl_context {
 	struct gl_texture default_tex[GLES_MAX_TEX_UNITS];
 	GLenum tex_env_mode[GLES_MAX_TEX_UNITS];
 	vec4 tex_env_color[GLES_MAX_TEX_UNITS];
+	uint32_t tex_env_color_abgr[GLES_MAX_TEX_UNITS];
 	GLenum tex_env_combine_rgb[GLES_MAX_TEX_UNITS], tex_env_combine_alpha[GLES_MAX_TEX_UNITS];
 	GLboolean tex_coord_replace[GLES_MAX_TEX_UNITS];
 

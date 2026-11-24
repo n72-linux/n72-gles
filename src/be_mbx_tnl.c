@@ -145,34 +145,41 @@ static void tl_consts(struct mbx_backend *m, int first, const float *v, int n)
 /* state block with our input format (and the window transform when it changed) */
 static void tl_state(struct mbx_backend *m, uint32_t fmt, const float *vp)
 {
-	int textured = (m->cur_state.flags & BE_TEXTURE) != 0, send_vp = !m->tl_vp_ok || memcmp(m->tl_vp, vp, sizeof(m->tl_vp));
+	int textured = (m->cur_state.flags & BE_TEXTURE) != 0;
+	int send_vp = !m->tl_vp_ok ||
+		      fbits(m->tl_vp[0]) != fbits(vp[0]) || fbits(m->tl_vp[1]) != fbits(vp[1]) ||
+		      fbits(m->tl_vp[2]) != fbits(vp[2]) || fbits(m->tl_vp[3]) != fbits(vp[3]) ||
+		      fbits(m->tl_vp[4]) != fbits(vp[4]) || fbits(m->tl_vp[5]) != fbits(vp[5]);
 	int i;
 
 	if (!send_vp && m->have_state && m->cur_isp == m->last_isp && m->cur_tsp == m->last_tsp && fmt == m->last_fmt &&
-	    (!textured || !memcmp(m->cur_tex, m->last_tex, 12)))
+	    (!textured || (m->cur_tex[0] == m->last_tex[0] && m->cur_tex[1] == m->last_tex[1] && m->cur_tex[2] == m->last_tex[2])))
 		return;
 	put(m, 0x10000063 | (textured ? 0x4 : 0) | (send_vp ? 0x180 : 0));
 	put(m, m->cur_isp);
 	put(m, m->cur_tsp);
 	if (textured) {
-		for (i = 0; i < 3; i++)
-			put(m, m->cur_tex[i]);
-		memcpy(m->last_tex, m->cur_tex, 12);
+		put(m, m->cur_tex[0]);
+		put(m, m->cur_tex[1]);
+		put(m, m->cur_tex[2]);
+		m->last_tex[0] = m->cur_tex[0];
+		m->last_tex[1] = m->cur_tex[1];
+		m->last_tex[2] = m->cur_tex[2];
 	}
 	put(m, fmt);
 	put(m, 0);
 	if (send_vp) {
-		for (i = 0; i < 6; i++)
+		for (i = 0; i < 6; i++) {
 			put(m, fbits(vp[i]));
+			m->tl_vp[i] = vp[i];
+		}
 		put(m, 0x3727c5ac);	/* 1e-5f, as MBXGLEngine sends it */
-		memcpy(m->tl_vp, vp, sizeof(m->tl_vp));
 		m->tl_vp_ok = 1;
 	}
 	m->last_isp = m->cur_isp;
 	m->last_tsp = m->cur_tsp;
 	m->last_fmt = fmt;
 	m->have_state = 1;
-	m->b.state_epoch++;	/* a state block of the T&L input format: the next CPU-path draw sends its own */
 }
 
 /* one input of the vertex stream: where element 0 is, and how its words are made */

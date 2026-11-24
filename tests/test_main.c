@@ -3220,6 +3220,65 @@ static void test_state_resend(void)
 	      host_ta_log_count);
 	glDisableClientState(GL_VERTEX_ARRAY);
 	teardown();
+	/* T&L draws with unchanged state (and no-op blend/bind toggles) must emit one state block, not two per draw */
+	setenv("N72_GLES_VGP", "1", 1);
+	setup(1);
+	ortho_pixels();
+	{
+		static const GLfloat uv[] = { 0, 0, 1, 0, 0, 1 };
+		static const uint32_t px[64] = { 0xffffffff };
+		GLuint tex = 0;
+
+		glGenTextures(1, &tex);
+		glBindTexture(GL_TEXTURE_2D, tex);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+		glEnable(GL_TEXTURE_2D);
+		glEnable(GL_BLEND);
+		glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+		glEnableClientState(GL_VERTEX_ARRAY);
+		glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+		glVertexPointer(2, GL_FLOAT, 0, tri);
+		glTexCoordPointer(2, GL_FLOAT, 0, uv);
+		host_ta_log_count = 0;
+		glDrawArrays(GL_TRIANGLES, 0, 3);
+		glDisable(GL_BLEND);
+		glBindTexture(GL_TEXTURE_2D, tex);
+		glEnable(GL_BLEND);
+		glDrawArrays(GL_TRIANGLES, 0, 3);
+		glFinish();
+		blocks = 0;
+		for (i = 0; i < host_ta_log_count; i++)
+			if ((host_ta_log[i] & ~0x184u) == 0x10000063u)
+				blocks++;
+		CHECK(blocks == 1, "two T&L draws with unchanged net state emit 1 state block (got %u)", blocks);
+		/* parameter change on already-bound texture must emit a new state block */
+		host_ta_log_count = 0;
+		glDrawArrays(GL_TRIANGLES, 0, 3);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glDrawArrays(GL_TRIANGLES, 0, 3);
+		glFinish();
+		blocks = 0;
+		for (i = 0; i < host_ta_log_count; i++)
+			if ((host_ta_log[i] & ~0x184u) == 0x10000063u)
+				blocks++;
+		CHECK(blocks == 2, "glTexParameteri on bound texture emits a new state block (got %u)", blocks);
+		/* T&L -> CPU (GL_LINES) -> T&L with identical GL state must re-emit each path's format */
+		host_ta_log_count = 0;
+		glDrawArrays(GL_TRIANGLES, 0, 3);
+		glDrawArrays(GL_LINES, 0, 2);
+		glDrawArrays(GL_TRIANGLES, 0, 3);
+		glFinish();
+		blocks = 0;
+		for (i = 0; i < host_ta_log_count; i++)
+			if ((host_ta_log[i] & ~0x184u) == 0x10000063u)
+				blocks++;
+		CHECK(blocks == 3, "T&L -> CPU -> T&L with same state emits 3 format state blocks (got %u)", blocks);
+		glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+		glDisableClientState(GL_VERTEX_ARRAY);
+	}
+	teardown();
 	unsetenv("N72_GLES_VGP");
 	unsetenv("N72_HOST_MBX");
 }

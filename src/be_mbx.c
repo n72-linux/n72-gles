@@ -142,10 +142,10 @@ static void preamble(struct mbx_backend *m)
 
 static void emit_state(struct mbx_backend *m, uint32_t isp, uint32_t tsp, const uint32_t *tex, uint32_t fmt)
 {
-	int textured = tex != NULL, ntex = 3;
+	int textured = tex != NULL;
 
 	if (m->have_state && isp == m->last_isp && tsp == m->last_tsp && fmt == m->last_fmt &&
-	    (!textured || !memcmp(tex, m->last_tex, ntex * 4)))
+	    (!textured || (tex[0] == m->last_tex[0] && tex[1] == m->last_tex[1] && tex[2] == m->last_tex[2])))
 		return;
 	mbx_end_block(m);
 	mbx_reserve(m, 24);
@@ -153,15 +153,15 @@ static void emit_state(struct mbx_backend *m, uint32_t isp, uint32_t tsp, const 
 	put(m, isp);
 	put(m, tsp);
 	if (textured) {
-		int i;
-
-		for (i = 0; i < ntex; i++)
-			put(m, tex[i]);
+		put(m, tex[0]);
+		put(m, tex[1]);
+		put(m, tex[2]);
+		m->last_tex[0] = tex[0];
+		m->last_tex[1] = tex[1];
+		m->last_tex[2] = tex[2];
 	}
 	put(m, fmt);
 	put(m, 0);
-	if (textured)
-		memcpy(m->last_tex, tex, ntex * 4);
 	m->last_isp = isp;
 	m->last_tsp = tsp;
 	m->last_fmt = fmt;
@@ -562,7 +562,7 @@ static void build_words(struct mbx_backend *m, const struct be_state *s, uint32_
 void mbx_state(struct backend *b, const struct be_state *s)
 {
 	struct mbx_backend *m = (struct mbx_backend *)b;
-	uint32_t isp, tsp, tex[6] = { 0 }, fmt, hdr;
+	uint32_t isp, tsp, tex[3] = { 0 }, fmt, hdr;
 
 	m->cur_state = *s;
 	if (b->target->depth_gpu && m->opt_blend_scene) {
@@ -583,9 +583,15 @@ void mbx_state(struct backend *b, const struct be_state *s)
 	build_words(m, s, &isp, &tsp, tex, &fmt, &hdr);
 	m->cur_isp = isp;
 	m->cur_tsp = tsp;
-	memcpy(m->cur_tex, tex, sizeof(m->cur_tex));
+	m->cur_fmt = fmt;
+	m->cur_tex[0] = tex[0]; m->cur_tex[1] = tex[1]; m->cur_tex[2] = tex[2];
 	apply_scissor(m, s);
-	emit_state(m, isp, tsp, (s->flags & BE_TEXTURE) ? tex : NULL, fmt);
+	/*
+	 * Do not emit a TA state block yet: hardware T&L draws (mbx_draw_tl)
+	 * emit their own with the VGP input format, and CPU-path draws
+	 * (mbx_draw) call emit_state() with m->cur_fmt. Emitting here made
+	 * every T&L draw send a useless CPU-path state block first.
+	 */
 	if (hdr != m->last_hdr) {
 		mbx_end_block(m);
 		m->last_hdr = hdr;
@@ -612,11 +618,14 @@ static inline void put_vertex(struct mbx_backend *m, const struct be_vertex *v, 
 static void mbx_draw(struct backend *b, enum be_prim prim, const struct be_vertex *v, int n, float size)
 {
 	struct mbx_backend *m = (struct mbx_backend *)b;
-	uint32_t fmt = m->last_fmt;
+	uint32_t fmt = m->cur_fmt;
 	int vw = fmt == FMT_XYZCUV ? 7 : 5, i;
 
 	if (!b->frame_open)
 		return;
+	if (prim == BE_TRIANGLES && mbx_reserve(m, (uint32_t)n * vw + n / 3 * 4 + 32))
+		goto full;
+	emit_state(m, m->cur_isp, m->cur_tsp, (m->cur_state.flags & BE_TEXTURE) ? m->cur_tex : NULL, fmt);
 	m->drew = 1;
 	bb_draw(m);
 	if (m->opt_state_stats) {
@@ -631,8 +640,6 @@ static void mbx_draw(struct backend *b, enum be_prim prim, const struct be_verte
 	}
 	switch (prim) {
 	case BE_TRIANGLES:
-		if (mbx_reserve(m, (uint32_t)n * vw + n / 3 * 4 + 8))
-			goto full;
 		for (i = 0; i + 2 < n; i += 3) {
 			/*
 			 * A quad as two triangles (a b c)(a c d), as text and

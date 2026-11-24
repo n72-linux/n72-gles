@@ -86,10 +86,10 @@ struct mbx_backend {
 	int opt_small_frames;
 	uint32_t block_tris;	/* triangles in the open list block */
 	/* last emitted state */
-	uint32_t last_isp, last_tsp, last_fmt, last_tex[6], last_hdr;
+	uint32_t last_isp, last_tsp, last_fmt, last_tex[3], last_hdr;
 	int have_state;
 	struct be_state cur_state;	/* as set by the front end (re-applied after a mid-draw flush) */
-	uint32_t cur_isp, cur_tsp, cur_tex[6];	/* its words (draw_tl re-emits them with its own vertex format) */
+	uint32_t cur_isp, cur_tsp, cur_fmt, cur_tex[3];	/* its words (emitted lazily by mbx_draw / draw_tl) */
 	/* hardware T&L: what the vertex processor holds in this scene */
 	/*
 	 * Programs: a game alternates between a few kinds of draw (with and

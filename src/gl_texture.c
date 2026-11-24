@@ -79,6 +79,7 @@ static void tex_release_store(struct gl_context *c, struct gl_texture *t)
 	t->rt = 0;		/* re-laid-out again if it is still attached (gl_tex_make_rt) */
 	t->ext.valid = 0;
 	t->linear = 0;
+	t->gen++;
 }
 
 static void tex_destroy(struct gl_context *c, struct gl_texture *t)
@@ -239,12 +240,14 @@ GL_API GLboolean GL_APIENTRY glIsTexture(GLuint name)
 GL_API void GL_APIENTRY glBindTexture(GLenum target, GLuint name)
 {
 	struct gl_context *c = gl_cur;
-	struct gl_texture *t = NULL;
+	struct gl_texture *t;
 	int u = c->active_texture - GL_TEXTURE0;
 
 	if (target != GL_TEXTURE_2D)
 		GL_ERR(GL_INVALID_ENUM);
 	if (name) {
+		if (c->bound[u] && c->bound[u]->name == name)
+			return;
 		t = gl_tex_lookup(c, name);
 		if (!t) {
 			t = tex_create(c, name);
@@ -254,6 +257,8 @@ GL_API void GL_APIENTRY glBindTexture(GLenum target, GLuint name)
 		t->gen_only = 0;
 	} else {
 		t = &c->default_tex[u];
+		if (c->bound[u] == t)
+			return;
 	}
 	c->bound[u] = t;
 	c->state_dirty = 1;
@@ -874,6 +879,7 @@ GL_API void GL_APIENTRY glTexImage2D(GLenum target, GLint level, GLint internalf
 				gen_mip_level(c, t, i);
 		t->dirty = 1;
 		t->ext.valid = 0;
+		t->gen++;
 		tex_check_complete(t);
 		c->state_dirty = 1;
 		if (realloced)
@@ -956,6 +962,7 @@ void gl_tex_generate_mipmap(struct gl_context *c, struct gl_texture *t)
 		gen_mip_level(c, t, i);
 	t->dirty = 1;
 	t->ext.valid = 0;
+	t->gen++;
 	c->state_dirty = 1;
 }
 
@@ -1005,6 +1012,7 @@ int gl_tex_make_rt(struct gl_context *c, struct gl_texture *t)
 	t->texclass = oldclass == BE_TEXCLASS_RGB || oldclass == BE_TEXCLASS_L ? BE_TEXCLASS_RGB : BE_TEXCLASS_RGBA;
 	t->dirty = 1;
 	t->ext.valid = 0;
+	t->gen++;
 	tex_check_complete(t);
 	c->state_dirty = 1;
 	return 0;
@@ -1052,6 +1060,7 @@ static int gl_tex_make_linear(struct gl_context *c, struct gl_texture *t)
 	free(keep);
 	t->dirty = 1;
 	t->ext.valid = 0;
+	t->gen++;
 	c->state_dirty = 1;
 	return 0;
 }
@@ -1181,6 +1190,7 @@ GL_API void GL_APIENTRY glCopyTexImage2D(GLenum target, GLint level, GLenum ifmt
 				t->gl_format = ifmt;
 				t->texclass = ifmt == GL_RGB ? BE_TEXCLASS_RGB : BE_TEXCLASS_RGBA;
 				t->dirty = 0;
+				t->gen++;
 				tex_check_complete(t);
 				c->state_dirty = 1;
 				return;
@@ -1293,6 +1303,7 @@ GL_API void GL_APIENTRY glTexParameteri(GLenum target, GLenum pname, GLint v)
 	default:
 		GL_ERR(GL_INVALID_ENUM);
 	}
+	t->gen++;
 	c->state_dirty = 1;
 }
 
@@ -1377,6 +1388,8 @@ GL_API void GL_APIENTRY glTexEnvfv(GLenum target, GLenum pname, const GLfloat *v
 	case GL_TEXTURE_ENV_COLOR:
 		c->tex_env_color[u][0] = clampf(v[0], 0.f, 1.f); c->tex_env_color[u][1] = clampf(v[1], 0.f, 1.f);
 		c->tex_env_color[u][2] = clampf(v[2], 0.f, 1.f); c->tex_env_color[u][3] = clampf(v[3], 0.f, 1.f);
+		c->tex_env_color_abgr[u] = pack_abgr(c->tex_env_color[u][0], c->tex_env_color[u][1],
+						     c->tex_env_color[u][2], c->tex_env_color[u][3]);
 		break;
 	case GL_COMBINE_RGB: c->tex_env_combine_rgb[u] = (GLenum)v[0]; break;
 	case GL_COMBINE_ALPHA: c->tex_env_combine_alpha[u] = (GLenum)v[0]; break;

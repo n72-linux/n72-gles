@@ -203,57 +203,66 @@ void gl_end_frame(struct gl_context *c, int wait)
 /* Rebuild the backend state from the GL state. */
 void gl_update_bstate(struct gl_context *c)
 {
-	struct be_state *s = &c->bstate;
+	struct be_state *s = &c->bstate, ns;
 	int u = 0;
 	struct gl_texture *t;
 
-	memset(s, 0, sizeof(*s));
+	ns.flags = 0;
+	ns.alpha_func = 0;
+	ns.alpha_ref = 0;
+	ns.tex_env = 0;
+	ns.poly_offset = 0;
+	ns.env_color = 0;
+	ns.tex = NULL;
+	ns.tex_gen = 0;
+	ns.scissor_x = ns.scissor_y = ns.scissor_w = ns.scissor_h = 0;
+
 	if (c->en_depth && c->target && c->target->depth_cpu) {
-		s->flags |= BE_DEPTH_TEST;
-		s->depth_func = c->depth_func - GL_NEVER;
+		ns.flags |= BE_DEPTH_TEST;
+		ns.depth_func = c->depth_func - GL_NEVER;
 	} else {
-		s->depth_func = 7;
+		ns.depth_func = 7;
 	}
 	/* GL: with the depth test disabled the depth buffer is not written either
 	 * (MBXGLEngine _SetupControlWords: ALWAYS | no depth write then) */
 	if (c->en_depth && c->depth_mask && c->target && c->target->depth_cpu)
-		s->flags |= BE_DEPTH_WRITE;
+		ns.flags |= BE_DEPTH_WRITE;
 	if (c->en_blend && !(c->blend_src == GL_ONE && c->blend_dst == GL_ZERO)) {
-		s->flags |= BE_BLEND;
-		s->blend_src = c->blend_src >= 0x300 ? c->blend_src - 0x300 + 2 : c->blend_src;
-		s->blend_dst = c->blend_dst >= 0x300 ? c->blend_dst - 0x300 + 2 : c->blend_dst;
+		ns.flags |= BE_BLEND;
+		ns.blend_src = c->blend_src >= 0x300 ? c->blend_src - 0x300 + 2 : c->blend_src;
+		ns.blend_dst = c->blend_dst >= 0x300 ? c->blend_dst - 0x300 + 2 : c->blend_dst;
 	} else {
-		s->blend_src = 1;
-		s->blend_dst = 0;
+		ns.blend_src = 1;
+		ns.blend_dst = 0;
 	}
 	if (c->en_alpha && c->alpha_func != GL_ALWAYS) {
-		s->flags |= BE_ALPHA_TEST;
-		s->alpha_func = c->alpha_func - GL_NEVER;
-		s->alpha_ref = (uint8_t)clampf(c->alpha_ref * 255.f + 0.5f, 0.f, 255.f);
+		ns.flags |= BE_ALPHA_TEST;
+		ns.alpha_func = c->alpha_func - GL_NEVER;
+		ns.alpha_ref = (uint8_t)clampf(c->alpha_ref * 255.f + 0.5f, 0.f, 255.f);
 	}
 	if (c->color_mask[0] || c->color_mask[1] || c->color_mask[2] || c->color_mask[3])
-		s->flags |= BE_COLOR_WRITE;
+		ns.flags |= BE_COLOR_WRITE;
 	if (c->shade_model == GL_SMOOTH)
-		s->flags |= BE_SMOOTH;
+		ns.flags |= BE_SMOOTH;
 	t = c->bound[u];
 	if (c->en_tex[u] && t && t->complete) {
-		s->flags |= BE_TEXTURE;
-		s->tex = t;
+		ns.flags |= BE_TEXTURE;
+		ns.tex = t;
+		ns.tex_gen = t->gen;
 		switch (c->tex_env_mode[u]) {
-		case GL_DECAL: s->tex_env = 1; break;
-		case GL_BLEND: s->tex_env = 2; break;
-		case GL_REPLACE: s->tex_env = 3; break;
-		case GL_ADD: s->tex_env = 4; break;
-		default: s->tex_env = 0; break;	/* MODULATE, COMBINE (unsupported: modulate) */
+		case GL_DECAL: ns.tex_env = 1; break;
+		case GL_BLEND: ns.tex_env = 2; break;
+		case GL_REPLACE: ns.tex_env = 3; break;
+		case GL_ADD: ns.tex_env = 4; break;
+		default: ns.tex_env = 0; break;	/* MODULATE, COMBINE (unsupported: modulate) */
 		}
-		s->env_color = pack_abgr(c->tex_env_color[u][0], c->tex_env_color[u][1],
-					 c->tex_env_color[u][2], c->tex_env_color[u][3]);
+		ns.env_color = c->tex_env_color_abgr[u];
 	}
 	if (c->en_poly_offset) {
 		float un = c->poly_units;
 
-		s->flags |= BE_POLY_OFFSET;
-		s->poly_offset = (int16_t)clampf(un, -32767.f, 32767.f);
+		ns.flags |= BE_POLY_OFFSET;
+		ns.poly_offset = (int16_t)clampf(un, -32767.f, 32767.f);
 	}
 	if (c->target && c->be) {
 		/* where draws can land (be->ext_w/h): the viewport, and the scissor box inside it */
@@ -312,14 +321,22 @@ void gl_update_bstate(struct gl_context *c)
 		if (x1 <= x0 || y1 <= y0) {
 			c->scissor_empty = 1;
 		} else if (x0 > 0 || y0 > 0 || x1 < tw || y1 < th) {
-			s->scissor_x = x0;
-			s->scissor_y = c->target->y_up ? y0 : th - y1;
-			s->scissor_w = x1 - x0;
-			s->scissor_h = y1 - y0;
+			ns.scissor_x = x0;
+			ns.scissor_y = c->target->y_up ? y0 : th - y1;
+			ns.scissor_w = x1 - x0;
+			ns.scissor_h = y1 - y0;
 		}
 	}
 	c->state_dirty = 0;
-	c->bstate_gen++;
+	/* Only bump bstate_gen when the derived backend state actually changed (e.g. a disable/enable pair that netted to nothing). */
+	if (ns.flags != s->flags || ns.tex != s->tex || ns.tex_gen != s->tex_gen ||
+	    ns.depth_func != s->depth_func || ns.blend_src != s->blend_src || ns.blend_dst != s->blend_dst ||
+	    ns.alpha_func != s->alpha_func || ns.alpha_ref != s->alpha_ref || ns.tex_env != s->tex_env ||
+	    ns.poly_offset != s->poly_offset || ns.env_color != s->env_color || ns.scissor_w != s->scissor_w ||
+	    (ns.scissor_w > 0 && (ns.scissor_x != s->scissor_x || ns.scissor_y != s->scissor_y || ns.scissor_h != s->scissor_h))) {
+		*s = ns;
+		c->bstate_gen++;
+	}
 }
 
 /*
@@ -430,8 +447,26 @@ static GLboolean *enable_slot(struct gl_context *c, GLenum cap)
 
 static void set_enable(GLenum cap, GLboolean v)
 {
-	GLboolean *p = enable_slot(gl_cur, cap);
+	struct gl_context *c = gl_cur;
+	GLboolean *p;
 
+	/* fast path for the two caps 2D sprite loops toggle around every draw */
+	if (cap == GL_TEXTURE_2D) {
+		p = &c->en_tex[c->active_texture - GL_TEXTURE0];
+		if (*p != v) {
+			*p = v;
+			c->state_dirty = 1;
+		}
+		return;
+	}
+	if (cap == GL_BLEND) {
+		if (c->en_blend != v) {
+			c->en_blend = v;
+			c->state_dirty = 1;
+		}
+		return;
+	}
+	p = enable_slot(c, cap);
 	if (!p) {
 		if (cap != GL_STENCIL_TEST)
 			gl_set_error(GL_INVALID_ENUM);
@@ -439,7 +474,8 @@ static void set_enable(GLenum cap, GLboolean v)
 	}
 	if (*p != v) {
 		*p = v;
-		gl_cur->state_dirty = 1;
+		if (cap == GL_DEPTH_TEST || cap == GL_ALPHA_TEST || cap == GL_SCISSOR_TEST || cap == GL_POLYGON_OFFSET_FILL)
+			c->state_dirty = 1;
 	}
 }
 
@@ -613,7 +649,6 @@ GL_API void GL_APIENTRY glCullFace(GLenum m)
 	if (m != GL_FRONT && m != GL_BACK && m != GL_FRONT_AND_BACK)
 		GL_ERR(GL_INVALID_ENUM);
 	gl_cur->cull_face = m;
-	gl_cur->state_dirty = 1;
 }
 
 GL_API void GL_APIENTRY glFrontFace(GLenum m)
@@ -621,7 +656,6 @@ GL_API void GL_APIENTRY glFrontFace(GLenum m)
 	if (m != GL_CW && m != GL_CCW)
 		GL_ERR(GL_INVALID_ENUM);
 	gl_cur->front_face = m;
-	gl_cur->state_dirty = 1;
 }
 
 GL_API void GL_APIENTRY glShadeModel(GLenum m)
