@@ -985,10 +985,17 @@ int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 	if (m->max_words < m->preamble_words + TL_SETUP_WORDS + 256)
 		return -1;
 	room = m->max_words - m->preamble_words - TL_SETUP_WORDS - 128;
+	/*
+	 * (strips: at worst a word after every triangle). Most draws fit an empty
+	 * scene many times over, and a division is a library call on the ARM1176:
+	 * chunk is the draw then, which makes the same pieces (one).
+	 */
 	if (tl->mode == GL_TRIANGLES)
-		chunk = (int)(room / (3 * (uint32_t)vw + 1)) * 3;	/* (strips: at worst a word after every triangle) */
+		chunk = (uint32_t)count * (3 * (uint32_t)vw + 1) <= 3 * room && count >= 6 ? count
+			: (int)(room / (3 * (uint32_t)vw + 1)) * 3;
 	else
-		chunk = (int)(room / (uint32_t)vw) & ~1;
+		chunk = ((uint32_t)count + 1) * (uint32_t)vw <= room && count >= 6 ? (count + 1) & ~1
+			: (int)(room / (uint32_t)vw) & ~1;
 	if (chunk < 6 || (tl->mode == GL_TRIANGLE_FAN && count > chunk))
 		return -1;
 	hdr = (m->last_hdr & 0x0803ffffu) |

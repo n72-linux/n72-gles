@@ -766,6 +766,7 @@ static void fog_pass_flush(struct draw_env *e)
 struct fast_aux { float x, y, z; uint32_t oc; };
 
 static int dt_on = -1;			/* N72_GLES_DRAWTIME: per-draw timing */
+static int state_stats = -1;		/* N72_GLES_STATE_STATS (gl_state_stats), read once */
 static uint64_t dt[4];
 
 static uint64_t dt_now(void)
@@ -980,7 +981,10 @@ static void draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 		gl_update_bstate(c);
 	if (c->scissor_empty)
 		return;
-	gl_state_stats(c, count);
+	if (state_stats < 0)
+		state_stats = getenv("N72_GLES_STATE_STATS") != NULL;
+	if (state_stats)
+		gl_state_stats(c, count);
 	/* the backend holds this state already unless it or the state changed since it was sent */
 	if (c->bstate_sent_be != c->be || c->bstate_sent_gen != c->bstate_gen || c->bstate_sent_epoch != c->be->state_epoch) {
 		c->be->ops->state(c->be, &c->bstate);
