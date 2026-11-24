@@ -105,7 +105,7 @@ EGL_SRCS   = src/egl.c
 ARM_SRCS   = $(GL_SRCS) $(BE_MBX) $(BE_SW) $(EGL_SRCS) src/egl_plat_mbx.c src/present_flip.c src/present_kms.c src/present_mem.c src/gbm.c
 HOST_SRCS  = $(GL_SRCS) $(BE_SW) src/be_mbx.c src/be_mbx_tnl.c src/be_mbx_route.c host/mbxmem_host.c $(EGL_SRCS) src/egl_plat_host.c src/present_mem.c src/gbm.c
 
-DEMOS      = es1tri es1cube es1gears es1pixmap es1blendz es1gbm
+DEMOS      = es1tri es1big es1cube es1gears es1pixmap es1blendz es1gbm
 ARM_ASM    = src/tex_blocks_arm.S
 ARM_OBJS   = $(patsubst src/%.c,$(B)/arm/%.o,$(ARM_SRCS)) $(patsubst src/%.S,$(B)/arm/%.o,$(ARM_ASM))
 PIC_OBJS   = $(patsubst src/%.c,$(B)/pic/%.o,$(ARM_SRCS)) $(patsubst src/%.S,$(B)/pic/%.o,$(ARM_ASM))
