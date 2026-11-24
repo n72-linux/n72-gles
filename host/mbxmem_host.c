@@ -1,3 +1,4 @@
+#include <stdio.h>
 /* SPDX-License-Identifier: MIT */
 /*
  * n72-gles host stub for mbxmem: buffers in malloc memory, TA frames
@@ -56,9 +57,37 @@ void mbx_free(int fd, struct mbx_buf *b)
 void mbx_clean(int fd, const struct mbx_buf *b, uint32_t off, uint32_t size) { (void)fd; (void)b; (void)off; (void)size; }
 void mbx_flush(int fd, const struct mbx_buf *b, uint32_t off, uint32_t size) { (void)fd; (void)b; (void)off; (void)size; }
 
+/*
+ * N72_HOST_TA_HASH=1: at exit, a hash of every TA stream submitted, in order.
+ * A change meant to send the same words (an optimisation of how they are
+ * made) must leave it as it was: make test with it set, before and after.
+ */
+static uint64_t ta_hash = 1469598103934665603ull, ta_hash_words;
+
+static void ta_hash_print(void)
+{
+	fprintf(stderr, "TA streams: %llu words, hash %016llx\n", (unsigned long long)ta_hash_words,
+		(unsigned long long)ta_hash);
+}
+
 int mbx_ta_submit(int fd, struct mbx_ta_frame *f)
 {
+	static int hash_on = -1;
+
 	(void)fd;
+	if (hash_on < 0) {
+		hash_on = getenv("N72_HOST_TA_HASH") != NULL;
+		if (hash_on)
+			atexit(ta_hash_print);
+	}
+	if (hash_on) {
+		const uint32_t *w = (const uint32_t *)(uintptr_t)f->words;
+		uint32_t i;
+
+		for (i = 0; i < f->count; i++)
+			ta_hash = (ta_hash ^ w[i]) * 1099511628211ull;
+		ta_hash_words += f->count;
+	}
 	free(host_ta_words);
 	host_ta_words = malloc((size_t)f->count * 4);
 	if (host_ta_words) {
