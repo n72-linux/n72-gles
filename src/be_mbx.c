@@ -123,6 +123,7 @@ static void preamble(struct mbx_backend *m)
 	if (m->opt_stats)
 		m->t_scene = mbx_now_us();
 	m->drew = 0;
+	m->scene_depth = 0;
 	m->have_state = 0;
 	m->b.state_epoch++;
 	m->block_tris = 0;
@@ -654,6 +655,8 @@ static void mbx_clear(struct backend *b, uint32_t mask, uint32_t abgr, float dep
 
 	if (!b->frame_open)
 		return;
+	if (mask & GL_DEPTH_BUFFER_BIT)
+		m->scene_depth = 1;
 	/*
 	 * Stream full: render what we have and clear in a new scene, as
 	 * mbx_draw does. (Without this the words below go past the end of
@@ -718,6 +721,7 @@ static void mbx_begin(struct backend *b, struct be_target *t)
 	b->target = t;
 	b->frame_open = 1;
 	m->submitted = 0;
+	m->depth_stored = 0;
 	m->last_hdr = HDR_LIST;
 	m->blend_scene = 0;
 	m->b.state_epoch++;
@@ -783,11 +787,36 @@ static int mbx_be_flush(struct backend *b)
 		}
 	}
 	fr.stride = t->stride;
-	if (t->depth_gpu && !(m->blend_scene && m->opt_blend_scene == 2)) {
+	/*
+	 * The depth buffer only for a scene that uses it: one that only draws
+	 * without the depth test (2D on top of a 3D scene, after a split) need
+	 * not load and store it (a 320 x 480 one is 600 KB each way), and
+	 * leaves what an earlier scene stored for a later one.
+	 */
+	if (t->depth_gpu && m->scene_depth && !(m->blend_scene && m->opt_blend_scene == 2)) {
 		fr.flags |= MBX_TA_DEPTH;
 		fr.depth_gpu = t->depth_gpu;
-		if (m->submitted)
+		if (m->depth_stored)
 			fr.flags |= MBX_TA_DEPTH_LOAD;
+		m->depth_stored = 1;
+	}
+	if (t->depth_gpu) {
+		/* N72_GLES_VGP_STATS=1: how many scenes of targets with a depth buffer went without it */
+		static int on = -1;
+		static unsigned with, without;
+
+		if (on < 0)
+			on = getenv("N72_GLES_VGP_STATS") != NULL;
+		if (on) {
+			if (fr.flags & MBX_TA_DEPTH)
+				with++;
+			else
+				without++;
+			if (with + without == 1000) {
+				fprintf(stderr, "n72-gles depth buffer: %u of 1000 scenes with it, %u without\n", with, without);
+				with = without = 0;
+			}
+		}
 	}
 	if (!m->submitted && (m->full_clear_first || t->undefined))
 		fr.flags |= MBX_TA_DISCARD;

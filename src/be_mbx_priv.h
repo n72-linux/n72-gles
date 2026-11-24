@@ -66,6 +66,13 @@ struct mbx_backend {
 	/* per frame */
 	int submitted;		/* scenes already rendered for this frame (later ones load the buffers) */
 	int drew;		/* something after the preamble */
+	/*
+	 * The depth buffer in memory: a scene gets it (loads and stores it) only
+	 * when one of its draws tests or writes depth or it clears depth; the
+	 * others leave it as it is. depth_stored: a scene of this frame stored
+	 * it, so the next one that needs it loads it.
+	 */
+	int scene_depth, depth_stored;
 	int full_clear_first;	/* the first thing in the scene is a full colour clear */
 	/*
 	 * Small frames (N72_GLES_SMALL_FRAMES, mbx_be_flush): what the scene can
@@ -173,6 +180,8 @@ static inline void bb_all(struct mbx_backend *m)
 /* triangles the front end clipped to its viewport and scissor box */
 static inline void bb_draw(struct mbx_backend *m)
 {
+	if (m->cur_state.flags & (BE_DEPTH_TEST | BE_DEPTH_WRITE))
+		m->scene_depth = 1;
 	if (!m->b.ext_w)
 		bb_all(m);
 	else

@@ -122,6 +122,39 @@ static void test_matrix(void)
 		glGetIntegerv(GL_MAX_MODELVIEW_STACK_DEPTH, &depth);
 		CHECK(depth == 16, "mv stack %d", depth);
 	}
+	{
+		/*
+		 * The modelview-projection product that skips the projection's
+		 * zeros (gl_update_matrices) gives mat4_mul's words: a frustum,
+		 * the same turned for a landscape game, an off-centre one, and a
+		 * full projection, each with a modelview of negative and zero entries.
+		 */
+		static const GLfloat mv[16] = { 0.6f, -0.8f, 0, 0, 0.8f, 0.6f, 0, 0, 0, 0, -1, 0, -3.5f, 0, -7.25f, 1 };
+		static const GLfloat full[16] = { 1, 2, 3, 4, -5, 6, -7, 8, 9, -10, 11, -12, 13, 14, -15, 16 };
+		struct gl_context *c = gl_cur;
+		int k, same = 1;
+
+		for (k = 0; k < 4; k++) {
+			GLfloat want[16];
+
+			glMatrixMode(GL_PROJECTION);
+			glLoadIdentity();
+			if (k == 3) {
+				glLoadMatrixf(full);
+			} else {
+				if (k == 1)
+					glRotatef(-90, 0, 0, 1);
+				glFrustumf(k == 2 ? -0.7f : -1, 1, -1.5f, k == 2 ? 0.5f : 1.5f, 1, 100);
+			}
+			glMatrixMode(GL_MODELVIEW);
+			glLoadMatrixf(mv);
+			gl_update_matrices(c);
+			mat4_mul(want, c->proj[c->proj_sp], c->mv[c->mv_sp]);
+			if (memcmp(want, c->mvp, sizeof(want)))
+				same = 0;
+		}
+		CHECK(same, "the projection product without zeros gives mat4_mul's words (frustum, turned, off centre, full)");
+	}
 	teardown();
 }
 
@@ -1026,6 +1059,8 @@ static void test_ta_stream(void)
 
 		/* with a depth buffer (laid out by the frame's tiles): only a frame of one scene */
 		t.depth_gpu = 0x900000; t.depth_cpu = (void *)1;
+		s.flags |= BE_DEPTH_TEST | BE_DEPTH_WRITE;	/* (scenes that do not use depth get no depth buffer: below) */
+		s.depth_func = 1;
 		SMALL_SCENE(0xff0000ff, 1, 8, 8);
 		SMALL_SCENE(0xff0000ff, 1, 8, 8);
 		FRAME_IS(16, 16, MBX_TA_DISCARD | MBX_TA_DEPTH, "depth buffer, one scene: small");
@@ -1040,6 +1075,48 @@ static void test_ta_stream(void)
 		be->ops->end(be);
 		FRAME_IS(512, 512, MBX_TA_DEPTH | MBX_TA_DEPTH_LOAD, "depth buffer, second scene of two: all of it");
 		CHECK(ext.valid && ext.w == 8 && ext.h == 8, "the extent is kept all the same: %u x %u", ext.w, ext.h);
+		/*
+		 * The depth buffer only for scenes that use it: 3D, 2D on top, 3D
+		 * again: the second scene neither loads nor stores it, the third
+		 * loads what the first stored. 2D, then 3D: the 3D scene starts
+		 * from the cleared depth, as the first scene of a frame does.
+		 */
+		{
+			struct be_state flat = s;
+
+			flat.flags &= ~(BE_DEPTH_TEST | BE_DEPTH_WRITE);
+			flat.depth_func = 7;
+			be->ops->begin(be, &t);
+			be->ops->clear(be, GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, 0xff0000ff, 1.f, 0, 0, 512, 512);
+			be->ops->state(be, &s);
+			be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
+			be->ops->flush(be);
+			FRAME_IS(512, 512, MBX_TA_DISCARD | MBX_TA_DEPTH, "3D, 2D, 3D: the 3D scene");
+			be->ops->state(be, &flat);
+			be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
+			be->ops->flush(be);
+			FRAME_IS(512, 512, 0, "3D, 2D, 3D: the 2D scene, without the depth buffer");
+			CHECK(host_ta_last.depth_gpu == 0, "(no depth address: %#x)", host_ta_last.depth_gpu);
+			be->ops->state(be, &s);
+			be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
+			be->ops->end(be);
+			FRAME_IS(512, 512, MBX_TA_DEPTH | MBX_TA_DEPTH_LOAD, "3D, 2D, 3D: the last 3D scene loads the first one's depth");
+
+			be->ops->begin(be, &t);
+			be->ops->clear(be, GL_COLOR_BUFFER_BIT, 0xff0000ff, 1.f, 0, 0, 512, 512);
+			be->ext_w = 8; be->ext_h = 8;
+			be->ops->state(be, &flat);
+			be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
+			be->ops->flush(be);
+			CHECK(host_ta_last.flags == MBX_TA_DISCARD, "2D, then 3D: the 2D scene without the depth buffer (%#x)",
+			      host_ta_last.flags);
+			be->ops->state(be, &s);
+			be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
+			be->ops->end(be);
+			FRAME_IS(512, 512, MBX_TA_DEPTH, "2D, then 3D: the 3D scene starts from the cleared depth (no load)");
+		}
+		s.flags &= ~(BE_DEPTH_TEST | BE_DEPTH_WRITE);
+		s.depth_func = 0;
 		t.depth_gpu = 0; t.depth_cpu = NULL;
 
 		/* a target without the record (a window), and the switch */
