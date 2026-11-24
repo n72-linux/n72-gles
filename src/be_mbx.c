@@ -652,6 +652,17 @@ static void mbx_clear(struct backend *b, uint32_t mask, uint32_t abgr, float dep
 
 	if (!b->frame_open)
 		return;
+	/*
+	 * Stream full: render what we have and clear in a new scene, as
+	 * mbx_draw does. (Without this the words below go past the end of
+	 * the stream: reachable by a scene that is never swapped, as
+	 * touchHLE's was while the movie player had the display.)
+	 */
+	if (m->nwords + 96 > m->cap && mbx_reserve(m, 96)) {
+		mbx_end_block(m);
+		m->splitting = 1;
+		b->ops->flush(b);
+	}
 	if (m->blend_scene && m->drew) {	/* back to a normal scene first */
 		mbx_end_block(m);
 		b->ops->flush(b);
