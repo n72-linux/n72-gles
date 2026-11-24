@@ -172,6 +172,7 @@ static void tl_state(struct mbx_backend *m, uint32_t fmt, const float *vp)
 	m->last_tsp = m->cur_tsp;
 	m->last_fmt = fmt;
 	m->have_state = 1;
+	m->b.state_epoch++;	/* a state block of the T&L input format: the next CPU-path draw sends its own */
 }
 
 /* one input of the vertex stream: where element 0 is, and how its words are made */

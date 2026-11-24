@@ -3130,6 +3130,44 @@ static void test_vgp(void)
 	unsetenv("N72_GLES_GUARD_PCT");
 }
 
+/*
+ * The front end gives the backend its state only when it changed or the
+ * backend forgot what it sent: a clear in the middle of a frame sends a state
+ * block of its own, so the next draw, with the same GL state, must send its
+ * state again (CPU path; the clear is not the frame's first thing).
+ */
+static void test_state_resend(void)
+{
+	static const GLfloat tri[] = { 10, 10, 60, 10, 10, 60 };
+	uint32_t i, blocks = 0;
+
+	printf("state given to the backend again\n");
+	setenv("N72_HOST_MBX", "1", 1);	/* the MBX word emitter */
+	setenv("N72_GLES_VGP", "0", 1);
+	setup(1);
+	ortho_pixels();
+	glEnableClientState(GL_VERTEX_ARRAY);
+	glVertexPointer(2, GL_FLOAT, 0, tri);
+	glColor4f(1, 0, 0, 1);
+	glDrawArrays(GL_TRIANGLES, 0, 3);
+	glFinish();
+	host_ta_log_count = 0;
+	glDrawArrays(GL_TRIANGLES, 0, 3);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glDrawArrays(GL_TRIANGLES, 0, 3);
+	glFinish();
+	for (i = 0; i < host_ta_log_count; i++)
+		if ((host_ta_log[i] & ~0x184u) == 0x10000063u)
+			blocks++;
+	/* the draw's, the clear's and the draw's again */
+	CHECK(blocks >= 3, "a draw after a clear in mid frame sends its state again (%u state blocks in %u words)", blocks,
+	      host_ta_log_count);
+	glDisableClientState(GL_VERTEX_ARRAY);
+	teardown();
+	unsetenv("N72_GLES_VGP");
+	unsetenv("N72_HOST_MBX");
+}
+
 int main(void)
 {
 	test_pixmap();
@@ -3157,6 +3195,7 @@ int main(void)
 	test_uploads_mbx();
 	test_ta_stream();
 	test_vgp();
+	test_state_resend();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures != 0;
 }

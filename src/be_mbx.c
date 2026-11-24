@@ -124,6 +124,7 @@ static void preamble(struct mbx_backend *m)
 		m->t_scene = mbx_now_us();
 	m->drew = 0;
 	m->have_state = 0;
+	m->b.state_epoch++;
 	m->block_tris = 0;
 	m->block_strip = 0;
 	m->sc_sent = 0;
@@ -186,6 +187,7 @@ static void mask_rect(struct mbx_backend *m, int enable, float x, float y, float
 	}
 	put(m, 3);
 	m->have_state = 0;	/* the mask's state block replaced ours */
+	m->b.state_epoch++;
 }
 
 
@@ -704,6 +706,7 @@ static void mbx_clear(struct backend *b, uint32_t mask, uint32_t abgr, float dep
 	}
 	put(m, 3);
 	m->have_state = 0;
+	m->b.state_epoch++;
 }
 
 /* --------------------------------------------------------------- frames */
@@ -717,6 +720,7 @@ static void mbx_begin(struct backend *b, struct be_target *t)
 	m->submitted = 0;
 	m->last_hdr = HDR_LIST;
 	m->blend_scene = 0;
+	m->b.state_epoch++;
 	m->splitting = 0;
 	preamble(m);
 }

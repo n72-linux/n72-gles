@@ -220,6 +220,12 @@ struct backend {
 	 */
 	uint32_t ext_w, ext_h;
 	int small_frames;	/* a scene that changes a corner of a texture is submitted as a frame of that corner */
+	/*
+	 * Counts the times the backend forgot the state it sent (a new scene, a
+	 * state block of its own: a mask, a clear, a T&L state): the front end
+	 * sends its state again only when this or its own state changed.
+	 */
+	uint32_t state_epoch;
 	/* statistics for demos */
 	uint32_t stat_tris, stat_words;
 	uint32_t stat_ta_us, stat_render_us;
@@ -452,6 +458,9 @@ struct gl_context {
 	/* derived backend state (rebuilt when state_dirty) */
 	struct be_state bstate;
 	int state_dirty;
+	/* bstate as last given to the backend: gen counts rebuilds; sent_epoch is the backend's state_epoch then */
+	uint32_t bstate_gen, bstate_sent_gen, bstate_sent_epoch;
+	struct backend *bstate_sent_be;
 
 	/* scratch for a draw call */
 	struct xvert *xv;

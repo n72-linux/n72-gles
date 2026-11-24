@@ -319,6 +319,7 @@ void gl_update_bstate(struct gl_context *c)
 		}
 	}
 	c->state_dirty = 0;
+	c->bstate_gen++;
 }
 
 /*

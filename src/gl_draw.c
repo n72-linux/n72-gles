@@ -981,7 +981,13 @@ static void draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 	if (c->scissor_empty)
 		return;
 	gl_state_stats(c, count);
-	c->be->ops->state(c->be, &c->bstate);
+	/* the backend holds this state already unless it or the state changed since it was sent */
+	if (c->bstate_sent_be != c->be || c->bstate_sent_gen != c->bstate_gen || c->bstate_sent_epoch != c->be->state_epoch) {
+		c->be->ops->state(c->be, &c->bstate);
+		c->bstate_sent_be = c->be;
+		c->bstate_sent_gen = c->bstate_gen;
+		c->bstate_sent_epoch = c->be->state_epoch;
+	}
 	if (dt_on)
 		dt[3] = dt_now();
 	/* hardware transform & lighting, when the backend has it and the state allows */
