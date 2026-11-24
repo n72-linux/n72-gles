@@ -909,7 +909,8 @@ static void test_ta_stream(void)
 		be->ops->state(be, &s);
 		be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
 		be->ops->end(be);
-		CHECK(host_ta_last.flags == 0x41 && host_ta_last.depth_gpu == 0x900000, "MBX_TA_DEPTH, depth address (flags %#x)", host_ta_last.flags);
+		CHECK(host_ta_last.flags == (MBX_TA_DISCARD | MBX_TA_DEPTH | MBX_TA_DEPTH_NOSTORE) &&
+		      host_ta_last.depth_gpu == 0x900000, "MBX_TA_DEPTH, depth address (flags %#x)", host_ta_last.flags);
 		i = find_word(0x22200e00, 24);	/* (after the PRN739 preamble, which uses the same ISP word) */
 		CHECK(i > 0 && host_ta_words[i + 9] == fb(1.f), "colour+depth clear with z = 1.0 (%d)", i);
 		/* ISP: src 4<<29 | dst 5<<26 | 0x2000000 blend | 0x4000 punch-through (alpha test) | 0x600000 | 1 pass << 17 | LESS<<9 */
@@ -1068,7 +1069,7 @@ static void test_ta_stream(void)
 		s.depth_func = 1;
 		SMALL_SCENE(0xff0000ff, 1, 8, 8);
 		SMALL_SCENE(0xff0000ff, 1, 8, 8);
-		FRAME_IS(16, 16, MBX_TA_DISCARD | MBX_TA_DEPTH, "depth buffer, one scene: small");
+		FRAME_IS(16, 16, MBX_TA_DISCARD | MBX_TA_DEPTH | MBX_TA_DEPTH_NOSTORE, "depth buffer, one scene: small");
 		be->ops->begin(be, &t);
 		be->ops->clear(be, GL_COLOR_BUFFER_BIT, 0xff0000ff, 1.f, 0, 0, 512, 512);
 		be->ext_w = 8; be->ext_h = 8;
@@ -1078,7 +1079,7 @@ static void test_ta_stream(void)
 		FRAME_IS(512, 512, MBX_TA_DISCARD | MBX_TA_DEPTH, "depth buffer, first scene of two: all of it");
 		be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
 		be->ops->end(be);
-		FRAME_IS(512, 512, MBX_TA_DEPTH | MBX_TA_DEPTH_LOAD, "depth buffer, second scene of two: all of it");
+		FRAME_IS(512, 512, MBX_TA_DEPTH | MBX_TA_DEPTH_LOAD | MBX_TA_DEPTH_NOSTORE, "depth buffer, second scene of two: all of it");
 		CHECK(ext.valid && ext.w == 8 && ext.h == 8, "the extent is kept all the same: %u x %u", ext.w, ext.h);
 		/*
 		 * The depth buffer only for scenes that use it: 3D, 2D on top, 3D
@@ -1105,7 +1106,7 @@ static void test_ta_stream(void)
 			be->ops->state(be, &s);
 			be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
 			be->ops->end(be);
-			FRAME_IS(512, 512, MBX_TA_DEPTH | MBX_TA_DEPTH_LOAD, "3D, 2D, 3D: the last 3D scene loads the first one's depth");
+			FRAME_IS(512, 512, MBX_TA_DEPTH | MBX_TA_DEPTH_LOAD | MBX_TA_DEPTH_NOSTORE, "3D, 2D, 3D: the last 3D scene loads the first one's depth");
 
 			be->ops->begin(be, &t);
 			be->ops->clear(be, GL_COLOR_BUFFER_BIT, 0xff0000ff, 1.f, 0, 0, 512, 512);
@@ -1118,7 +1119,7 @@ static void test_ta_stream(void)
 			be->ops->state(be, &s);
 			be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
 			be->ops->end(be);
-			FRAME_IS(512, 512, MBX_TA_DEPTH, "2D, then 3D: the 3D scene starts from the cleared depth (no load)");
+			FRAME_IS(512, 512, MBX_TA_DEPTH | MBX_TA_DEPTH_NOSTORE, "2D, then 3D: the 3D scene starts from the cleared depth (no load)");
 		}
 		s.flags &= ~(BE_DEPTH_TEST | BE_DEPTH_WRITE);
 		s.depth_func = 0;

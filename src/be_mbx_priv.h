@@ -13,7 +13,7 @@
 #include "gl_context.h"
 
 #define TA_INITIAL_WORDS	(64 * 1024)
-#define TA_MAX_WORDS		65536		/* apple-mbx refuses longer streams (MBX_TA_MAX_WORDS): the scene is split (N72_GLES_MAX_WORDS) */
+#define TA_MAX_WORDS		131072		/* apple-mbx refuses longer streams (MBX_TA_MAX_WORDS): the scene is split (N72_GLES_MAX_WORDS) */
 #define BLOCK_TRIS		32		/* triangles per list block */
 
 #define HDR_STRIP	0x48000000u

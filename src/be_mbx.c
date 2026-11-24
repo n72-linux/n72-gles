@@ -298,8 +298,6 @@ static uint32_t async_seq;	/* the job still rendering, 0: none */
 #define ASYNC_FRAMES	8
 static uint32_t async_frames[ASYNC_FRAMES];
 static unsigned async_frames_at;
-static int async_off;		/* the kernel has no MBX_TA_ASYNC */
-static int fence_off;		/* ... or no MBX_TA_FENCE */
 static uint32_t async_fenced_gpu;	/* the running job's target, fenced for the display (0: not) */
 
 /*
@@ -859,7 +857,10 @@ static int mbx_be_flush(struct backend *b)
 		fr.depth_gpu = t->depth_gpu;
 		if (m->depth_stored)
 			fr.flags |= MBX_TA_DEPTH_LOAD;
-		m->depth_stored = 1;
+		if (m->ending)
+			fr.flags |= MBX_TA_DEPTH_NOSTORE;
+		else
+			m->depth_stored = 1;
 	}
 	if (t->depth_gpu) {
 		/* N72_GLES_VGP_STATS=1: how many scenes of targets with a depth buffer went without it */
@@ -895,32 +896,10 @@ static int mbx_be_flush(struct backend *b)
 	 * back at once, and the kernel runs a synchronous frame ahead of
 	 * queued ones instead of behind a game's queue.
 	 */
-	if (m->opt_async && !async_off && !t->sync)
-		fr.flags |= MBX_TA_ASYNC | (fence_off ? 0 : MBX_TA_FENCE);
+	if (m->opt_async && !t->sync)
+		fr.flags |= MBX_TA_ASYNC | MBX_TA_FENCE;
 	t_sub = m->opt_stats || tline_on() ? mbx_now_us() : 0;
 	ret = mbx_ta_submit(m->fd, &fr);
-	if (ret && errno == EINVAL && (fr.flags & MBX_TA_FENCE)) {
-		fence_off = 1;		/* an older kernel: no fences */
-		fr.flags &= ~MBX_TA_FENCE;
-		ret = mbx_ta_submit(m->fd, &fr);
-	}
-	if (ret && errno == EINVAL && (fr.flags & MBX_TA_ASYNC)) {
-		async_off = 1;		/* ... nor asynchronous frames */
-		fr.flags &= ~MBX_TA_ASYNC;
-		ret = mbx_ta_submit(m->fd, &fr);
-	}
-	/*
-	 * Kernels before vmemdup copy the stream with kmalloc: a large scene
-	 * (order 5 for ~100 KB) can fail when memory is fragmented. Reclaim
-	 * usually frees a block within a few milliseconds; a lost scene would
-	 * be a garbage frame on a window-backed target.
-	 */
-	for (int tries = 0; ret && errno == ENOMEM && tries < 8; tries++) {
-		struct timespec ts = { 0, 2000000 };
-
-		nanosleep(&ts, NULL);
-		ret = mbx_ta_submit(m->fd, &fr);
-	}
 	if (tline.on > 0) {
 		tline.ioctl_us += mbx_now_us() - t_sub;
 		tline.ta_us += fr.ta_us;

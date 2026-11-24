@@ -6,9 +6,8 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
-#include <linux/apple-mbx.h>
 #include <drm/apple_mbx_drm.h>
-#include "mbxmem.h"
+#include <n72mbxmem.h>
 
 /*
  * The async mode per fd (a flag on each job). Slots are matched by fd
@@ -209,13 +208,4 @@ int mbx_export(int fd, uint32_t handle, int cloexec)
 	if (ioctl(fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &ph))
 		return -1;
 	return ph.fd;
-}
-
-/* (see mbxmem.h: for n72-ui trees that still name it) */
-int mbx_flip(int fd, struct mbx_flip *f)
-{
-	(void)fd;
-	(void)f;
-	errno = ENOTTY;
-	return -1;
 }
