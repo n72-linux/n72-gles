@@ -16,6 +16,7 @@ struct mbx_buf {
 	int cached;
 };
 
+#pragma GCC visibility push(hidden)
 int mbx_open(void);					/* render node fd, or -1 (message on stderr, errno set) */
 int mbx_is_drm(int fd);					/* 1: fd is the MBX render node */
 int mbx_alloc(int fd, uint32_t size, uint32_t flags, struct mbx_buf *b);	/* MBX_ALLOC_* flags */
@@ -45,5 +46,6 @@ int mbx_export(int fd, uint32_t handle, int cloexec);	/* dma-buf fd (contiguous 
  */
 struct mbx_flip;
 int mbx_flip(int fd, struct mbx_flip *f);
+#pragma GCC visibility pop
 
 #endif

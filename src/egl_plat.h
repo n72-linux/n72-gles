@@ -13,6 +13,7 @@ struct egl_display_plat {
 	uint32_t screen_w, screen_h, screen_stride;
 };
 
+#pragma GCC visibility push(hidden)
 extern int egl_plat_user_fd;	/* n72_egl_set_mbx_fd(), -1 by default */
 
 int egl_plat_open(struct egl_display_plat *p);
@@ -29,6 +30,7 @@ int egl_plat_depth_alloc(struct egl_display_plat *p, struct be_target *t);
 void egl_plat_depth_free(struct egl_display_plat *p, struct be_target *t);
 /* presentation for a window with these n72_native_window flags */
 const struct present_ops *egl_plat_present(struct egl_display_plat *p, uint32_t flags);
+#pragma GCC visibility pop
 
 static inline uint32_t depth_buffer_size(uint32_t w, uint32_t h)
 {

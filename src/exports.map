@@ -1,8 +1,8 @@
 /* Public ABI of libn72gles.so.1 (= libEGL.so.1 = libGLESv1_CM.so.1 = libgbm.so.1). */
 {
 	global:
-		gl*;
-		egl*;
+		gl[A-Z]*;
+		egl[A-Z]*;
 		n72_egl_*;
 		gbm_*;
 	local:

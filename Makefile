@@ -13,10 +13,9 @@
 #   make host       host build with the software backend: build/host/*, demos in build/host/bin
 #   make test       host unit tests (software backend + recorded TA streams)
 #
-# Cross flags follow n72-ui/build.sh. The kernel's uapi headers (apple-mbx.h,
-# drm/apple_mbx_drm.h) come from the kernel build's `make headers` output,
-# ../linux-build-alpine/usr/include (KHDR), with ../linux-s5l87xx/include/uapi
-# as a fallback (-idirafter).
+# Cross flags follow n72-ui/build.sh. The kernel's uapi header (drm/apple_mbx_drm.h)
+# comes from the kernel build's `make headers` output (KHDR), with
+# ../linux-s5l87xx/include/uapi as a fallback (-idirafter).
 
 WORK      ?= $(abspath ..)
 UAPI      ?= $(WORK)/linux-s5l87xx/include/uapi
@@ -51,11 +50,12 @@ HOSTCC    ?= cc
 # OPT: the optimisation level of the target build. LTO=1: the shared library's C files are
 # optimised together at link time (results of both on the device: pgo/README).
 OPT       ?= -O2
+DBGFLAGS   = $(if $(N72_GLES_DEBUG),-DN72_GLES_DEBUG)
 ARMFLAGS   = $(OPT) -mcpu=arm1176jzf-s -mfpu=vfpv2 -mfloat-abi=hard -ffunction-sections -fdata-sections \
-             -Wall -Wextra -Wno-unused-parameter -std=gnu11 -Iinclude -Isrc -idirafter $(KHDR) -idirafter $(UAPI)
+             -Wall -Wextra -Wno-unused-parameter -std=gnu11 -Iinclude -Isrc -idirafter $(KHDR) -idirafter $(UAPI) $(DBGFLAGS)
 # -ffp-contract=off: the ARM1176's VFPv2 has no fused multiply-add, so the host rounds as the iPod does
 HOSTFLAGS  = -O2 -g -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -std=gnu11 -Iinclude -Isrc -Ihost \
-             -idirafter $(UAPI) -DN72_HOST
+             -idirafter $(KHDR) -idirafter $(UAPI) -D__user= -DN72_HOST $(DBGFLAGS)
 
 # Profile-guided build of the shared library (see pgo/README). The ARM1176
 # has 16 KiB of instruction cache and a line fill costs it a few hundred
@@ -65,9 +65,7 @@ HOSTFLAGS  = -O2 -g -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -std=g
 #   make PGO_GEN=1 [PGO_RT=/path/libclang_rt.profile-armhf.a]   instrumented build
 #   make                                                       uses $(PGO_USE) if it is there
 # clang: PGO_USE is a .profdata file. gcc: PGO_USE is a directory of .gcda
-# files, the ones the instrumented library wrote on the device under
-# $(PGO_DIR) (same names: gcc keys them by the object's build path). The gcc
-# path is new (2026-11-22) and has not been trained on the device yet.
+# files written by an instrumented library under $(PGO_DIR).
 ifeq ($(CC_KIND),clang)
 PGO_USE   ?= pgo/n72gles.profdata
 ifdef PGO_GEN
@@ -100,11 +98,11 @@ LTO_LINK   = -flto $(OPT) $(PGO_SPLIT)
 endif
 
 GL_SRCS    = src/gl_state.c src/gl_matrix.c src/gl_light.c src/gl_array.c src/gl_draw.c src/gl_vgp.c src/gl_texture.c src/gl_fbo.c
-BE_MBX     = src/be_mbx.c src/be_mbx_tnl.c src/be_mbx_route.c src/mbxmem.c
+BE_MBX     = src/be_mbx.c src/be_mbx_tnl.c src/mbxmem.c
 BE_SW      = src/be_sw.c
 EGL_SRCS   = src/egl.c
-ARM_SRCS   = $(GL_SRCS) $(BE_MBX) $(BE_SW) $(EGL_SRCS) src/egl_plat_mbx.c src/present_flip.c src/present_kms.c src/present_mem.c src/gbm.c
-HOST_SRCS  = $(GL_SRCS) $(BE_SW) src/be_mbx.c src/be_mbx_tnl.c src/be_mbx_route.c host/mbxmem_host.c $(EGL_SRCS) src/egl_plat_host.c src/present_mem.c src/gbm.c
+ARM_SRCS   = $(GL_SRCS) $(BE_MBX) $(EGL_SRCS) src/egl_plat_mbx.c src/present_flip.c src/present_kms.c src/gbm.c
+HOST_SRCS  = $(GL_SRCS) $(BE_SW) src/be_mbx.c src/be_mbx_tnl.c host/mbxmem_host.c $(EGL_SRCS) src/egl_plat_host.c src/present_mem.c src/gbm.c
 
 DEMOS      = es1tri es1big es1cube es1gears es1pixmap es1blendz es1gbm
 ARM_ASM    = src/tex_blocks_arm.S
@@ -114,7 +112,7 @@ SOVER      = 1
 PREFIX    ?= /usr
 HOST_OBJS  = $(patsubst %.c,$(B)/host/%.o,$(HOST_SRCS))
 
-all: $(B)/libGLESv1_CM.a $(B)/libEGL.a $(B)/libn72gles.so.$(SOVER) $(addprefix $(BIN)/,$(DEMOS)) $(BIN)/es1gbm.so
+all: $(B)/libGLESv1_CM.a $(B)/libEGL.a $(B)/libn72mbxmem.a $(B)/libn72gles.so.$(SOVER) $(addprefix $(BIN)/,$(DEMOS)) $(BIN)/es1gbm.so
 
 $(B)/arm/%.o: src/%.c | $(B)/arm
 	$(CC_ARM) $(ARMFLAGS) -MMD -MP -c $< -o $@
@@ -132,6 +130,10 @@ $(B)/libGLESv1_CM.a: $(ARM_OBJS)
 $(B)/libEGL.a: $(B)/libGLESv1_CM.a
 	cp $< $@
 
+$(B)/libn72mbxmem.a: $(B)/arm/mbxmem.o
+	rm -f $@
+	$(AR_ARM) rcs $@ $^
+
 # shared: one library, two standard names (EGL and GL share the context state)
 $(B)/pic/%.o: src/%.c | $(B)/pic
 	$(CC_ARM) $(ARMFLAGS) $(PICFLAGS) $(LTOFLAGS) -fPIC -MMD -MP -c $< -o $@
@@ -144,19 +146,19 @@ $(B)/pic:
 
 $(B)/libn72gles.so.$(SOVER): $(PIC_OBJS) src/exports.map
 	$(CC_ARM) -shared -Wl,-soname,libn72gles.so.$(SOVER) -Wl,--version-script=src/exports.map \
-		-Wl,--gc-sections $(PGO_LINK) $(LTO_LINK) -o $@ $(PIC_OBJS) -lm -lpthread
+		-Wl,-Bsymbolic-functions -Wl,--gc-sections $(PGO_LINK) $(LTO_LINK) -o $@ $(PIC_OBJS) -lm -lpthread
 	cp $@ $@.syms	# unstripped, for symbolizing device profiles
 	$(STRIP_ARM) --strip-unneeded $@
 
-install: $(B)/libGLESv1_CM.a $(B)/libEGL.a $(B)/libn72gles.so.$(SOVER)
+install: $(B)/libGLESv1_CM.a $(B)/libEGL.a $(B)/libn72mbxmem.a $(B)/libn72gles.so.$(SOVER)
 	install -d $(DESTDIR)$(PREFIX)/lib/pkgconfig $(DESTDIR)$(PREFIX)/include
-	cp -R include/EGL include/GLES include/KHR include/n72egl.h include/gbm.h $(DESTDIR)$(PREFIX)/include/
+	cp -R include/EGL include/GLES include/KHR include/n72egl.h include/n72mbxmem.h include/gbm.h $(DESTDIR)$(PREFIX)/include/
 	install -m 0755 $(B)/libn72gles.so.$(SOVER) $(DESTDIR)$(PREFIX)/lib/
 	for n in libEGL libGLESv1_CM libgbm; do \
 		ln -sf libn72gles.so.$(SOVER) $(DESTDIR)$(PREFIX)/lib/$$n.so.$(SOVER); \
 		ln -sf $$n.so.$(SOVER) $(DESTDIR)$(PREFIX)/lib/$$n.so; \
 	done
-	install -m 0644 $(B)/libGLESv1_CM.a $(B)/libEGL.a $(DESTDIR)$(PREFIX)/lib/
+	install -m 0644 $(B)/libGLESv1_CM.a $(B)/libEGL.a $(B)/libn72mbxmem.a $(DESTDIR)$(PREFIX)/lib/
 	for p in egl glesv1_cm gbm; do \
 		sed 's|@PREFIX@|$(PREFIX)|' pkgconfig/$$p.pc.in > $(DESTDIR)$(PREFIX)/lib/pkgconfig/$$p.pc; \
 	done

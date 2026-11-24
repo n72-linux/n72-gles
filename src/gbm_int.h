@@ -9,6 +9,7 @@
 #define N72_GBM_MAGIC_DEV	0x4e374744
 #define N72_GBM_MAGIC_SURF	0x4e374753
 
+#pragma GCC visibility push(hidden)
 int n72_gbm_is_device(const void *p);
 int n72_gbm_is_surface(const void *p);
 int n72_gbm_gpu_fd(struct gbm_device *gbm);		/* the MBX render-node fd EGL must use */
@@ -18,5 +19,6 @@ void *n72_gbm_bo_cpu(struct gbm_bo *bo);		/* the bo's CPU mapping (the host test
 
 /* present ops over a gbm_surface: set p->priv to the gbm_surface before init */
 extern const struct present_ops present_gbm_ops;
+#pragma GCC visibility pop
 
 #endif

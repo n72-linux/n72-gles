@@ -231,8 +231,10 @@ struct backend {
 	uint32_t stat_ta_us, stat_render_us;
 };
 
+#pragma GCC visibility push(hidden)
 struct backend *be_mbx_create(int mbx_fd);
 struct backend *be_sw_create(void);
+#pragma GCC visibility pop
 
 /* ------------------------------------------------------------ textures */
 
@@ -486,6 +488,14 @@ struct xvert {
 	uint32_t oc;		/* outcode: bits 0-5 strict planes, bit 8+ guard band */
 };
 
+GL_API void GL_APIENTRY glRenderbufferWindowBackedN72(GLuint name, GLboolean on);
+
+/*
+ * Hidden: internal symbols of the shared library are not interposable,
+ * eliminating PLT stubs and GOT indirections for gl_cur and cross-TU calls.
+ */
+#pragma GCC visibility push(hidden)
+
 extern struct gl_context *gl_cur;
 
 /* gl_state.c */
@@ -499,7 +509,6 @@ void gl_set_window_target(struct gl_context *c, struct be_target *t);
 void gl_fbo_destroy_all(struct gl_context *c);
 void gl_fbo_texture_deleted(struct gl_context *c, struct gl_texture *t);
 void gl_fbo_texture_respecified(struct gl_context *c, struct gl_texture *t);	/* new storage */
-GL_API void GL_APIENTRY glRenderbufferWindowBackedN72(GLuint name, GLboolean on);
 extern unsigned gl_window_gen;		/* bumped whenever a window surface moves to a new buffer */
 void gl_fbo_window_check(struct gl_context *c);
 int gl_fbo_on_window(struct gl_context *c);
@@ -572,6 +581,8 @@ void gl_draw_flush_out(struct gl_context *c);
 /* gl_vgp.c: 1 = the draw went to the backend's transform & lighting path */
 int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 		const uint8_t *idx8, const uint16_t *idx16);
+
+#pragma GCC visibility pop
 
 /* helpers */
 static inline uint32_t pack_abgr(float r, float g, float b, float a)

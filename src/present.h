@@ -43,8 +43,10 @@ struct present_ops {
 	void (*destroy)(struct present *p);
 };
 
+#pragma GCC visibility push(hidden)
 extern const struct present_ops present_kms_ops;
 extern const struct present_ops present_copy_ops;
 extern const struct present_ops present_mem_ops;
+#pragma GCC visibility pop
 
 #endif
