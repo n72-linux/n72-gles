@@ -98,33 +98,11 @@ void gl_update_matrices(struct gl_context *c)
 	if (c->mv_dirty || c->proj_dirty) {
 		const float *p = c->proj[c->proj_sp], *m = c->mv[c->mv_sp];
 
-		if (c->proj_dirty) {
+		if (c->proj_dirty)
 			c->proj_scale_only = p[1] == 0.f && p[2] == 0.f && p[3] == 0.f && p[4] == 0.f &&
 					     p[6] == 0.f && p[7] == 0.f && p[8] == 0.f && p[9] == 0.f &&
 					     p[11] == 0.f && p[15] == 1.f;
-			/* (x 0 a 0, 0 y b 0, 0 0 c d, 0 0 e 0) by rows */
-			c->proj_frustum = p[1] == 0.f && p[2] == 0.f && p[3] == 0.f && p[4] == 0.f &&
-					  p[6] == 0.f && p[7] == 0.f && p[12] == 0.f && p[13] == 0.f && p[15] == 0.f;
-		}
-		if (c->proj_frustum && !c->proj_scale_only) {
-			/*
-			 * The products of mat4_mul without the ones by the zeros:
-			 * the same sums, so the same results. A zero's sign could
-			 * differ (-1 * 0 is -0, and mat4_mul adds the +0 of a zero
-			 * product to it): the + 0.f makes those +0 as there.
-			 */
-			float *o = c->mvp;
-			int i;
-
-			for (i = 0; i < 16; i += 4) {
-				float z = m[i + 2];
-
-				o[i] = p[0] * m[i] + p[8] * z + 0.f;
-				o[i + 1] = p[5] * m[i + 1] + p[9] * z + 0.f;
-				o[i + 2] = p[10] * z + p[14] * m[i + 3] + 0.f;
-				o[i + 3] = p[11] * z + 0.f;
-			}
-		} else if (c->proj_scale_only) {
+		if (c->proj_scale_only) {
 			float *o = c->mvp;
 			int i;
 

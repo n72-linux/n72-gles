@@ -378,7 +378,6 @@ struct gl_context {
 	int mv_dirty, proj_dirty;
 	int mv_derived_dirty;		/* mv_inv3, mv_scale and mv_identity are stale: gl_mv_derived() before reading them */
 	int proj_scale_only;		/* the projection is a scale and a translation (glOrthof): cheap products */
-	int proj_frustum;		/* or the shape glFrustumf makes: 7 products a column instead of 16 */
 	mat4 mvp;			/* derived */
 	float mv_inv3[9];		/* inverse transpose of the upper 3x3 of mv (for normals) */
 	float mv_scale;			/* for GL_RESCALE_NORMAL */
