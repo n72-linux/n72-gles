@@ -17,6 +17,8 @@
  *     -B  as -I, but all sprites in one draw
  *     -t  the texture's size (64: 64 x 64; a sprite is about 5 pixels, so a
  *         big texture is minified, without mipmaps)
+ *     -m  the texture with a mip chain (GL_GENERATE_MIPMAP) and
+ *         GL_LINEAR_MIPMAP_NEAREST: whether the GPU then fetches less
  *     -c  every sprite at the same place (the grid's first cell): what the
  *         GPU's time depends on, the triangles or where they are
  *     -P  sample the program counter every millisecond of CPU time over the
@@ -111,7 +113,7 @@ int main(int argc, char **argv)
 	static const GLshort tc[8] = { 0, 0, 1, 0, 0, 1, 1, 1 };
 	static uint32_t tex_img[64 * 64];
 	static uint8_t px[320 * 480 * 4];
-	int sprites = 650, frames = 200, warm = 20, same = 0, pre = 0, one_place = 0, tsz = 64, i, f, k;
+	int sprites = 650, frames = 200, warm = 20, same = 0, pre = 0, one_place = 0, tsz = 64, mip = 0, i, f, k;
 	static GLfloat prepos[4096 * 12];
 	static GLshort pretc[4096 * 8];
 	static GLushort preidx[4096 * 6];
@@ -124,7 +126,7 @@ int main(int argc, char **argv)
 	double cpu0 = 0, wall0 = 0;
 	uint32_t h = 2166136261u;
 
-	while ((i = getopt(argc, argv, "n:f:p:sIBct:P:")) != -1) {
+	while ((i = getopt(argc, argv, "n:f:p:sIBcmt:P:")) != -1) {
 		if (i == 'P') prof_path = optarg;
 		else if (i == 'n') sprites = atoi(optarg);
 		else if (i == 'f') frames = atoi(optarg);
@@ -133,6 +135,7 @@ int main(int argc, char **argv)
 		else if (i == 'I') pre = 1;
 		else if (i == 'B') pre = 2;
 		else if (i == 'c') one_place = 1;
+		else if (i == 'm') mip = 1;
 		else if (i == 't') tsz = atoi(optarg);
 		else return 1;
 	}
@@ -146,7 +149,9 @@ int main(int argc, char **argv)
 		tex_img[i] = (i & 8) ^ (i >> 6 & 8) ? 0xc0ffffff : 0x40406080;
 	glGenTextures(1, &tex);
 	glBindTexture(GL_TEXTURE_2D, tex);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mip ? GL_LINEAR_MIPMAP_NEAREST : GL_LINEAR);
+	if (mip)
+		glTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, GL_TRUE);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 	if (tsz < 1 || tsz > 64 || (tsz & (tsz - 1)))
 		return 1;

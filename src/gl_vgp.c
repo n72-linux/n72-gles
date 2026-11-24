@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * n72-gles: hardware transform & lighting front end (N72_GLES_VGP=1).
+ * n72-gles: hardware transform & lighting front end.
  *
  * Decides whether a draw call can go to the backend's draw_tl (the MBX's
  * vertex processor: transform, clipping, culling, directional lights, one
@@ -25,29 +25,30 @@
 #include <string.h>
 #include "gl_context.h"
 
-/*
- * N72_GLES_VGP_STATS=1: every 20000 draws and at exit, how many draws and vertices went to the
- * hardware and what kept the others on the CPU.
- */
 enum {
 	R_DRAWN, R_PRIM, R_FOG, R_CLIP_PLANE, R_SCISSOR, R_FLAT, R_VIEWPORT, R_POS_TYPE, R_TEX_PROJ, R_TEX_TYPE,
 	R_COL_TYPE, R_NRM_TYPE, R_LOCAL_LIGHT, R_SHININESS, R_BACKEND, R_COUNT
 };
+#ifdef N72_GLES_DEBUG
+/*
+ * N72_GLES_VGP_STATS=1: every 20000 draws and at exit, print draw and vertex counts
+ * routed to hardware T&L vs kept on the CPU.
+ */
 static const char *const reason_name[R_COUNT] = {
-	"hardware T&L", "points or lines", "fog", "user clip plane", "scissor (without N72_GLES_HW_SCISSOR)",
+	"hardware T&L", "points or lines", "fog", "user clip plane", "scissor (without hardware scissor)",
 	"flat shading", "viewport smaller than the target", "position array type", "projective texture coordinates",
 	"texture coordinate array type", "colour array type", "normal array type", "positional or spot light",
-	"specular with shininess 0", "backend (no room in the scene, word budget, blend mode)",
+	"specular with shininess 0", "backend (no room in the scene, blend mode)",
 };
 static struct { unsigned long draws, verts; } vgp_stat[R_COUNT];
 static int vgp_stats = -1;
 /*
  * Small hardware T&L draws (sprites: at most six vertices) and how many of them
- * could join the one before them in one draw: everything the same but the
- * matrix (backend state and texture, vertex formats and strides, unlit, the
- * same colour, the viewport). What a batch of them would save.
+ * could join the previous draw in one batch.
  */
 static unsigned long vgp_small, vgp_small_joins, vgp_small_affine;
+/* textured T&L draws, and those whose texture asks for a mipmap minification filter */
+static unsigned long vgp_textured, vgp_mip_asked;
 
 static void vgp_small_count(const struct gl_context *c, const struct be_tl *tl)
 {
@@ -92,6 +93,9 @@ static void vgp_stats_print(void)
 		fprintf(stderr, "  small T&L draws (<= 6 vertices): %lu, %lu of them could join the one before "
 			"(all the same but the matrix), %lu with an affine matrix\n", vgp_small, vgp_small_joins,
 			vgp_small_affine);
+	if (vgp_textured)
+		fprintf(stderr, "  textured T&L draws: %lu, %lu of them with a mipmap minification filter\n",
+			vgp_textured, vgp_mip_asked);
 	for (i = 0; i < R_COUNT; i++)
 		if (vgp_stat[i].draws)
 			fprintf(stderr, "  %8lu draws %9lu vertices (%5.1f%%)  %s%s\n", vgp_stat[i].draws, vgp_stat[i].verts,
@@ -114,6 +118,7 @@ static __attribute__((noinline)) int vgp_count_slow(int reason, int count, int r
 			vgp_stats_print();
 			memset(vgp_stat, 0, sizeof(vgp_stat));
 			vgp_small = vgp_small_joins = vgp_small_affine = 0;
+			vgp_textured = vgp_mip_asked = 0;
 		}
 	}
 	return ret;
@@ -123,6 +128,13 @@ static inline int vgp_count(int reason, int count, int ret)
 {
 	return vgp_stats ? vgp_count_slow(reason, count, ret) : ret;
 }
+#else
+static inline int vgp_count(int reason, int count, int ret)
+{
+	(void)reason; (void)count;
+	return ret;
+}
+#endif
 #define CPU(reason) return vgp_count(reason, count, 0)
 
 static inline int attr(struct be_tl_attr *a, struct gl_context *c, const struct gl_array *arr, int w_one)
@@ -176,9 +188,9 @@ static __attribute__((noinline)) int gl_vgp_lit(struct gl_context *c, struct be_
 		case GL_FIXED: tl->nrm.type = 11; break;
 		case GL_SHORT:
 			/*
-			 * (2 n + 1) / 65535, as MBXGLEngine does it: the scale and
-			 * the bias go into the matrix, the fourth short the input
-			 * register needs (after the three of the array) is 1.
+			 * Normalized signed 16-bit to [-1, 1] via (2 * n + 1) / 65535: the scale and
+			 * bias go into the normal matrix, and the fourth short in the input register
+			 * is padded to 1.
 			 */
 			tl->nrm.type = 8; tl->nrm.bytes = 6; tl->nrm.words = 2; tl->nrm.fill = 0x00010000;
 			s = 2.f / 65535.f; bias = 0.5f;
@@ -263,7 +275,7 @@ int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 		CPU(R_SCISSOR);
 	if (c->shade_model != GL_SMOOTH && (lit || ca->enabled))
 		CPU(R_FLAT);
-	/* the hardware clips to the target, GL to the viewport (N72_GLES_VP_SCISSOR: the scissor mask does that) */
+	/* the hardware clips to the target, GL to the viewport (viewport scissor mask handles smaller viewports) */
 	if (!gl_vp_scissor(c) && (c->vp_x > 0 || c->vp_y > 0 || c->vp_x + c->vp_w < (int)c->target->width ||
 				   c->vp_y + c->vp_h < (int)c->target->height))
 		CPU(R_VIEWPORT);
@@ -340,7 +352,16 @@ int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 	}
 	if (c->be->ops->draw_tl(c->be, tl))
 		CPU(R_BACKEND);
-	if (vgp_stats > 0)
+#ifdef N72_GLES_DEBUG
+	if (vgp_stats > 0) {
 		vgp_small_count(c, tl);
+		if (textured && c->bound[0]) {
+			GLenum f = c->bound[0]->min_filter;
+
+			vgp_textured++;
+			vgp_mip_asked += (unsigned long)(f != GL_NEAREST && f != GL_LINEAR);
+		}
+	}
+#endif
 	return vgp_count(R_DRAWN, count, 1);
 }
