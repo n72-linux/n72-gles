@@ -713,6 +713,29 @@ static void test_errors_and_gets(void)
 	glGetFloatv(GL_COLOR_CLEAR_VALUE, f);
 	CHECK(f[0] == 0 && f[3] == 0, "clear colour default");
 	CHECK(glIsEnabled(GL_DITHER), "dither on by default");
+	CHECK(!glIsEnabled(GL_VERTEX_ARRAY), "vertex array off by default");
+	glEnableClientState(GL_VERTEX_ARRAY);
+	glEnableClientState(GL_COLOR_ARRAY);
+	glEnableClientState(GL_NORMAL_ARRAY);
+	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+	CHECK(glIsEnabled(GL_VERTEX_ARRAY) && glIsEnabled(GL_COLOR_ARRAY) &&
+	      glIsEnabled(GL_NORMAL_ARRAY) && glIsEnabled(GL_TEXTURE_COORD_ARRAY),
+	      "glIsEnabled reflects enabled client arrays");
+	glClientActiveTexture(GL_TEXTURE1);
+	CHECK(!glIsEnabled(GL_TEXTURE_COORD_ARRAY), "texcoord array on unit 1 off by default");
+	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+	CHECK(glIsEnabled(GL_TEXTURE_COORD_ARRAY), "glIsEnabled reflects unit 1 texcoord array");
+	glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+	glClientActiveTexture(GL_TEXTURE0);
+	glDisableClientState(GL_VERTEX_ARRAY);
+	glDisableClientState(GL_COLOR_ARRAY);
+	glDisableClientState(GL_NORMAL_ARRAY);
+	glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+	CHECK(!glIsEnabled(GL_VERTEX_ARRAY) && !glIsEnabled(GL_TEXTURE_COORD_ARRAY),
+	      "glIsEnabled reflects disabled client arrays");
+	CHECK(glGetError() == GL_NO_ERROR, "no error before invalid glEnable");
+	glEnable(GL_VERTEX_ARRAY);
+	CHECK(glGetError() == GL_INVALID_ENUM, "glEnable rejects client array");
 	CHECK(!strcmp((const char *)glGetString(GL_VERSION), "OpenGL ES-CM 1.1"), "version string");
 	glGetIntegerv(GL_IMPLEMENTATION_COLOR_READ_FORMAT_OES, i);
 	CHECK(i[0] == GL_RGBA, "read format");

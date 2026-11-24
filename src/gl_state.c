@@ -484,11 +484,21 @@ GL_API void GL_APIENTRY glDisable(GLenum cap) { set_enable(cap, GL_FALSE); }
 
 GL_API GLboolean GL_APIENTRY glIsEnabled(GLenum cap)
 {
-	GLboolean *p = enable_slot(gl_cur, cap);
+	struct gl_context *c = gl_cur;
+	GLboolean *p;
 
-	if (!p)
-		GL_ERR_RET(GL_INVALID_ENUM, GL_FALSE);
-	return *p;
+	switch (cap) {
+	case GL_VERTEX_ARRAY: return c->va_vertex.enabled;
+	case GL_NORMAL_ARRAY: return c->va_normal.enabled;
+	case GL_COLOR_ARRAY: return c->va_color.enabled;
+	case GL_TEXTURE_COORD_ARRAY: return c->va_tex[c->client_active_texture - GL_TEXTURE0].enabled;
+	case GL_POINT_SIZE_ARRAY_OES: return c->va_pointsize.enabled;
+	default:
+		p = enable_slot(c, cap);
+		if (!p)
+			GL_ERR_RET(GL_INVALID_ENUM, GL_FALSE);
+		return *p;
+	}
 }
 
 /* -------------------------------------------------------- raster state */
