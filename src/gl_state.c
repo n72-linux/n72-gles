@@ -387,6 +387,16 @@ void gl_state_stats(struct gl_context *c, int count)
 
 static GLboolean *enable_slot(struct gl_context *c, GLenum cap)
 {
+	/*
+	 * Texturing and blending first, what 2D drawing switches around its
+	 * sprites (glEnable/glDisable were 4 % of the driver's time in Galaxy on
+	 * Fire's menu, 2026-11-24); the switch below is a chain of compares over
+	 * sparse enums.
+	 */
+	if (cap == GL_TEXTURE_2D)
+		return &c->en_tex[c->active_texture - GL_TEXTURE0];
+	if (cap == GL_BLEND)
+		return &c->en_blend;
 	switch (cap) {
 	case GL_LIGHTING: return &c->en_lighting;
 	case GL_CULL_FACE: return &c->en_cull;

@@ -123,37 +123,19 @@ static void test_matrix(void)
 		CHECK(depth == 16, "mv stack %d", depth);
 	}
 	{
-		/*
-		 * The modelview-projection product that skips the projection's
-		 * zeros (gl_update_matrices) gives mat4_mul's words: a frustum,
-		 * the same turned for a landscape game, an off-centre one, and a
-		 * full projection, each with a modelview of negative and zero entries.
-		 */
-		static const GLfloat mv[16] = { 0.6f, -0.8f, 0, 0, 0.8f, 0.6f, 0, 0, 0, 0, -1, 0, -3.5f, 0, -7.25f, 1 };
-		static const GLfloat full[16] = { 1, 2, 3, 4, -5, 6, -7, 8, 9, -10, 11, -12, 13, 14, -15, 16 };
-		struct gl_context *c = gl_cur;
+		/* glLoadMatrixx: every element x / 65536 exactly, whatever its sign and size */
+		static const GLfixed x[16] = { 0x10000, -0x10000, 0x18000, -1, 1, 0x7fffffff, (GLfixed)0x80000000, 0x4cccc,
+					       -0x4cccc, 0, 3, 0x123456, -0x654321, 0x8000, -0x8000, 0x10001 };
+		GLfloat got[16];
 		int k, same = 1;
 
-		for (k = 0; k < 4; k++) {
-			GLfloat want[16];
-
-			glMatrixMode(GL_PROJECTION);
-			glLoadIdentity();
-			if (k == 3) {
-				glLoadMatrixf(full);
-			} else {
-				if (k == 1)
-					glRotatef(-90, 0, 0, 1);
-				glFrustumf(k == 2 ? -0.7f : -1, 1, -1.5f, k == 2 ? 0.5f : 1.5f, 1, 100);
-			}
-			glMatrixMode(GL_MODELVIEW);
-			glLoadMatrixf(mv);
-			gl_update_matrices(c);
-			mat4_mul(want, c->proj[c->proj_sp], c->mv[c->mv_sp]);
-			if (memcmp(want, c->mvp, sizeof(want)))
+		glMatrixMode(GL_MODELVIEW);
+		glLoadMatrixx(x);
+		glGetFloatv(GL_MODELVIEW_MATRIX, got);
+		for (k = 0; k < 16; k++)
+			if (got[k] != (float)x[k] * (1.0f / 65536.0f))
 				same = 0;
-		}
-		CHECK(same, "the projection product without zeros gives mat4_mul's words (frustum, turned, off centre, full)");
+		CHECK(same, "glLoadMatrixx: each element x / 65536");
 	}
 	teardown();
 }

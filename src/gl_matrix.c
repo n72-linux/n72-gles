@@ -17,16 +17,26 @@ int mat4_is_identity(const mat4 m)
 	return !memcmp(m, id, sizeof(mat4));
 }
 
-/* out = a * b (column major: out[col][row]) */
+/*
+ * out = a * b (column major: out[col][row]). A column's four results are
+ * made side by side: the ARM1176's VFP takes a multiply-add a cycle but has
+ * its result eight later, and one element after the other (each a chain of
+ * four) left it waiting. The same products and sums, in the same order.
+ */
 void mat4_mul(mat4 out, const mat4 a, const mat4 b)
 {
 	mat4 t;
-	int i, j;
+	int i;
 
-	for (i = 0; i < 4; i++)		/* column of b */
-		for (j = 0; j < 4; j++)	/* row */
-			t[i * 4 + j] = a[j] * b[i * 4] + a[4 + j] * b[i * 4 + 1] +
-				       a[8 + j] * b[i * 4 + 2] + a[12 + j] * b[i * 4 + 3];
+	for (i = 0; i < 16; i += 4) {	/* column of b */
+		float b0 = b[i], b1 = b[i + 1], b2 = b[i + 2], b3 = b[i + 3];
+		float o0 = a[0] * b0, o1 = a[1] * b0, o2 = a[2] * b0, o3 = a[3] * b0;
+
+		o0 += a[4] * b1; o1 += a[5] * b1; o2 += a[6] * b1; o3 += a[7] * b1;
+		o0 += a[8] * b2; o1 += a[9] * b2; o2 += a[10] * b2; o3 += a[11] * b2;
+		o0 += a[12] * b3; o1 += a[13] * b3; o2 += a[14] * b3; o3 += a[15] * b3;
+		t[i] = o0; t[i + 1] = o1; t[i + 2] = o2; t[i + 3] = o3;
+	}
 	memcpy(out, t, sizeof(t));
 }
 
@@ -307,8 +317,14 @@ GL_API void GL_APIENTRY glLoadMatrixx(const GLfixed *m)
 	float *f = cur_matrix(gl_cur);	/* (straight in: games load one a draw) */
 	int i;
 
-	for (i = 0; i < 16; i++)
-		f[i] = X_TO_F(m[i]);
+	for (i = 0; i < 16; i += 4) {	/* four at a time: the conversions overlap (see mat4_mul) */
+		float f0 = (float)m[i], f1 = (float)m[i + 1], f2 = (float)m[i + 2], f3 = (float)m[i + 3];
+
+		f[i] = f0 * (1.0f / 65536.0f);
+		f[i + 1] = f1 * (1.0f / 65536.0f);
+		f[i + 2] = f2 * (1.0f / 65536.0f);
+		f[i + 3] = f3 * (1.0f / 65536.0f);
+	}
 }
 
 GL_API void GL_APIENTRY glMultMatrixx(const GLfixed *m)
