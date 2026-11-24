@@ -897,6 +897,310 @@ static int fast_tris(struct draw_env *e, GLint first, GLsizei count, const uint8
 	return 1;
 }
 
+static int sp_elem_bytes(GLenum type)
+{
+	switch (type) {
+	case GL_FLOAT:
+	case GL_FIXED: return 4;
+	case GL_SHORT: return 2;
+	case GL_BYTE: return 1;
+	default: return 0;
+	}
+}
+
+static inline void sp_fetch_pos(const uint8_t *p, GLenum type, int sz, float *x, float *y, float *z)
+{
+	switch (type) {
+	case GL_FLOAT: {
+		const float *f = (const float *)p;
+
+		*x = f[0]; *y = f[1]; *z = sz == 3 ? f[2] : 0.f;
+		break;
+	}
+	case GL_FIXED: {
+		const int32_t *v = (const int32_t *)p;
+
+		*x = X_TO_F(v[0]); *y = X_TO_F(v[1]); *z = sz == 3 ? X_TO_F(v[2]) : 0.f;
+		break;
+	}
+	case GL_SHORT: {
+		const int16_t *v = (const int16_t *)p;
+
+		*x = (float)v[0]; *y = (float)v[1]; *z = sz == 3 ? (float)v[2] : 0.f;
+		break;
+	}
+	default: {
+		const int8_t *v = (const int8_t *)p;
+
+		*x = (float)v[0]; *y = (float)v[1]; *z = sz == 3 ? (float)v[2] : 0.f;
+		break;
+	}
+	}
+}
+
+static inline void sp_fetch_uv(const uint8_t *p, GLenum type, float *u, float *v)
+{
+	switch (type) {
+	case GL_FLOAT: {
+		const float *f = (const float *)p;
+
+		*u = f[0]; *v = f[1];
+		break;
+	}
+	case GL_FIXED: {
+		const int32_t *x = (const int32_t *)p;
+
+		*u = X_TO_F(x[0]); *v = X_TO_F(x[1]);
+		break;
+	}
+	case GL_SHORT: {
+		const int16_t *s = (const int16_t *)p;
+
+		*u = (float)s[0]; *v = (float)s[1];
+		break;
+	}
+	default: {
+		const int8_t *b = (const int8_t *)p;
+
+		*u = (float)b[0]; *v = (float)b[1];
+		break;
+	}
+	}
+}
+
+static inline int sp_same_vert(int a, int b, const uint8_t *vp, int vstride, int vbytes,
+				const uint8_t *tp, int tstride, int tbytes,
+				const uint8_t *cp, int cstride)
+{
+	if (memcmp(vp + (size_t)a * vstride, vp + (size_t)b * vstride, (size_t)vbytes))
+		return 0;
+	if (tp && memcmp(tp + (size_t)a * tstride, tp + (size_t)b * tstride, (size_t)tbytes))
+		return 0;
+	if (cp && memcmp(cp + (size_t)a * cstride, cp + (size_t)b * cstride, 4))
+		return 0;
+	return 1;
+}
+
+uint32_t gl_sprite_draws;
+#ifdef N72_HOST
+int n72_host_no_sprites;
+#endif
+
+/*
+ * Lean affine quad/sprite batcher: avoids division (requires w == 1) and
+ * emits directly to backend->ops->draw_quad so consecutive same-state quads
+ * pack into one MBX HDR_STRIP block (29 words per quad).
+ */
+static int sprite_quad(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
+		       const uint8_t *idx8, const uint16_t *idx16)
+{
+	const struct gl_array *va = &c->va_vertex, *ta = &c->va_tex[0], *ca = &c->va_color;
+	const float *m = c->mvp, *tm = NULL;
+	const uint8_t *vp, *tp = NULL, *cp = NULL;
+	int textured = (c->bstate.flags & BE_TEXTURE) != 0;
+	int tex_affine = 0, vp_full, sc_full, vbytes, tbytes = 0;
+	float lim, us = 1.f, vs = 1.f, tu = 0.f, tv = 0.f;
+	uint32_t abgr = 0;
+	int sv[4], k;
+	struct be_vertex q[4];
+
+#ifdef N72_HOST
+	if (n72_host_no_sprites)
+		return 0;
+#endif
+	if (!c->be->ops->draw_quad || !c->target || c->en_lighting || c->en_fog || c->en_clip[0] ||
+	    m[3] != 0.f || m[7] != 0.f || m[11] != 0.f || m[15] != 1.f ||
+	    (va->size != 2 && va->size != 3) || !(vbytes = sp_elem_bytes(va->type)))
+		return 0;
+	sc_full = c->sc_x <= 0 && c->sc_y <= 0 &&
+		  c->sc_x + c->sc_w >= (int)c->target->width &&
+		  c->sc_y + c->sc_h >= (int)c->target->height;
+	if (c->en_scissor && !sc_full && !(c->be->ops->draw_tl && c->bstate.scissor_w > 0))
+		return 0;
+	vp_full = c->vp_x <= 0 && c->vp_y <= 0 &&
+		  c->vp_x + c->vp_w >= (int)c->target->width &&
+		  c->vp_y + c->vp_h >= (int)c->target->height;
+	lim = vp_full ? c->guard_band : 1.f;
+	if (ca->enabled) {
+		if (ca->type != GL_UNSIGNED_BYTE || ca->size != 4 || c->shade_model != GL_SMOOTH)
+			return 0;
+		cp = gl_array_ptr(c, ca);
+		if (!cp)
+			return 0;
+	} else {
+		abgr = pack_abgr(c->color[0], c->color[1], c->color[2], c->color[3]);
+	}
+	if (textured) {
+		us = c->bound[0]->u_scale;
+		vs = c->bound[0]->v_scale;
+		if (!c->tex_identity[0]) {
+			tm = c->tex[0][c->tex_sp[0]];
+			if (tm[3] != 0.f || tm[7] != 0.f || tm[11] != 0.f || tm[15] != 1.f)
+				return 0;
+			tex_affine = 1;
+		}
+		if (ta->enabled) {
+			int eb = sp_elem_bytes(ta->type);
+
+			if (ta->size != 2 || !eb)
+				return 0;
+			tbytes = 2 * eb;
+			tp = gl_array_ptr(c, ta);
+			if (!tp)
+				return 0;
+		} else {
+			if (c->texcoord[0][3] != 1.f)
+				return 0;
+			if (tex_affine) {
+				float s = c->texcoord[0][0], t = c->texcoord[0][1], r = c->texcoord[0][2];
+
+				tu = (tm[0] * s + tm[4] * t + tm[8] * r + tm[12]) * us;
+				tv = (tm[1] * s + tm[5] * t + tm[9] * r + tm[13]) * vs;
+			} else {
+				tu = c->texcoord[0][0] * us;
+				tv = c->texcoord[0][1] * vs;
+			}
+		}
+	}
+	vp = gl_array_ptr(c, va);
+	if (!vp)
+		return 0;
+	vbytes *= va->size;
+
+	if (mode == GL_TRIANGLE_STRIP) {
+		for (k = 0; k < 4; k++)
+			sv[k] = idx8 ? idx8[k] : idx16 ? idx16[k] : first + k;
+	} else if (mode == GL_TRIANGLE_FAN) {
+		int i0 = idx8 ? idx8[0] : idx16 ? idx16[0] : first;
+
+		sv[0] = idx8 ? idx8[1] : idx16 ? idx16[1] : first + 1;
+		sv[1] = idx8 ? idx8[2] : idx16 ? idx16[2] : first + 2;
+		sv[2] = i0;
+		sv[3] = idx8 ? idx8[3] : idx16 ? idx16[3] : first + 3;
+	} else if (idx8 || idx16) {
+		const int a[3] = {
+			idx8 ? idx8[0] : idx16[0],
+			idx8 ? idx8[1] : idx16[1],
+			idx8 ? idx8[2] : idx16[2],
+		};
+		const int b[3] = {
+			idx8 ? idx8[3] : idx16[3],
+			idx8 ? idx8[4] : idx16[4],
+			idx8 ? idx8[5] : idx16[5],
+		};
+		int p, q, matched = 0;
+
+		for (p = 0; p < 3 && !matched; p++) {
+			int u = a[p], v = a[(p + 1) % 3], w = a[(p + 2) % 3];
+
+			for (q = 0; q < 3; q++) {
+				if ((b[q] == v && b[(q + 1) % 3] == u) ||
+				    (!c->en_cull && b[q] == u && b[(q + 1) % 3] == v)) {
+					sv[0] = w;
+					sv[1] = u;
+					sv[2] = v;
+					sv[3] = b[(q + 2) % 3];
+					matched = 1;
+					break;
+				}
+			}
+		}
+		if (!matched)
+			return 0;
+	} else {
+		uint8_t eq[3][3];
+		int p, q, matched = 0;
+
+		for (p = 0; p < 3; p++)
+			for (q = 0; q < 3; q++)
+				eq[p][q] = (uint8_t)sp_same_vert(first + p, first + 3 + q,
+								 vp, va->real_stride, vbytes,
+								 tp, ta->real_stride, tbytes,
+								 cp, ca->real_stride);
+		for (p = 0; p < 3 && !matched; p++) {
+			int p1 = (p + 1) % 3, p2 = (p + 2) % 3;
+
+			for (q = 0; q < 3; q++) {
+				int q1 = (q + 1) % 3, q2 = (q + 2) % 3;
+
+				if ((eq[p1][q] && eq[p][q1]) || (!c->en_cull && eq[p][q] && eq[p1][q1])) {
+					sv[0] = first + p2;
+					sv[1] = first + p;
+					sv[2] = first + p1;
+					sv[3] = first + 3 + q2;
+					matched = 1;
+					break;
+				}
+			}
+		}
+		if (!matched)
+			return 0;
+	}
+
+	for (k = 0; k < 4; k++) {
+		int idx = sv[k];
+		float x, y, z, cx, cy, cz, wz;
+
+		sp_fetch_pos(vp + (size_t)idx * va->real_stride, va->type, va->size, &x, &y, &z);
+		cx = m[0] * x + m[4] * y + m[8] * z + m[12];
+		cy = m[1] * x + m[5] * y + m[9] * z + m[13];
+		cz = m[2] * x + m[6] * y + m[10] * z + m[14];
+		if (cx < -lim || cx > lim || cy < -lim || cy > lim || cz < -1.f || cz > 1.f)
+			return 0;
+		wz = c->vp_oz + c->vp_sz * cz;
+		q[k].x = c->vp_ox + c->vp_sx * cx;
+		q[k].y = c->vp_oy + c->vp_sy * cy;
+		q[k].z = wz < 0.f ? 0.f : wz > 1.f ? 1.f : wz;
+		if (cp) {
+			const uint8_t *col = cp + (size_t)idx * ca->real_stride;
+
+			q[k].abgr = (uint32_t)col[0] | (uint32_t)col[1] << 8 |
+				    (uint32_t)col[2] << 16 | (uint32_t)col[3] << 24;
+		} else {
+			q[k].abgr = abgr;
+		}
+		if (tp) {
+			float s, t;
+
+			sp_fetch_uv(tp + (size_t)idx * ta->real_stride, ta->type, &s, &t);
+			if (tex_affine) {
+				q[k].u = (tm[0] * s + tm[4] * t + tm[12]) * us;
+				q[k].v = (tm[1] * s + tm[5] * t + tm[13]) * vs;
+			} else {
+				q[k].u = s * us;
+				q[k].v = t * vs;
+			}
+		} else {
+			q[k].u = tu;
+			q[k].v = tv;
+		}
+	}
+
+	if (c->en_cull) {
+		struct draw_env ce;
+		int c0, c1;
+
+		if (c->cull_face == GL_FRONT_AND_BACK) {
+			gl_sprite_draws++;
+			return 1;
+		}
+		ce.cull = (int)c->cull_face;
+		ce.front_ccw = (c->front_face == GL_CCW) != c->target->y_up;
+		c0 = cull_test(&ce, tri_area(&q[0], &q[1], &q[2]));
+		c1 = cull_test(&ce, tri_area(&q[2], &q[1], &q[3]));
+		if (c0 && c1) {
+			gl_sprite_draws++;
+			return 1;
+		}
+		if (c0 != c1)
+			return 0;
+	}
+
+	c->be->ops->draw_quad(c->be, q);
+	gl_sprite_draws++;
+	return 1;
+}
+
 /*
  * A client array pointer in the first page cannot be real memory: it is a
  * buffer-object offset whose buffer went missing, or a pointer that was never
@@ -1113,6 +1417,12 @@ static void draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 	}
 	if (dt_on)
 		dt[3] = dt_now();
+	/* lean affine quad/sprite batcher: packs same-state sprites directly into HDR_STRIP blocks */
+	if (((mode == GL_TRIANGLES && count == 6) ||
+	     ((mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN) && count == 4)) &&
+	    c->mvp[15] == 1.f && c->mvp[11] == 0.f && c->mvp[3] == 0.f && c->mvp[7] == 0.f &&
+	    sprite_quad(c, mode, first, count, idx8, idx16))
+		return;
 	/* hardware transform & lighting, when the backend has it and the state allows */
 	if (gl_vgp_draw(c, mode, first, count, idx8, idx16)) {
 		if (dt_on)

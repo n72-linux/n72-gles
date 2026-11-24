@@ -194,6 +194,7 @@ struct be_ops {
 		      int x, int y, int w, int h);	/* rect in target pixels, y down */
 	void (*state)(struct backend *, const struct be_state *);
 	void (*draw)(struct backend *, enum be_prim, const struct be_vertex *, int n, float size);
+	void (*draw_quad)(struct backend *, const struct be_vertex q[4]);
 	int (*flush)(struct backend *);		/* submit what is pending; the target stays bound */
 	int (*finish)(struct backend *);	/* flush and wait */
 	void (*end)(struct backend *);		/* finish + unbind */
@@ -616,6 +617,10 @@ void gl_buffers_destroy_all(struct gl_context *c);
 
 /* gl_draw.c */
 void gl_draw_flush_out(struct gl_context *c);
+extern uint32_t gl_sprite_draws;
+#ifdef N72_HOST
+extern int n72_host_no_sprites;
+#endif
 
 /* gl_vgp.c: 1 = the draw went to the backend's transform & lighting path */
 int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,

@@ -3509,6 +3509,261 @@ static void test_pvrtc(void)
 	unsetenv("N72_HOST_MBX");
 }
 
+/*
+ * Lean affine sprite_quad batcher: compare TA stream triangles & be_sw pixels
+ * against n72_host_no_sprites = 1, and verify consecutive same-state quads
+ * pack into one HDR_STRIP block with `2` separators.
+ */
+static uint32_t sp_sw_hash(void (*scene)(void))
+{
+	uint32_t h = 2166136261u;
+	int y, x;
+
+	setup(1);
+	glClearColor(0.1f, 0.2f, 0.3f, 1.f);
+	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+	scene();
+	glFinish();
+	for (y = 0; y < H; y++) {
+		for (x = 0; x < W; x++) {
+			uint32_t p = pixel(x, y);
+
+			h ^= p;
+			h *= 16777619u;
+		}
+	}
+	teardown();
+	return h;
+}
+
+static void sp_scene_modes(void)
+{
+	static const GLshort p_idx0[8] = { -12, -12, 12, -12, -12, 12, 12, 12 };
+	static const GLshort p_gof_s[8] = { -12, -12, -12, 12, 12, 12, 12, -12 };
+	static const GLshort uv_s[8] = { 0, 0, 1, 0, 0, 1, 1, 1 };
+	static const GLushort idx_020[6] = { 0, 1, 2, 0, 2, 3 };
+	static const GLushort idx_213[6] = { 0, 1, 2, 2, 1, 3 };
+	static const GLushort idx_gof[6] = { 0, 2, 1, 0, 3, 2 };
+	static const GLfixed p_fix[8] = { -0x80000, -0x80000, 0x80000, -0x80000, -0x80000, 0x80000, 0x80000, 0x80000 };
+	static const GLubyte col4[16] = { 255, 40, 40, 255, 40, 255, 40, 220, 40, 40, 255, 180, 240, 240, 40, 255 };
+	static const GLfloat p_nonidx[12] = { -6.f, -6.f, 6.f, -6.f, -6.f, 6.f, -6.f, 6.f, 6.f, -6.f, 6.f, 6.f };
+	static const GLfloat uv_nonidx[12] = { 0, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 1 };
+	static const GLfloat p_strip[8] = { -5.f, -5.f, 5.f, -5.f, -5.f, 5.f, 5.f, 5.f };
+	static const GLfloat p_fan[8] = { -5.f, -5.f, 5.f, -5.f, 5.f, 5.f, -5.f, 5.f };
+	static const GLubyte tex[16] = {
+		255, 255, 255, 255,  255, 128,  64, 255,
+		 64, 192, 255, 255,  180, 255, 120, 255,
+	};
+	GLuint tid;
+
+	glMatrixMode(GL_PROJECTION);
+	glOrthof(-32, 32, -32, 32, -10, 10);
+	glMatrixMode(GL_MODELVIEW);
+	glGenTextures(1, &tid);
+	glBindTexture(GL_TEXTURE_2D, tid);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, tex);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glEnable(GL_TEXTURE_2D);
+	glEnable(GL_BLEND);
+	glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+	glEnableClientState(GL_VERTEX_ARRAY);
+	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+
+	/* indexed GL_TRIANGLES {0,1,2,0,2,3} with shorts */
+	glLoadIdentity();
+	glTranslatef(-16.f, 16.f, 0.f);
+	glColor4f(1.f, 0.8f, 0.6f, 0.9f);
+	glVertexPointer(2, GL_SHORT, 0, p_idx0);
+	glTexCoordPointer(2, GL_SHORT, 0, uv_s);
+	glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, idx_020);
+
+	/* indexed GL_TRIANGLES {0,1,2,2,1,3} with fixed + ubyte color array + affine tex matrix */
+	glLoadIdentity();
+	glTranslatef(16.f, 16.f, 0.f);
+	glMatrixMode(GL_TEXTURE);
+	glScalef(0.5f, 0.5f, 1.f);
+	glTranslatef(0.25f, 0.25f, 0.f);
+	glMatrixMode(GL_MODELVIEW);
+	glEnableClientState(GL_COLOR_ARRAY);
+	glColorPointer(4, GL_UNSIGNED_BYTE, 0, col4);
+	glVertexPointer(2, GL_FIXED, 0, p_fix);
+	glTexCoordPointer(2, GL_SHORT, 0, uv_s);
+	glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, idx_213);
+	glDisableClientState(GL_COLOR_ARRAY);
+	glMatrixMode(GL_TEXTURE);
+	glLoadIdentity();
+	glMatrixMode(GL_MODELVIEW);
+
+	/* non-indexed 6-vert GL_TRIANGLES */
+	glLoadIdentity();
+	glTranslatef(-16.f, -14.f, 0.f);
+	glColor4f(0.4f, 0.9f, 1.f, 0.8f);
+	glVertexPointer(2, GL_FLOAT, 0, p_nonidx);
+	glTexCoordPointer(2, GL_FLOAT, 0, uv_nonidx);
+	glDrawArrays(GL_TRIANGLES, 0, 6);
+
+	/* GL_TRIANGLE_STRIP (4 verts) */
+	glLoadIdentity();
+	glTranslatef(0.f, -14.f, 0.f);
+	glVertexPointer(2, GL_FLOAT, 0, p_strip);
+	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+	/* GL_TRIANGLE_FAN (4 verts) */
+	glLoadIdentity();
+	glTranslatef(18.f, -14.f, 0.f);
+	glVertexPointer(2, GL_FLOAT, 0, p_fan);
+	glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+
+	/* indexed GL_TRIANGLES {0,2,1,0,3,2} (GoF layout) with backface culling */
+	glLoadIdentity();
+	glTranslatef(0.f, 16.f, 0.f);
+	glColor4f(0.9f, 0.7f, 1.f, 0.9f);
+	glVertexPointer(2, GL_SHORT, 0, p_gof_s);
+	glTexCoordPointer(2, GL_SHORT, 0, uv_s);
+	glEnable(GL_CULL_FACE);
+	glCullFace(GL_BACK);
+	glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, idx_gof);
+	glDisable(GL_CULL_FACE);
+
+	/* GL_CULL_FACE back-face culled quad */
+	glVertexPointer(2, GL_FLOAT, 0, p_strip);
+	glEnable(GL_CULL_FACE);
+	glCullFace(GL_FRONT);
+	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+	glDisable(GL_CULL_FACE);
+
+	glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+	glDisableClientState(GL_VERTEX_ARRAY);
+	glDisable(GL_BLEND);
+	glDisable(GL_TEXTURE_2D);
+	glDeleteTextures(1, &tid);
+}
+
+static void sp_scene_batch(void)
+{
+	static const GLfloat pos[8] = { -4.f, -4.f, 4.f, -4.f, -4.f, 4.f, 4.f, 4.f };
+	static const GLfloat uv[8] = { 0, 0, 1, 0, 0, 1, 1, 1 };
+	static const GLushort idx[6] = { 0, 1, 2, 0, 2, 3 };
+	int i;
+
+	glMatrixMode(GL_PROJECTION);
+	glOrthof(-32, 32, -32, 32, -10, 10);
+	glMatrixMode(GL_MODELVIEW);
+	glEnableClientState(GL_VERTEX_ARRAY);
+	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+	glVertexPointer(2, GL_FLOAT, 0, pos);
+	glTexCoordPointer(2, GL_FLOAT, 0, uv);
+	glColor4f(1.f, 0.5f, 0.25f, 1.f);
+	for (i = 0; i < 6; i++) {
+		glLoadIdentity();
+		glTranslatef(-20.f + (float)i * 8.f, 0.f, 0.f);
+		glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, idx);
+	}
+	glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+	glDisableClientState(GL_VERTEX_ARRAY);
+}
+
+static void sp_scene_declined(void)
+{
+	static const GLfloat q[12] = { -0.5f, -0.5f, 0.f, 0.5f, -0.5f, 0.f, -0.5f, 0.5f, 0.f, 0.5f, 0.5f, 0.f };
+	static const GLfloat past_gb[12] = { -10.f, -10.f, 0.f, 10.f, -10.f, 0.f, -10.f, 10.f, 0.f, 10.f, 10.f, 0.f };
+	static const GLfloat zclip[12] = { -0.2f, -0.2f, -1.5f, 0.2f, -0.2f, 0.f, -0.2f, 0.2f, 0.f, 0.2f, 0.2f, 0.f };
+	static const GLushort idx[6] = { 0, 1, 2, 2, 1, 3 };
+
+	/* perspective (non-affine MVP) */
+	glMatrixMode(GL_PROJECTION);
+	glLoadIdentity();
+	glFrustumf(-0.5f, 0.5f, -0.5f, 0.5f, 1.f, 50.f);
+	glMatrixMode(GL_MODELVIEW);
+	glLoadIdentity();
+	glTranslatef(0.f, 0.f, -3.f);
+	glEnableClientState(GL_VERTEX_ARRAY);
+	glVertexPointer(3, GL_FLOAT, 0, q);
+	glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, idx);
+
+	/* ortho, past guard band and z-clipped */
+	glMatrixMode(GL_PROJECTION);
+	glLoadIdentity();
+	glOrthof(-1, 1, -1, 1, -1, 1);
+	glMatrixMode(GL_MODELVIEW);
+	glLoadIdentity();
+	glVertexPointer(3, GL_FLOAT, 0, past_gb);
+	glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, idx);
+	glVertexPointer(3, GL_FLOAT, 0, zclip);
+	glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, idx);
+	glDisableClientState(GL_VERTEX_ARRAY);
+}
+
+static void test_sprites(void)
+{
+	struct ta_scene sw_s, sp_s;
+	uint32_t h_on, h_off, sp0, sp_words = 0, vgp_words = 0;
+	int i, strip_seps = 0;
+
+	printf("sprites (sprite_quad)\n");
+	/* 1. Pixel identity on be_sw across all quad modes & vertex/tex matrix paths */
+	n72_host_no_sprites = 1;
+	h_off = sp_sw_hash(sp_scene_modes);
+	n72_host_no_sprites = 0;
+	sp0 = gl_sprite_draws;
+	h_on = sp_sw_hash(sp_scene_modes);
+	CHECK(h_on == h_off, "sprite_quad pixel hash matches reference (%08x vs %08x)", h_on, h_off);
+	CHECK(gl_sprite_draws - sp0 == 7, "all 7 sprite quads hit sprite_quad (%u)", gl_sprite_draws - sp0);
+
+	/* 2. TA stream equivalence & strip-block packing */
+	setenv("N72_HOST_MBX", "1", 1);
+	setenv("N72_GLES_VGP", "1", 1);
+
+	n72_host_no_sprites = 1;
+	setup(1);
+	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+	host_ta_log_count = 0;
+	sp_scene_batch();
+	glFinish();
+	ta_walk(&sw_s);
+	vgp_words = host_ta_log_count;
+	teardown();
+
+	n72_host_no_sprites = 0;
+	sp0 = gl_sprite_draws;
+	setup(1);
+	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+	host_ta_log_count = 0;
+	sp_scene_batch();
+	glFinish();
+	ta_walk(&sp_s);
+	sp_words = host_ta_log_count;
+	for (i = 0; i < (int)host_ta_log_count; i++)
+		if (host_ta_log[i] == 2)
+			strip_seps++;
+	teardown();
+
+	CHECK(!sw_s.parse_error && !sp_s.parse_error, "batch TA streams parse cleanly (%d, %d)",
+	      sw_s.parse_error, sp_s.parse_error);
+	CHECK(gl_sprite_draws - sp0 == 6 && sp_s.vgp_prims == 0 && sp_s.pass_prims == 3,
+	      "6 same-state sprites pack into 1 HDR_STRIP block (%d pass prims, %d vgp prims)",
+	      sp_s.pass_prims, sp_s.vgp_prims);
+	CHECK(strip_seps == 5, "5 internal `2` strip separators between 6 sprites (%d)", strip_seps);
+	CHECK(sp_words < vgp_words, "sprite_quad uses fewer TA words than VGP (%u vs %u)", sp_words, vgp_words);
+	CHECK(sp_s.nv == sw_s.nv && sp_s.nv == 36, "triangle vertex count matches (%d vs %d)", sp_s.nv, sw_s.nv);
+
+	/* 3. Declined cases stay on VGP / CPU clipper */
+	sp0 = gl_sprite_draws;
+	setup(1);
+	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+	host_ta_log_count = 0;
+	sp_scene_declined();
+	glFinish();
+	ta_walk(&sp_s);
+	teardown();
+	CHECK(gl_sprite_draws == sp0 && !sp_s.parse_error && sp_s.vgp_prims >= 1,
+	      "declined draws stay off sprite_quad (sprites=%u, vgp=%d)", gl_sprite_draws - sp0, sp_s.vgp_prims);
+
+	unsetenv("N72_GLES_VGP");
+	unsetenv("N72_HOST_MBX");
+}
+
 int main(void)
 {
 	test_pixmap();
@@ -3536,6 +3791,7 @@ int main(void)
 	test_uploads_mbx();
 	test_ta_stream();
 	test_vgp();
+	test_sprites();
 	test_state_resend();
 	test_pvrtc();
 	printf("%d checks, %d failures\n", checks, failures);

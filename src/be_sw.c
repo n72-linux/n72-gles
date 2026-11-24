@@ -393,6 +393,15 @@ static void sw_draw(struct backend *b, enum be_prim prim, const struct be_vertex
 	}
 }
 
+static void sw_draw_quad(struct backend *b, const struct be_vertex q[4])
+{
+	struct sw_backend *s = (struct sw_backend *)b;
+
+	raster_tri(s, &q[0], &q[1], &q[2]);
+	raster_tri(s, &q[2], &q[1], &q[3]);
+	b->stat_tris += 2;
+}
+
 static int sw_flush(struct backend *b) { return 0; }
 static int sw_finish(struct backend *b) { (void)b; return 0; }
 
@@ -416,6 +425,7 @@ static const struct be_ops sw_ops = {
 	.clear = sw_clear,
 	.state = sw_state,
 	.draw = sw_draw,
+	.draw_quad = sw_draw_quad,
 	.flush = sw_flush,
 	.finish = sw_finish,
 	.end = sw_end,

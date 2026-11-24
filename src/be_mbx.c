@@ -311,9 +311,9 @@ static uint32_t async_fenced_gpu;	/* the running job's target, fenced for the di
 static struct {
 	int on;				/* -1: not read yet */
 	uint64_t last_end;
-	uint32_t frames, scenes;
+	uint32_t frames, scenes, sprites0;
 	uint64_t frame_us, ioctl_us, ta_us, sync_us;
-} tline = { -1, 0, 0, 0, 0, 0, 0, 0 };
+} tline = { -1, 0, 0, 0, 0, 0, 0, 0, 0 };
 
 static int tline_on(void)
 {
@@ -336,10 +336,12 @@ static void tline_frame(void)
 	if (n < 120)
 		return;
 	fprintf(stderr, "n72-gles timeline: %.1f ms a frame = submit %.1f (TA %.1f, copy and queue %.1f) + "
-		"GPU waits %.1f + the rest %.1f; %.2f scenes a frame\n",
+		"GPU waits %.1f + the rest %.1f; %.2f scenes and %.0f sprites a frame\n",
 		tline.frame_us / 1000.0 / n, tline.ioctl_us / 1000.0 / n, tline.ta_us / 1000.0 / n,
 		(tline.ioctl_us > tline.ta_us ? tline.ioctl_us - tline.ta_us : 0) / 1000.0 / n, tline.sync_us / 1000.0 / n,
-		((double)tline.frame_us - (double)tline.ioctl_us - (double)tline.sync_us) / 1000.0 / n, (double)tline.scenes / n);
+		((double)tline.frame_us - (double)tline.ioctl_us - (double)tline.sync_us) / 1000.0 / n, (double)tline.scenes / n,
+		(double)(gl_sprite_draws - tline.sprites0) / n);
+	tline.sprites0 = gl_sprite_draws;
 	tline.frames = tline.scenes = 0;
 	tline.frame_us = tline.ioctl_us = tline.ta_us = tline.sync_us = 0;
 }
@@ -703,6 +705,61 @@ full:
 	}
 }
 
+static void mbx_draw_quad(struct backend *b, const struct be_vertex q[4])
+{
+	struct mbx_backend *m = (struct mbx_backend *)b;
+	uint32_t fmt = m->cur_fmt;
+	int vw = fmt == FMT_XYZCUV ? 7 : 5;
+
+	if (!b->frame_open)
+		return;
+	if (!m->opt_quad_strips || m->last_hdr != HDR_LIST) {
+		struct be_vertex tri[6] = { q[0], q[1], q[2], q[2], q[1], q[3] };
+
+		mbx_draw(b, BE_TRIANGLES, tri, 6, 0.f);
+		return;
+	}
+	if (mbx_reserve(m, (uint32_t)(4 * vw + 32))) {
+		mbx_end_block(m);
+		m->splitting = 1;
+		b->ops->flush(b);
+		if (mbx_reserve(m, (uint32_t)(4 * vw + 32)) == 0) {
+			mbx_state(b, &m->cur_state);
+			mbx_draw_quad(b, q);
+		}
+		return;
+	}
+	emit_state(m, m->cur_isp, m->cur_tsp, (m->cur_state.flags & BE_TEXTURE) ? m->cur_tex : NULL, fmt);
+	m->drew = 1;
+	bb_draw(m);
+	if (m->opt_state_stats) {
+		double area = fabs((double)(q[1].x - q[0].x) * (q[2].y - q[0].y) -
+				   (double)(q[2].x - q[0].x) * (q[1].y - q[0].y)) * 0.5 +
+			      fabs((double)(q[1].x - q[2].x) * (q[3].y - q[2].y) -
+				   (double)(q[3].x - q[2].x) * (q[1].y - q[2].y)) * 0.5;
+
+		if (area >= 1)
+			gl_state_stats(NULL, -(int)area);
+	}
+	if (m->block_tris && (!m->block_strip || m->opt_quad_strips == 2))
+		mbx_end_block(m);
+	if (!m->block_tris) {
+		put(m, HDR_STRIP);
+		put(m, VGP_ENABLES);
+		m->block_strip = 1;
+	} else {
+		put(m, 2);	/* ends previous strip inside the block */
+	}
+	put_vertex(m, &q[0], fmt);
+	put_vertex(m, &q[1], fmt);
+	put_vertex(m, &q[2], fmt);
+	put_vertex(m, &q[3], fmt);
+	m->block_tris += 2;
+	if (m->block_tris >= BLOCK_TRIS)
+		mbx_end_block(m);
+	b->stat_tris += 2;
+}
+
 static void mbx_clear(struct backend *b, uint32_t mask, uint32_t abgr, float depth, int x, int y, int w, int h)
 {
 	struct mbx_backend *m = (struct mbx_backend *)b;
@@ -1009,6 +1066,7 @@ static const struct be_ops mbx_ops = {
 	.clear = mbx_clear,
 	.state = mbx_state,
 	.draw = mbx_draw,
+	.draw_quad = mbx_draw_quad,
 	.draw_tl = mbx_draw_tl,
 	.flush = mbx_be_flush,
 	.finish = mbx_finish,
