@@ -41,6 +41,40 @@ static const char *const reason_name[R_COUNT] = {
 };
 static struct { unsigned long draws, verts; } vgp_stat[R_COUNT];
 static int vgp_stats = -1;
+/*
+ * Small hardware T&L draws (sprites: at most six vertices) and how many of them
+ * could join the one before them in one draw: everything the same but the
+ * matrix (backend state and texture, vertex formats and strides, unlit, the
+ * same colour, the viewport). What a batch of them would save.
+ */
+static unsigned long vgp_small, vgp_small_joins, vgp_small_affine;
+
+static void vgp_small_count(const struct gl_context *c, const struct be_tl *tl)
+{
+	static struct be_state prev_state;
+	static struct be_tl prev;
+	static int have;
+	const float *m = tl->mvp;
+	int join;
+
+	if (tl->count > 6) {
+		have = 0;
+		return;
+	}
+	join = have && !(tl->flags & BE_TL_LIT) && tl->flags == prev.flags && tl->mode == prev.mode &&
+	       !memcmp(&c->bstate, &prev_state, sizeof(prev_state)) &&
+	       tl->pos.type == prev.pos.type && tl->pos.stride == prev.pos.stride &&
+	       tl->tex.type == prev.tex.type && tl->tex.stride == prev.tex.stride &&
+	       !tl->col.ptr && !prev.col.ptr && !memcmp(tl->color, prev.color, sizeof(tl->color)) &&
+	       !memcmp(tl->vp, prev.vp, sizeof(tl->vp)) &&
+	       ((tl->flags & BE_TL_TEX_PLAIN) || !memcmp(tl->tex_rows, prev.tex_rows, sizeof(tl->tex_rows)));
+	vgp_small++;
+	vgp_small_joins += (unsigned long)join;
+	vgp_small_affine += (unsigned long)(m[3] == 0.f && m[7] == 0.f && m[11] == 0.f && m[15] == 1.f);
+	prev_state = c->bstate;
+	prev = *tl;
+	have = 1;
+}
 
 static void vgp_stats_print(void)
 {
@@ -54,6 +88,10 @@ static void vgp_stats_print(void)
 	if (!draws)
 		return;
 	fprintf(stderr, "n72-gles VGP: %lu draws, %lu vertices\n", draws, verts);
+	if (vgp_small)
+		fprintf(stderr, "  small T&L draws (<= 6 vertices): %lu, %lu of them could join the one before "
+			"(all the same but the matrix), %lu with an affine matrix\n", vgp_small, vgp_small_joins,
+			vgp_small_affine);
 	for (i = 0; i < R_COUNT; i++)
 		if (vgp_stat[i].draws)
 			fprintf(stderr, "  %8lu draws %9lu vertices (%5.1f%%)  %s%s\n", vgp_stat[i].draws, vgp_stat[i].verts,
@@ -75,6 +113,7 @@ static __attribute__((noinline)) int vgp_count_slow(int reason, int count, int r
 		if (++n % 20000 == 0) {		/* also while running: apps are often killed */
 			vgp_stats_print();
 			memset(vgp_stat, 0, sizeof(vgp_stat));
+			vgp_small = vgp_small_joins = vgp_small_affine = 0;
 		}
 	}
 	return ret;
@@ -301,5 +340,7 @@ int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 	}
 	if (c->be->ops->draw_tl(c->be, tl))
 		CPU(R_BACKEND);
+	if (vgp_stats > 0)
+		vgp_small_count(c, tl);
 	return vgp_count(R_DRAWN, count, 1);
 }
