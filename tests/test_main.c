@@ -2569,7 +2569,7 @@ static void sc_menu(void)
 
 /* the clock of the routing tests: a frame takes route_us_split if it was drawn with splitting on */
 extern uint64_t (*n72_host_clock)(void);
-extern int n72_host_force_split, n72_host_tl_split, n72_host_tl_small_cpu;
+extern int n72_host_force_split, n72_host_tl_split;
 static uint64_t route_now;
 static uint32_t route_us_one, route_us_split;
 static uint64_t route_clock(void)
@@ -2930,8 +2930,8 @@ static void test_vgp(void)
 	/*
 	 * Routing while running (be_mbx.c tl_route_update), with a clock of the
 	 * test's own: a frame of sc_menu, quads over big draws, does not fit a
-	 * scene. The quads go to the CPU path at once; splitting is tried after
-	 * a window of frames and kept or dropped by what the frames then took.
+	 * scene. Splitting is tried after a window of frames and kept or dropped
+	 * by what the frames then took.
 	 */
 	{
 		static const struct { const char *name; uint32_t us_one, us_split; int keeps; } cases[] = {
@@ -2942,7 +2942,7 @@ static void test_vgp(void)
 		unsigned k;
 
 		for (k = 0; k < sizeof(cases) / sizeof(cases[0]); k++) {
-			int f, small_at = -1, try_at = -1, back_at = -1, split_end, quads_cpu = 0, scenes = 0, vgp = 0;
+			int f, try_at = -1, back_at = -1, split_end, quads_cpu = 0, scenes = 0, vgp = 0;
 
 			vgp_scene_name = cases[k].name;
 			route_us_one = cases[k].us_one; route_us_split = cases[k].us_split; route_now = 1000000;
@@ -2954,8 +2954,6 @@ static void test_vgp(void)
 				host_ta_log_count = 0;
 				sc_menu();
 				eglSwapBuffers(dpy, surf);
-				if (n72_host_tl_small_cpu && small_at < 0)
-					small_at = f;
 				if (n72_host_tl_split && try_at < 0)
 					try_at = f;
 				if (try_at >= 0 && !n72_host_tl_split && back_at < 0)
@@ -2966,7 +2964,6 @@ static void test_vgp(void)
 				}
 			}
 			split_end = n72_host_tl_split;
-			CHECK(small_at >= 0 && small_at <= 2, "%s: small draws leave the hardware at once (frame %d)", vgp_scene_name, small_at);
 			CHECK(try_at >= 15 && try_at <= 40, "%s: splitting is tried after a window of frames (frame %d)", vgp_scene_name, try_at);
 			if (cases[k].keeps) {
 				CHECK(split_end && back_at < 0, "%s: and kept (%d, back at %d)", vgp_scene_name, split_end, back_at);
@@ -2991,7 +2988,7 @@ static void test_vgp(void)
 				host_ta_log_count = 0;
 				sc_two_draws();
 				eglSwapBuffers(dpy, surf);
-				any |= n72_host_tl_small_cpu | n72_host_tl_split;
+				any |= n72_host_tl_split;
 				if (f == 0) {
 					ta_walk(&vs);
 					vgp0 = vs.vgp_prims; pass0 = vs.pass_prims;	/* (the clear is a passthrough primitive) */

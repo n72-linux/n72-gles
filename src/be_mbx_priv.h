@@ -36,7 +36,6 @@
 #define TL_SLOT		2		/* our sections: TL_SLOT .. TL_SLOT + TL_NSLOTS - 1 */
 #define TL_NSLOTS	4		/* programs kept loaded in a scene */
 #define TL_NBUILT	4		/* built programs remembered (from scene to scene too) */
-#define TL_SMALL	16		/* draws below this many vertices: CPU path while frames are tight */
 #define TL_ADDR		16
 #define TL_MAX_INS	104		/* 16 .. 119 */
 #define TL_NCONST	0x50
@@ -124,9 +123,8 @@ struct mbx_backend {
 	 * frames needed and how long they took, not per application.
 	 */
 	int tl_split;			/* T&L draws may start new scenes (and go in pieces): no budget */
-	int tl_small_cpu;		/* draws of fewer than TL_SMALL vertices take the CPU path */
-	uint32_t tl_denied, tl_denied_big;	/* this frame: vertices of T&L draws refused for room (all, not small) */
-	int tlr_state, tlr_n, tlr_skip, tlr_quiet, tlr_hold, tlr_off, tlr_loose;
+	uint32_t tl_denied;		/* this frame: vertices of T&L draws refused for room */
+	int tlr_state, tlr_n, tlr_skip, tlr_quiet, tlr_hold, tlr_off;
 	uint32_t tlr_sum, tlr_max, tlr_base, tlr_denied, tlr_words, tlr_sig;
 	uint64_t tlr_t;
 	int opt_tl_quads, opt_tl_mesh, opt_state_stats;

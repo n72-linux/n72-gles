@@ -911,15 +911,6 @@ int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 		count -= count % 3;
 	if (count < 3)
 		return 0;
-	/*
-	 * The frame does not fit one scene: a sprite or a glyph costs a program
-	 * selection and its constants here, more words than its transformed
-	 * vertices, so the CPU path takes those and the words go to the meshes
-	 * (tl_route_update). Not while scenes are split: there is room for
-	 * everything then, and the CPU would only add its own time.
-	 */
-	if (m->tl_small_cpu && !m->tl_split && count < TL_SMALL)
-		return -1;
 	fmt = tl->pos.type;
 	attr[nattr++] = &tl->pos;
 	if (lit) {
@@ -1014,8 +1005,6 @@ int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 
 		if (count > chunk || m->nwords + need > m->max_words || m->tl_frame_words + need > m->tl_budget) {
 			m->tl_denied += (uint32_t)count;
-			if (count >= TL_SMALL)
-				m->tl_denied_big += (uint32_t)count;
 			return -1;
 		}
 	}
