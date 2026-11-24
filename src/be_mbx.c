@@ -299,10 +299,11 @@ static uint32_t async_fenced_gpu;	/* the running job's target, fenced for the di
 
 /*
  * N72_GLES_VGP_STATS=1 also prints, every 120 frames, where a frame's time went, averaged:
- * the submit ioctls (of which the TA phase: the rest is waiting for the GPU to
- * take the job), explicit waits for the GPU (texture writes, glFinish,
- * presenting an unfenced buffer), and the rest of the frame (the caller's own
- * work, the CPU path, building the stream).
+ * the submit ioctls (a synchronous frame's include its TA phase; an
+ * asynchronous one's are the stream's copy into the kernel and the wait for a
+ * free slot in its queue), explicit waits for the GPU (texture writes,
+ * glFinish, presenting an unfenced buffer), and the rest of the frame (the
+ * caller's own work and the driver's on the CPU).
  */
 static struct {
 	int on;				/* -1: not read yet */
@@ -331,7 +332,7 @@ static void tline_frame(void)
 	n = tline.frames;
 	if (n < 120)
 		return;
-	fprintf(stderr, "n72-gles timeline: %.1f ms a frame = submit %.1f (TA %.1f, waiting for the GPU %.1f) + "
+	fprintf(stderr, "n72-gles timeline: %.1f ms a frame = submit %.1f (TA %.1f, copy and queue %.1f) + "
 		"GPU waits %.1f + the rest %.1f; %.2f scenes a frame\n",
 		tline.frame_us / 1000.0 / n, tline.ioctl_us / 1000.0 / n, tline.ta_us / 1000.0 / n,
 		(tline.ioctl_us > tline.ta_us ? tline.ioctl_us - tline.ta_us : 0) / 1000.0 / n, tline.sync_us / 1000.0 / n,
