@@ -477,7 +477,7 @@ struct gl_context {
 	struct be_tl tl;		/* scratch for gl_vgp_draw (avoids ~700 B stack frame & canary) */
 
 	/* options (env N72_GLES_*) */
-	int opt_hw_scissor;
+	int opt_hw_scissor;		/* GL_SCISSOR_TEST on VGP: 0 never, 1 always, 2 where the mask is cheap (gl_hw_scissor) */
 	int opt_vp_scissor;		/* a viewport that does not cover the target: hardware scissor to it, draws stay on the
 					 * VGP. 0 never, 1 always, 2 where the mask is cheap (gl_vp_scissor) */
 	int scissor_empty;		/* the hardware scissor leaves nothing: draws are dropped (set with bstate) */
@@ -547,6 +547,27 @@ void gl_context_destroy(struct gl_context *c);
 void gl_make_none_current(void);
 void gl_update_bstate(struct gl_context *c);
 void gl_viewport_update(struct gl_context *c);
+
+static inline int gl_scissor_clips(const struct gl_context *c)
+{
+	return c->en_scissor && c->target &&
+	       (c->sc_x > 0 || c->sc_y > 0 ||
+		c->sc_x + c->sc_w < (int)c->target->width ||
+		c->sc_y + c->sc_h < (int)c->target->height);
+}
+
+/*
+ * The hardware scissor for GL_SCISSOR_TEST (N72_GLES_HW_SCISSOR, see
+ * gl_update_bstate): by default on window/renderbuffer targets and on
+ * small-frame RT textures when the VGP is on, so scissored draws stay on
+ * hardware T&L without paying a full-texture mask on huge RT textures.
+ */
+static inline int gl_hw_scissor(const struct gl_context *c)
+{
+	return c->opt_hw_scissor == 1 ||
+	       (c->opt_hw_scissor == 2 && c->opt_vgp && c->be && c->be->ops->draw_tl &&
+		c->target && (!c->target->ext || (c->be->small_frames && !c->target->depth_cpu)));
+}
 
 /*
  * The hardware scissor for a viewport smaller than the target

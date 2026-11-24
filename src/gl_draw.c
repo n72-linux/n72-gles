@@ -693,7 +693,7 @@ static void setup_planes(struct draw_env *e)
 noplane:
 		;
 	}
-	if (c->en_scissor && !c->opt_hw_scissor && c->vp_w > 0 && c->vp_h > 0) {
+	if (c->en_scissor && !gl_hw_scissor(c) && c->vp_w > 0 && c->vp_h > 0) {
 		/* scissor box in NDC: x_ndc in [ax, bx] -> planes x - ax w >= 0, bx w - x >= 0 */
 		float ax = (c->sc_x - c->vp_x) * 2.f / c->vp_w - 1.f;
 		float bx = (c->sc_x + c->sc_w - c->vp_x) * 2.f / c->vp_w - 1.f;

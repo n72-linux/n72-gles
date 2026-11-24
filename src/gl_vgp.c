@@ -220,7 +220,7 @@ int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 		CPU(R_FOG);
 	if (c->en_clip[0])
 		CPU(R_CLIP_PLANE);
-	if (c->en_scissor && !c->opt_hw_scissor)
+	if (gl_scissor_clips(c) && !gl_hw_scissor(c))
 		CPU(R_SCISSOR);
 	if (c->shade_model != GL_SMOOTH && (lit || ca->enabled))
 		CPU(R_FLAT);

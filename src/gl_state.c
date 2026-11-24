@@ -94,7 +94,7 @@ void gl_context_init(struct gl_context *c)
 	gl_light_init(c);
 	c->state_dirty = 2;
 	/* options */
-	c->opt_hw_scissor = env_int("N72_GLES_HW_SCISSOR", 0);
+	c->opt_hw_scissor = env_int("N72_GLES_HW_SCISSOR", 2);
 	c->opt_vp_scissor = env_int("N72_GLES_VP_SCISSOR", 2);
 	c->opt_vgp = env_int("N72_GLES_VGP", 0);
 	c->guard_band = (float)env_int("N72_GLES_GUARD_PCT", 25) / 100.f + 1.f;
@@ -287,27 +287,22 @@ void gl_update_bstate(struct gl_context *c)
 		}
 	}
 	c->scissor_empty = 0;
-	if (c->target && ((c->opt_hw_scissor && c->en_scissor) || gl_vp_scissor(c))) {
+	if (c->target && ((gl_hw_scissor(c) && c->en_scissor) || gl_vp_scissor(c))) {
 		/*
 		 * The hardware's scissor (a draw mask): GL's scissor box
-		 * (N72_GLES_HW_SCISSOR=1) and the viewport when it does not cover
-		 * the target (N72_GLES_VP_SCISSOR): the vertex processor clips to
-		 * the target only, so without the mask such draws are clipped on
-		 * the CPU (gl_vgp_draw). Both work on the hardware
-		 * (tests/vgp_device.c "viewport"). The mask is two objects, one of
-		 * them covering the whole frame, and every tile of the frame then
-		 * costs the GPU time: Spore draws thirty sprites a frame into a
-		 * 32 x 48 corner of a 512 x 512 texture, and as a frame of the
-		 * whole texture that took 5 ms longer on the GPU for 1 ms less on
-		 * the CPU. So GL's scissor stays on the CPU, and the viewport gets
-		 * the mask where the scene is a frame of its corner only (small
-		 * frames: six tiles in Spore's case; there the game ran 24.3 FPS
-		 * against 21.7, two pairs of runs, with no more GPU time).
+		 * (N72_GLES_HW_SCISSOR, default auto) and the viewport when it
+		 * does not cover the target (N72_GLES_VP_SCISSOR): the vertex
+		 * processor clips to the target only, so without the mask such
+		 * draws are clipped on the CPU (gl_vgp_draw). Both work on the
+		 * hardware (tests/vgp_device.c "viewport"). The mask is two
+		 * objects, one covering the frame, so on huge RT textures that
+		 * cannot use small frames it stays on the CPU; on window/RB
+		 * targets and small-frame RT textures it keeps draws on the VGP.
 		 */
 		int tw = (int)c->target->width, th = (int)c->target->height;
 		int x0 = 0, y0 = 0, x1 = tw, y1 = th;	/* GL window coordinates */
 
-		if (c->opt_hw_scissor && c->en_scissor) {
+		if (gl_hw_scissor(c) && c->en_scissor) {
 			if (c->sc_x > x0) x0 = c->sc_x;
 			if (c->sc_y > y0) y0 = c->sc_y;
 			if (c->sc_x + c->sc_w < x1) x1 = c->sc_x + c->sc_w;

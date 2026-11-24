@@ -2911,6 +2911,47 @@ static void test_vgp(void)
 		teardown();
 		setenv("N72_GLES_VGP", "0", 1);
 	}
+	/* N72_GLES_HW_SCISSOR default (auto): partial GL_SCISSOR_TEST on window uses HW mask on VGP;
+	 * full-target scissor stays on VGP with no mask even when N72_GLES_HW_SCISSOR=0 */
+	{
+		setenv("N72_GLES_VGP", "1", 1);
+		setup(1);
+		glClearColor(0, 0, 0, 1);
+		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+		host_ta_log_count = 0;
+		vgp_camera();
+		glEnable(GL_SCISSOR_TEST);
+		glScissor(10, 10, 40, 40);
+		glDrawElements(GL_TRIANGLES, vg_nidx, GL_UNSIGNED_SHORT, vg_idx);
+		glDisable(GL_SCISSOR_TEST);
+		glFinish();
+		ta_walk(&vs);
+		glDisableClientState(GL_VERTEX_ARRAY);
+		teardown();
+		CHECK(!vs.parse_error && vs.vgp_prims == 1 && vs.pass_prims == 4,
+		      "auto HW scissor on window: on the VGP behind the mask (%d VGP, %d passthrough)",
+		      vs.vgp_prims, vs.pass_prims);
+
+		setenv("N72_GLES_HW_SCISSOR", "0", 1);
+		setup(1);
+		glClearColor(0, 0, 0, 1);
+		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+		host_ta_log_count = 0;
+		vgp_camera();
+		glEnable(GL_SCISSOR_TEST);
+		glScissor(0, 0, W, H);
+		glDrawElements(GL_TRIANGLES, vg_nidx, GL_UNSIGNED_SHORT, vg_idx);
+		glDisable(GL_SCISSOR_TEST);
+		glFinish();
+		ta_walk(&vs);
+		glDisableClientState(GL_VERTEX_ARRAY);
+		teardown();
+		unsetenv("N72_GLES_HW_SCISSOR");
+		setenv("N72_GLES_VGP", "0", 1);
+		CHECK(!vs.parse_error && vs.vgp_prims == 1 && vs.pass_prims == 2,
+		      "full-target scissor: on the VGP without a mask (%d VGP, %d passthrough)",
+		      vs.vgp_prims, vs.pass_prims);
+	}
 	/* a model as a shuffled non-indexed list: long strips from its own index list */
 	{
 		int list_verts = MG_VERTS, first, again, moved, other, off;
