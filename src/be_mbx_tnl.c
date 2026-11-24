@@ -207,12 +207,48 @@ static inline __attribute__((always_inline)) uint32_t *tl_vertex_a(uint32_t *w, 
 	return w;
 }
 
+/*
+ * Loads at any address: ARMv6 with the kernel's unaligned access on, so the
+ * compiler makes single ldr/ldrh of these (a memcpy of a variable size was a
+ * libc call per attribute and vertex: 7.6 % of Galaxy on Fire's main thread).
+ */
+static inline uint32_t tl_ld32(const uint8_t *p)
+{
+	uint32_t v;
+
+	memcpy(&v, p, 4);
+	return v;
+}
+
+static inline uint32_t tl_ld16(const uint8_t *p)
+{
+	uint16_t v;
+
+	memcpy(&v, p, 2);
+	return v;
+}
+
 static inline __attribute__((always_inline)) uint32_t *tl_vertex_u(uint32_t *w, const struct tl_src *s, int ns, uint32_t e)
 {
 	*w++ = 0;
 	do {
-		w[s->words - 1] = s->fill;
-		memcpy(w, s->ptr + e * s->stride, s->bytes);
+		const uint8_t *p = s->ptr + e * s->stride;
+
+		/* what the arrays come as (gl_vgp.c attr): floats, fixed and shorts of 2 to 4 */
+		switch (s->bytes) {
+		case 16: w[3] = tl_ld32(p + 12);	/* fall through */
+		case 12: w[2] = tl_ld32(p + 8);	/* fall through */
+		case 8: w[1] = tl_ld32(p + 4);	/* fall through */
+		case 4: w[0] = tl_ld32(p);
+			break;
+		case 6: w[0] = tl_ld32(p);	/* three shorts and the fill's upper half */
+			w[1] = tl_ld16(p + 4) | (s->fill & 0xffff0000u);
+			break;
+		default:
+			w[s->words - 1] = s->fill;
+			memcpy(w, p, s->bytes);
+			break;
+		}
 		w += s->words;
 		s++;
 	} while (--ns);
