@@ -24,7 +24,9 @@
  *    four vertices. Once a frame was tight (a draw was refused or a scene
  *    was split) draws of fewer than TL_SMALL vertices go to the CPU and
  *    the meshes get the room. Off again once the stream stays under a third
- *    full.
+ *    full. Only in one scene: with 3 the small draws stay on the hardware
+ *    (Galaxy on Fire's menu, 500 quads over split scenes: 15.2 FPS with
+ *    them on the hardware, 14.9 on the CPU, 2026-11-24).
  *
  * 2. The rest of the big draws to the CPU path, in one scene (the budget:
  *    what this did alone before). Costs CPU time: some 4 us a vertex.

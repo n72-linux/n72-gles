@@ -878,9 +878,10 @@ int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 	 * The frame does not fit one scene: a sprite or a glyph costs a program
 	 * selection and its constants here, more words than its transformed
 	 * vertices, so the CPU path takes those and the words go to the meshes
-	 * (tl_route_update).
+	 * (tl_route_update). Not while scenes are split: there is room for
+	 * everything then, and the CPU would only add its own time.
 	 */
-	if (m->tl_small_cpu && count < TL_SMALL)
+	if (m->tl_small_cpu && !m->tl_split && count < TL_SMALL)
 		return -1;
 	fmt = tl->pos.type;
 	attr[nattr++] = &tl->pos;

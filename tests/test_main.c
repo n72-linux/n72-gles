@@ -2970,8 +2970,8 @@ static void test_vgp(void)
 			CHECK(try_at >= 15 && try_at <= 40, "%s: splitting is tried after a window of frames (frame %d)", vgp_scene_name, try_at);
 			if (cases[k].keeps) {
 				CHECK(split_end && back_at < 0, "%s: and kept (%d, back at %d)", vgp_scene_name, split_end, back_at);
-				CHECK(scenes >= 2 && vgp >= 6 && quads_cpu > 0,
-				      "%s: all six big draws on the hardware over %d scenes, quads on the CPU (%d T&L, %d passthrough primitives)",
+				CHECK(scenes >= 2 && vgp >= 156 && quads_cpu <= scenes + 1,
+				      "%s: the six big draws and the 150 quads on the hardware over %d scenes (%d T&L, %d passthrough primitives: the clear and one a scene)",
 				      vgp_scene_name, scenes, vgp, quads_cpu);
 			} else {
 				CHECK(!split_end && back_at > try_at && back_at <= try_at + 24, "%s: and dropped after its window (%d, back at %d)",
