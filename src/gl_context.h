@@ -463,7 +463,8 @@ struct gl_context {
 
 	/* derived backend state (rebuilt when state_dirty) */
 	struct be_state bstate;
-	int state_dirty;
+	int state_dirty;		/* bit 0: en_blend / en_tex[0] changed; bit 1: any other bstate input changed */
+	GLboolean bstate_en_blend, bstate_en_tex0;	/* en_blend / en_tex[0] when bstate was last built */
 	/* bstate as last given to the backend: gen counts rebuilds; sent_epoch is the backend's state_epoch then */
 	uint32_t bstate_gen, bstate_sent_gen, bstate_sent_epoch;
 	struct backend *bstate_sent_be;
@@ -494,14 +495,19 @@ struct xvert {
 };
 
 GL_API void GL_APIENTRY glRenderbufferWindowBackedN72(GLuint name, GLboolean on);
+extern struct gl_context *gl_cur;	/* exported for device tests (vgp_device); kept in sync with hidden gl_cur_int */
 
 /*
  * Hidden: internal symbols of the shared library are not interposable,
- * eliminating PLT stubs and GOT indirections for gl_cur and cross-TU calls.
+ * eliminating PLT stubs and GOT indirections for gl_cur_int and cross-TU calls.
  */
 #pragma GCC visibility push(hidden)
 
-extern struct gl_context *gl_cur;
+extern struct gl_context *gl_cur_int;
+static inline void gl_set_cur(struct gl_context *c)
+{
+	gl_cur = gl_cur_int = c;
+}
 
 /* gl_state.c */
 void gl_set_error(GLenum e);

@@ -8,6 +8,7 @@
 #include "gl_context.h"
 
 struct gl_context *gl_cur;
+struct gl_context *gl_cur_int;
 
 static struct gl_context null_ctx;	/* GL calls without a current context go here */
 
@@ -91,7 +92,7 @@ void gl_context_init(struct gl_context *c)
 	c->light_model_ambient[0] = c->light_model_ambient[1] = c->light_model_ambient[2] = 0.2f;
 	c->light_model_ambient[3] = 1.f;
 	gl_light_init(c);
-	c->state_dirty = 1;
+	c->state_dirty = 2;
 	/* options */
 	c->opt_hw_scissor = env_int("N72_GLES_HW_SCISSOR", 0);
 	c->opt_vp_scissor = env_int("N72_GLES_VP_SCISSOR", 2);
@@ -185,7 +186,7 @@ int gl_begin_frame(struct gl_context *c)
 	if (!c->frame_open) {
 		c->be->ops->begin(c->be, c->target);
 		c->frame_open = 1;
-		c->state_dirty = 1;
+		c->state_dirty = 2;
 	}
 	return 0;
 }
@@ -327,6 +328,8 @@ void gl_update_bstate(struct gl_context *c)
 			ns.scissor_h = y1 - y0;
 		}
 	}
+	c->bstate_en_blend = c->en_blend;
+	c->bstate_en_tex0 = c->en_tex[0];
 	c->state_dirty = 0;
 	/* Only bump bstate_gen when the derived backend state actually changed (e.g. a disable/enable pair that netted to nothing). */
 	if (ns.flags != s->flags || ns.tex != s->tex || ns.tex_gen != s->tex_gen ||
@@ -447,22 +450,24 @@ static GLboolean *enable_slot(struct gl_context *c, GLenum cap)
 
 static void set_enable(GLenum cap, GLboolean v)
 {
-	struct gl_context *c = gl_cur;
+	struct gl_context *c = gl_cur_int;
 	GLboolean *p;
 
 	/* fast path for the two caps 2D sprite loops toggle around every draw */
 	if (cap == GL_TEXTURE_2D) {
-		p = &c->en_tex[c->active_texture - GL_TEXTURE0];
+		int u = c->active_texture - GL_TEXTURE0;
+		p = &c->en_tex[u];
 		if (*p != v) {
 			*p = v;
-			c->state_dirty = 1;
+			if (u == 0)
+				c->state_dirty |= 1;
 		}
 		return;
 	}
 	if (cap == GL_BLEND) {
 		if (c->en_blend != v) {
 			c->en_blend = v;
-			c->state_dirty = 1;
+			c->state_dirty |= 1;
 		}
 		return;
 	}
@@ -475,7 +480,7 @@ static void set_enable(GLenum cap, GLboolean v)
 	if (*p != v) {
 		*p = v;
 		if (cap == GL_DEPTH_TEST || cap == GL_ALPHA_TEST || cap == GL_SCISSOR_TEST || cap == GL_POLYGON_OFFSET_FILL)
-			c->state_dirty = 1;
+			c->state_dirty |= 2;
 	}
 }
 
@@ -566,30 +571,30 @@ GL_API void GL_APIENTRY glClear(GLbitfield mask)
 
 GL_API void GL_APIENTRY glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a)
 {
-	gl_cur->color_mask[0] = r; gl_cur->color_mask[1] = g;
-	gl_cur->color_mask[2] = b; gl_cur->color_mask[3] = a;
-	gl_cur->state_dirty = 1;
+	gl_cur_int->color_mask[0] = r; gl_cur_int->color_mask[1] = g;
+	gl_cur_int->color_mask[2] = b; gl_cur_int->color_mask[3] = a;
+	gl_cur_int->state_dirty |= 2;
 }
 
 GL_API void GL_APIENTRY glDepthMask(GLboolean f)
 {
-	gl_cur->depth_mask = f;
-	gl_cur->state_dirty = 1;
+	gl_cur_int->depth_mask = f;
+	gl_cur_int->state_dirty |= 2;
 }
 
 GL_API void GL_APIENTRY glDepthFunc(GLenum f)
 {
 	if (f < GL_NEVER || f > GL_ALWAYS)
 		GL_ERR(GL_INVALID_ENUM);
-	gl_cur->depth_func = f;
-	gl_cur->state_dirty = 1;
+	gl_cur_int->depth_func = f;
+	gl_cur_int->state_dirty |= 2;
 }
 
 GL_API void GL_APIENTRY glDepthRangef(GLfloat n, GLfloat f)
 {
-	gl_cur->depth_near = clampf(n, 0.f, 1.f);
-	gl_cur->depth_far = clampf(f, 0.f, 1.f);
-	gl_viewport_update(gl_cur);
+	gl_cur_int->depth_near = clampf(n, 0.f, 1.f);
+	gl_cur_int->depth_far = clampf(f, 0.f, 1.f);
+	gl_viewport_update(gl_cur_int);
 }
 
 GL_API void GL_APIENTRY glViewport(GLint x, GLint y, GLsizei w, GLsizei h)
@@ -598,17 +603,17 @@ GL_API void GL_APIENTRY glViewport(GLint x, GLint y, GLsizei w, GLsizei h)
 		GL_ERR(GL_INVALID_VALUE);
 	if (w > GLES_MAX_VIEWPORT) w = GLES_MAX_VIEWPORT;
 	if (h > GLES_MAX_VIEWPORT) h = GLES_MAX_VIEWPORT;
-	gl_cur->vp_x = x; gl_cur->vp_y = y; gl_cur->vp_w = w; gl_cur->vp_h = h;
-	gl_cur->state_dirty = 1;	/* (the hardware scissor may follow the viewport) */
-	gl_viewport_update(gl_cur);
+	gl_cur_int->vp_x = x; gl_cur_int->vp_y = y; gl_cur_int->vp_w = w; gl_cur_int->vp_h = h;
+	gl_cur_int->state_dirty |= 2;	/* (the hardware scissor may follow the viewport) */
+	gl_viewport_update(gl_cur_int);
 }
 
 GL_API void GL_APIENTRY glScissor(GLint x, GLint y, GLsizei w, GLsizei h)
 {
 	if (w < 0 || h < 0)
 		GL_ERR(GL_INVALID_VALUE);
-	gl_cur->sc_x = x; gl_cur->sc_y = y; gl_cur->sc_w = w; gl_cur->sc_h = h;
-	gl_cur->state_dirty = 1;
+	gl_cur_int->sc_x = x; gl_cur_int->sc_y = y; gl_cur_int->sc_w = w; gl_cur_int->sc_h = h;
+	gl_cur_int->state_dirty |= 2;
 }
 
 static int blend_factor_ok(GLenum f, int dst)
@@ -630,47 +635,47 @@ GL_API void GL_APIENTRY glBlendFunc(GLenum s, GLenum d)
 {
 	if (!blend_factor_ok(s, 0) || !blend_factor_ok(d, 1))
 		GL_ERR(GL_INVALID_ENUM);
-	gl_cur->blend_src = s;
-	gl_cur->blend_dst = d;
-	gl_cur->state_dirty = 1;
+	gl_cur_int->blend_src = s;
+	gl_cur_int->blend_dst = d;
+	gl_cur_int->state_dirty |= 2;
 }
 
 GL_API void GL_APIENTRY glAlphaFunc(GLenum f, GLclampf ref)
 {
 	if (f < GL_NEVER || f > GL_ALWAYS)
 		GL_ERR(GL_INVALID_ENUM);
-	gl_cur->alpha_func = f;
-	gl_cur->alpha_ref = clampf(ref, 0.f, 1.f);
-	gl_cur->state_dirty = 1;
+	gl_cur_int->alpha_func = f;
+	gl_cur_int->alpha_ref = clampf(ref, 0.f, 1.f);
+	gl_cur_int->state_dirty |= 2;
 }
 
 GL_API void GL_APIENTRY glCullFace(GLenum m)
 {
 	if (m != GL_FRONT && m != GL_BACK && m != GL_FRONT_AND_BACK)
 		GL_ERR(GL_INVALID_ENUM);
-	gl_cur->cull_face = m;
+	gl_cur_int->cull_face = m;
 }
 
 GL_API void GL_APIENTRY glFrontFace(GLenum m)
 {
 	if (m != GL_CW && m != GL_CCW)
 		GL_ERR(GL_INVALID_ENUM);
-	gl_cur->front_face = m;
+	gl_cur_int->front_face = m;
 }
 
 GL_API void GL_APIENTRY glShadeModel(GLenum m)
 {
 	if (m != GL_FLAT && m != GL_SMOOTH)
 		GL_ERR(GL_INVALID_ENUM);
-	gl_cur->shade_model = m;
-	gl_cur->state_dirty = 1;
+	gl_cur_int->shade_model = m;
+	gl_cur_int->state_dirty |= 2;
 }
 
 GL_API void GL_APIENTRY glPolygonOffset(GLfloat factor, GLfloat units)
 {
-	gl_cur->poly_factor = factor;
-	gl_cur->poly_units = units;
-	gl_cur->state_dirty = 1;
+	gl_cur_int->poly_factor = factor;
+	gl_cur_int->poly_units = units;
+	gl_cur_int->state_dirty |= 2;
 }
 
 GL_API void GL_APIENTRY glLogicOp(GLenum op)
@@ -1140,7 +1145,7 @@ GL_API void GL_APIENTRY glGetClipPlanex(GLenum p, GLfixed *eq)
 void gl_make_none_current(void)
 {
 	gl_context_init(&null_ctx);
-	gl_cur = &null_ctx;
+	gl_set_cur(&null_ctx);
 }
 
 __attribute__((constructor)) static void init_null_ctx(void)

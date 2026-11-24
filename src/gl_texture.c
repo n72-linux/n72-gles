@@ -101,7 +101,7 @@ static void tex_destroy(struct gl_context *c, struct gl_texture *t)
 			for (u = 0; u < GLES_MAX_TEX_UNITS; u++)
 				if (o->bound[u] == t) {
 					o->bound[u] = NULL;
-					o->state_dirty = 1;
+					o->state_dirty |= 2;
 				}
 		}
 		tex_release_store(c, t);
@@ -111,7 +111,7 @@ static void tex_destroy(struct gl_context *c, struct gl_texture *t)
 	if (t->name < c->sh->next_tex_name)
 		c->sh->next_tex_name = t->name;	/* free again: the next glGenTextures gives it out */
 	free(t);
-	c->state_dirty = 1;
+	c->state_dirty |= 2;
 }
 
 void gl_tex_destroy_all(struct gl_context *c)
@@ -184,7 +184,7 @@ void gl_tex_unit0_prepare(struct gl_context *c)
 		t = &c->default_tex[0];
 	if (c->bound[0] != t) {
 		c->bound[0] = t;	/* (default texture object) */
-		c->state_dirty = 1;
+		c->state_dirty |= 2;
 	}
 	if (t->dirty && t->store) {
 		c->be->ops->tex_dirty(c->be, t);
@@ -239,7 +239,7 @@ GL_API GLboolean GL_APIENTRY glIsTexture(GLuint name)
 
 GL_API void GL_APIENTRY glBindTexture(GLenum target, GLuint name)
 {
-	struct gl_context *c = gl_cur;
+	struct gl_context *c = gl_cur_int;
 	struct gl_texture *t;
 	int u = c->active_texture - GL_TEXTURE0;
 
@@ -261,7 +261,7 @@ GL_API void GL_APIENTRY glBindTexture(GLenum target, GLuint name)
 			return;
 	}
 	c->bound[u] = t;
-	c->state_dirty = 1;
+	c->state_dirty |= 2;
 }
 
 GL_API void GL_APIENTRY glDeleteTextures(GLsizei n, const GLuint *names)
@@ -881,7 +881,7 @@ GL_API void GL_APIENTRY glTexImage2D(GLenum target, GLint level, GLint internalf
 		t->ext.valid = 0;
 		t->gen++;
 		tex_check_complete(t);
-		c->state_dirty = 1;
+		c->state_dirty |= 2;
 		if (realloced)
 			gl_fbo_texture_respecified(c, t);
 		return;
@@ -963,7 +963,7 @@ void gl_tex_generate_mipmap(struct gl_context *c, struct gl_texture *t)
 	t->dirty = 1;
 	t->ext.valid = 0;
 	t->gen++;
-	c->state_dirty = 1;
+	c->state_dirty |= 2;
 }
 
 /*
@@ -1014,7 +1014,7 @@ int gl_tex_make_rt(struct gl_context *c, struct gl_texture *t)
 	t->ext.valid = 0;
 	t->gen++;
 	tex_check_complete(t);
-	c->state_dirty = 1;
+	c->state_dirty |= 2;
 	return 0;
 }
 
@@ -1061,7 +1061,7 @@ static int gl_tex_make_linear(struct gl_context *c, struct gl_texture *t)
 	t->dirty = 1;
 	t->ext.valid = 0;
 	t->gen++;
-	c->state_dirty = 1;
+	c->state_dirty |= 2;
 	return 0;
 }
 
@@ -1192,7 +1192,7 @@ GL_API void GL_APIENTRY glCopyTexImage2D(GLenum target, GLint level, GLenum ifmt
 				t->dirty = 0;
 				t->gen++;
 				tex_check_complete(t);
-				c->state_dirty = 1;
+				c->state_dirty |= 2;
 				return;
 			}
 		}
@@ -1304,7 +1304,7 @@ GL_API void GL_APIENTRY glTexParameteri(GLenum target, GLenum pname, GLint v)
 		GL_ERR(GL_INVALID_ENUM);
 	}
 	t->gen++;
-	c->state_dirty = 1;
+	c->state_dirty |= 2;
 }
 
 GL_API void GL_APIENTRY glTexParameterfv(GLenum target, GLenum pname, const GLfloat *v)
@@ -1401,7 +1401,7 @@ GL_API void GL_APIENTRY glTexEnvfv(GLenum target, GLenum pname, const GLfloat *v
 	default:
 		GL_ERR(GL_INVALID_ENUM);
 	}
-	c->state_dirty = 1;
+	c->state_dirty |= 2;
 }
 
 GL_API void GL_APIENTRY glTexEnvf(GLenum target, GLenum pname, GLfloat v)

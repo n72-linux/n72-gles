@@ -1092,8 +1092,12 @@ static void draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 		gl_tex_unit0_prepare(c);
 	if (dt_on)
 		dt[2] = dt_now();
-	if (c->state_dirty)
-		gl_update_bstate(c);
+	if (c->state_dirty) {
+		if (c->state_dirty == 1 && c->en_blend == c->bstate_en_blend && c->en_tex[0] == c->bstate_en_tex0)
+			c->state_dirty = 0;
+		else
+			gl_update_bstate(c);
+	}
 	if (c->scissor_empty)
 		return;
 	if (state_stats < 0)
@@ -1123,10 +1127,10 @@ static void draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 
 GL_API void GL_APIENTRY glDrawArrays(GLenum mode, GLint first, GLsizei count)
 {
-	draw(gl_cur, mode, first, count, 0, NULL, 0);
+	draw(gl_cur_int, mode, first, count, 0, NULL, 0);
 }
 
 GL_API void GL_APIENTRY glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices)
 {
-	draw(gl_cur, mode, 0, count, 1, indices, type);
+	draw(gl_cur_int, mode, 0, count, 1, indices, type);
 }

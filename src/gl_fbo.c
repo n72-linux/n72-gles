@@ -82,6 +82,8 @@ static void rb_release(struct gl_context *c, struct gl_renderbuffer *r)
 {
 	if (!c->rt_ops)
 		return;
+	if (r->store.cpu || r->store.depth_cpu)
+		gl_gpu_sync(c);
 	if (r->store.cpu)
 		c->rt_ops->color_free(c->rt_opaque, &r->store);
 	if (r->store.depth_cpu)
@@ -95,7 +97,7 @@ static void rb_release(struct gl_context *c, struct gl_renderbuffer *r)
  * end the open frame before attachments or bindings change. */
 static void settle(struct gl_context *c)
 {
-	gl_end_frame(c, 1);
+	gl_end_frame(c, 0);
 }
 
 static void mark_fbs_using(struct gl_context *c, GLuint rb, GLuint tex)
@@ -116,11 +118,11 @@ static void retarget(struct gl_context *c)
 					     &c->bound_fb->target : NULL) : c->win_target;
 
 	if (t != c->target) {
-		gl_end_frame(c, 1);
+		gl_end_frame(c, 0);
 		c->target = t;
 	}
 	gl_viewport_update(c);
-	c->state_dirty = 1;
+	c->state_dirty |= 2;
 }
 
 /* Rebuild f->target from its attachments and decide completeness. */
@@ -303,11 +305,14 @@ GL_API void GL_APIENTRY glGenRenderbuffersOES(GLsizei n, GLuint *names)
 	for (i = 0; i < n; i++) {
 		/* the lowest free name (next_rb_name: the lowest that may be free): see glGenTextures */
 		GLuint name = c->next_rb_name ? c->next_rb_name : 1;
+		struct gl_renderbuffer *r;
 
 		while (rb_lookup(c, name))
 			name++;
-		if (!rb_create(c, name))
+		r = rb_create(c, name);
+		if (!r)
 			GL_ERR(GL_OUT_OF_MEMORY);
+		r->gen_only = 1;
 		c->next_rb_name = name + 1;
 		names[i] = name;
 	}
@@ -315,7 +320,9 @@ GL_API void GL_APIENTRY glGenRenderbuffersOES(GLsizei n, GLuint *names)
 
 GL_API GLboolean GL_APIENTRY glIsRenderbufferOES(GLuint name)
 {
-	return rb_lookup(gl_cur, name) ? GL_TRUE : GL_FALSE;
+	struct gl_renderbuffer *r = name ? rb_lookup(gl_cur, name) : NULL;
+
+	return r && !r->gen_only ? GL_TRUE : GL_FALSE;
 }
 
 GL_API void GL_APIENTRY glBindRenderbufferOES(GLenum target, GLuint name)
@@ -324,8 +331,15 @@ GL_API void GL_APIENTRY glBindRenderbufferOES(GLenum target, GLuint name)
 
 	if (target != GL_RENDERBUFFER_OES)
 		GL_ERR(GL_INVALID_ENUM);
-	if (name && !rb_lookup(c, name) && !rb_create(c, name))
-		GL_ERR(GL_OUT_OF_MEMORY);
+	if (name) {
+		struct gl_renderbuffer *r = rb_lookup(c, name);
+
+		if (!r)
+			r = rb_create(c, name);
+		if (!r)
+			GL_ERR(GL_OUT_OF_MEMORY);
+		r->gen_only = 0;
+	}
 	c->bound_rb = name;
 }
 
@@ -460,11 +474,14 @@ GL_API void GL_APIENTRY glGenFramebuffersOES(GLsizei n, GLuint *names)
 	for (i = 0; i < n; i++) {
 		/* the lowest free name, as for renderbuffers */
 		GLuint name = c->next_fb_name ? c->next_fb_name : 1;
+		struct gl_framebuffer *f;
 
 		while (fb_lookup(c, name))
 			name++;
-		if (!fb_create(c, name))
+		f = fb_create(c, name);
+		if (!f)
 			GL_ERR(GL_OUT_OF_MEMORY);
+		f->gen_only = 1;
 		c->next_fb_name = name + 1;
 		names[i] = name;
 	}
@@ -472,7 +489,9 @@ GL_API void GL_APIENTRY glGenFramebuffersOES(GLsizei n, GLuint *names)
 
 GL_API GLboolean GL_APIENTRY glIsFramebufferOES(GLuint name)
 {
-	return fb_lookup(gl_cur, name) ? GL_TRUE : GL_FALSE;
+	struct gl_framebuffer *f = name ? fb_lookup(gl_cur, name) : NULL;
+
+	return f && !f->gen_only ? GL_TRUE : GL_FALSE;
 }
 
 GL_API void GL_APIENTRY glBindFramebufferOES(GLenum target, GLuint name)
@@ -486,6 +505,7 @@ GL_API void GL_APIENTRY glBindFramebufferOES(GLenum target, GLuint name)
 		f = fb_lookup(c, name);
 		if (!f && !(f = fb_create(c, name)))
 			GL_ERR(GL_OUT_OF_MEMORY);
+		f->gen_only = 0;
 	}
 	if (f == c->bound_fb)
 		return;
@@ -643,13 +663,13 @@ GL_API void GL_APIENTRY glGenerateMipmapOES(GLenum target)
 	if (!t->store)
 		GL_ERR(GL_INVALID_OPERATION);
 	if (c->bound_fb && c->bound_fb->color_tex == t->name)
-		settle(c);
+		gl_end_frame(c, 1);
 	gl_tex_generate_mipmap(c, t);
 }
 
 /*
  * GL_EXT_discard_framebuffer: the colour contents are not needed any more
- * (iOS apps call it before or after presenting), so the next scene on the
+ * (applications call it before or after presenting), so the next scene on the
  * target need not load them. A scene still open keeps its draws: discarding
  * then only applies to depth, which a new scene never loads anyway.
  */

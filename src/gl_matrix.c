@@ -161,12 +161,12 @@ GL_API void GL_APIENTRY glLoadIdentity(void)
 
 GL_API void GL_APIENTRY glLoadMatrixf(const GLfloat *m)
 {
-	memcpy(cur_matrix(gl_cur), m, sizeof(mat4));
+	memcpy(cur_matrix(gl_cur_int), m, sizeof(mat4));
 }
 
 GL_API void GL_APIENTRY glMultMatrixf(const GLfloat *m)
 {
-	float *cm = cur_matrix(gl_cur);
+	float *cm = cur_matrix(gl_cur_int);
 
 	mat4_mul(cm, cm, m);
 }
@@ -322,7 +322,7 @@ GL_API void GL_APIENTRY glOrthof(GLfloat l, GLfloat r, GLfloat b, GLfloat t, GLf
 /* fixed-point variants */
 GL_API void GL_APIENTRY glLoadMatrixx(const GLfixed *m)
 {
-	float *f = cur_matrix(gl_cur);	/* (straight in: games load one a draw) */
+	float *f = cur_matrix(gl_cur_int);	/* (straight in: games load one a draw) */
 	int i;
 
 	for (i = 0; i < 16; i += 4) {	/* four at a time: the conversions overlap (see mat4_mul) */

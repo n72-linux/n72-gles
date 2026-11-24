@@ -338,6 +338,7 @@ EGLAPI EGLBoolean EGLAPIENTRY eglChooseConfig(EGLDisplay d, const EGLint *attrib
 					      EGLint size, EGLint *num)
 {
 	EGLint want_depth = 0, want_stencil = 0, want_alpha = 0, want_id = 0, surf = EGL_WINDOW_BIT;
+	EGLint want_r = 0, want_g = 0, want_b = 0, want_buf = 0;
 	EGLint rtype = EGL_OPENGL_ES_BIT, samples = 0, want_visual = EGL_DONT_CARE, i, n = 0;
 	int order[NCONFIGS] = { 1, 3, 0, 2 };	/* smaller depth first (EGL sort rule) */
 
@@ -357,10 +358,11 @@ EGLAPI EGLBoolean EGLAPIENTRY eglChooseConfig(EGLDisplay d, const EGLint *attrib
 		case EGL_SURFACE_TYPE: surf = v; break;
 		case EGL_RENDERABLE_TYPE: rtype = v; break;
 		case EGL_SAMPLES: case EGL_SAMPLE_BUFFERS: samples = v; break;
-		case EGL_RED_SIZE: case EGL_GREEN_SIZE: case EGL_BLUE_SIZE:
-			if (v > 8) return fail(EGL_BAD_ATTRIBUTE);
-			break;
-		case EGL_BUFFER_SIZE: case EGL_LEVEL: case EGL_NATIVE_RENDERABLE: case EGL_CONFIG_CAVEAT:
+		case EGL_RED_SIZE: want_r = v; break;
+		case EGL_GREEN_SIZE: want_g = v; break;
+		case EGL_BLUE_SIZE: want_b = v; break;
+		case EGL_BUFFER_SIZE: want_buf = v; break;
+		case EGL_LEVEL: case EGL_NATIVE_RENDERABLE: case EGL_CONFIG_CAVEAT:
 		case EGL_NATIVE_VISUAL_TYPE: case EGL_TRANSPARENT_TYPE: case EGL_MIN_SWAP_INTERVAL:
 		case EGL_MAX_SWAP_INTERVAL: case EGL_BIND_TO_TEXTURE_RGB: case EGL_BIND_TO_TEXTURE_RGBA:
 		case EGL_LUMINANCE_SIZE: case EGL_ALPHA_MASK_SIZE: case EGL_COLOR_BUFFER_TYPE:
@@ -369,8 +371,13 @@ EGLAPI EGLBoolean EGLAPIENTRY eglChooseConfig(EGLDisplay d, const EGLint *attrib
 		default:
 			return fail(EGL_BAD_ATTRIBUTE);
 		}
+		if (v < EGL_DONT_CARE && attribs[i] != EGL_NATIVE_VISUAL_ID &&
+		    attribs[i] != EGL_NATIVE_VISUAL_TYPE && attribs[i] != EGL_CONFIG_CAVEAT &&
+		    attribs[i] != EGL_TRANSPARENT_TYPE && attribs[i] != EGL_COLOR_BUFFER_TYPE)
+			return fail(EGL_BAD_ATTRIBUTE);
 	}
-	if (want_stencil > 0 || want_alpha > 0 || samples > 0 || (rtype & ~EGL_OPENGL_ES_BIT) ||
+	if (want_r > 8 || want_g > 8 || want_b > 8 || want_buf > 24 ||
+	    want_stencil > 0 || want_alpha > 0 || samples > 0 || (rtype & ~EGL_OPENGL_ES_BIT) ||
 	    (surf & ~(EGL_WINDOW_BIT | EGL_PBUFFER_BIT | EGL_PIXMAP_BIT))) {
 		*num = 0;
 		return EGL_TRUE;
@@ -378,7 +385,7 @@ EGLAPI EGLBoolean EGLAPIENTRY eglChooseConfig(EGLDisplay d, const EGLint *attrib
 	for (i = 0; i < NCONFIGS; i++) {
 		int k = order[i];
 
-		if (want_depth > 0 && !configs[k].depth_size)
+		if (want_depth > 0 && configs[k].depth_size < want_depth)
 			continue;	/* only the depth configs satisfy it */
 		if (want_id && configs[k].id != want_id)
 			continue;
@@ -405,53 +412,6 @@ static struct egl_surface *surface_new(struct egl_display *dp, const struct egl_
 	s->cfg = cfg;
 	s->swap_interval = 1;
 	return s;
-}
-
-/*
- * Debugging: N72_GLES_DUMP=dir writes every N72_GLES_DUMP_EVERY'th (60)
- * presented window frame to dir/frame-K.ppm, K cycling through
- * N72_GLES_DUMP_KEEP (3) slots: a frame is 460 KB, and /tmp is RAM (a
- * dump that kept every frame once filled the iPod's memory and froze it).
- */
-static void dump_frame(struct egl_surface *s)
-{
-	static const char *dir;
-	static int every = -1, keep;
-	static unsigned n, slot;
-	char path[256];
-	struct be_target *t = &s->target;
-	FILE *f;
-	uint32_t x, y;
-
-	if (every < 0) {
-		const char *e = getenv("N72_GLES_DUMP_EVERY");
-
-		dir = getenv("N72_GLES_DUMP");
-		every = e ? atoi(e) : 60;
-		if (every < 1)
-			every = 1;
-		e = getenv("N72_GLES_DUMP_KEEP");
-		keep = e ? atoi(e) : 3;
-		if (keep < 1)
-			keep = 1;
-	}
-	if (!dir || !t->cpu || n++ % (unsigned)every)
-		return;
-	if (s->ctx->gl.be && s->ctx->gl.be->ops->target_cpu_read)
-		s->ctx->gl.be->ops->target_cpu_read(s->ctx->gl.be, t);
-	snprintf(path, sizeof(path), "%s/frame-%u.ppm", dir, slot++ % (unsigned)keep);
-	f = fopen(path, "wb");
-	if (!f)
-		return;
-	fprintf(f, "P6\n%u %u\n255\n", t->width, t->height);
-	for (y = 0; y < t->height; y++)
-		for (x = 0; x < t->width; x++) {
-			uint32_t p = ((const uint32_t *)((const char *)t->cpu + (size_t)y * t->stride))[x];
-			unsigned char rgb[3] = { p >> 16 & 0xff, p >> 8 & 0xff, p & 0xff };
-
-			fwrite(rgb, 1, 3, f);
-		}
-	fclose(f);
 }
 
 static void surface_set_buffer(struct egl_surface *s, int idx)
@@ -743,7 +703,7 @@ int n72_egl_pixmap_retarget(void *surface, const struct n72_native_pixmap *p)
 	if (s->ctx) {
 		gl_set_window_target(&s->ctx->gl, &s->target);
 		gl_viewport_update(&s->ctx->gl);
-		s->ctx->gl.state_dirty = 1;
+		s->ctx->gl.state_dirty |= 2;
 	}
 	return 0;
 }
@@ -965,7 +925,7 @@ EGLAPI EGLBoolean EGLAPIENTRY eglMakeCurrent(EGLDisplay d, EGLSurface draw, EGLS
 	}
 	/* release the old binding */
 	if (cur_ctx) {
-		gl_end_frame(&cur_ctx->gl, 1);
+		gl_end_frame(&cur_ctx->gl, 0);
 		if (cur_ctx->draw) {
 			cur_ctx->draw->ctx = NULL;
 			cur_ctx->draw = NULL;
@@ -977,7 +937,7 @@ EGLAPI EGLBoolean EGLAPIENTRY eglMakeCurrent(EGLDisplay d, EGLSurface draw, EGLS
 		c->draw = s;
 		s->ctx = c;
 		gl_set_window_target(&c->gl, s->target.cpu ? &s->target : NULL);
-		gl_cur = &c->gl;
+		gl_set_cur(&c->gl);
 		if (!c->ever_current) {
 			c->ever_current = 1;
 			c->gl.vp_x = c->gl.vp_y = 0;
@@ -988,7 +948,7 @@ EGLAPI EGLBoolean EGLAPIENTRY eglMakeCurrent(EGLDisplay d, EGLSurface draw, EGLS
 			c->gl.sc_h = s->height;
 		}
 		gl_viewport_update(&c->gl);
-		c->gl.state_dirty = 1;
+		c->gl.state_dirty |= 2;
 	} else {
 		gl_make_none_current();
 	}
@@ -1051,7 +1011,6 @@ EGLAPI EGLBoolean EGLAPIENTRY eglSwapBuffers(EGLDisplay d, EGLSurface surface)
 		/* swapped again without drawing: a (stale) buffer is presented all the same, as Mesa does */
 		if (s->need_buffer && surface_prepare(&s->target))
 			return fail(EGL_BAD_ALLOC);	/* the client holds every buffer */
-		dump_frame(s);
 		s->present.ops->present(&s->present, s->cur_buf, s->swap_interval);
 		if (s->present.ops->late_acquire) {
 			s->need_buffer = 1;	/* taken when the next frame begins (surface_prepare) */
@@ -1121,6 +1080,27 @@ EGLAPI __eglMustCastToProperFunctionPointerType EGLAPIENTRY eglGetProcAddress(co
 		if (!strcmp(name, fns[i].name))
 			return fns[i].f;
 	return NULL;
+}
+
+int present_write_ppm(const char *path, const struct be_target *t)
+{
+	FILE *f = fopen(path, "wb");
+	uint32_t x, y;
+
+	if (!f)
+		return -1;
+	fprintf(f, "P6\n%u %u\n255\n", t->width, t->height);
+	for (y = 0; y < t->height; y++) {
+		const uint32_t *row = (const uint32_t *)((const uint8_t *)t->cpu + (size_t)y * t->stride);
+
+		for (x = 0; x < t->width; x++) {
+			uint8_t rgb[3] = { row[x] >> 16 & 0xff, row[x] >> 8 & 0xff, row[x] & 0xff };
+
+			fwrite(rgb, 1, 3, f);
+		}
+	}
+	fclose(f);
+	return 0;
 }
 
 /* n72 extra: the current draw target's pixels (for tests and frame dumps) */

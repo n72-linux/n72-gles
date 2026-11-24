@@ -23,7 +23,7 @@ static void set_array(struct gl_array *a, GLint size, GLenum type, GLsizei strid
 	a->stride = stride;
 	a->real_stride = stride ? stride : size * ts;
 	a->ptr = ptr;
-	a->buffer = gl_cur->array_buffer;
+	a->buffer = gl_cur_int->array_buffer;
 }
 
 GL_API void GL_APIENTRY glVertexPointer(GLint size, GLenum type, GLsizei stride, const void *ptr)
@@ -34,7 +34,7 @@ GL_API void GL_APIENTRY glVertexPointer(GLint size, GLenum type, GLsizei stride,
 		GL_ERR(GL_INVALID_ENUM);
 	if (stride < 0)
 		GL_ERR(GL_INVALID_VALUE);
-	set_array(&gl_cur->va_vertex, size, type, stride, ptr);
+	set_array(&gl_cur_int->va_vertex, size, type, stride, ptr);
 }
 
 GL_API void GL_APIENTRY glNormalPointer(GLenum type, GLsizei stride, const void *ptr)
@@ -43,7 +43,7 @@ GL_API void GL_APIENTRY glNormalPointer(GLenum type, GLsizei stride, const void 
 		GL_ERR(GL_INVALID_ENUM);
 	if (stride < 0)
 		GL_ERR(GL_INVALID_VALUE);
-	set_array(&gl_cur->va_normal, 3, type, stride, ptr);
+	set_array(&gl_cur_int->va_normal, 3, type, stride, ptr);
 }
 
 GL_API void GL_APIENTRY glColorPointer(GLint size, GLenum type, GLsizei stride, const void *ptr)
@@ -54,7 +54,7 @@ GL_API void GL_APIENTRY glColorPointer(GLint size, GLenum type, GLsizei stride, 
 		GL_ERR(GL_INVALID_ENUM);
 	if (stride < 0)
 		GL_ERR(GL_INVALID_VALUE);
-	set_array(&gl_cur->va_color, size, type, stride, ptr);
+	set_array(&gl_cur_int->va_color, size, type, stride, ptr);
 }
 
 GL_API void GL_APIENTRY glTexCoordPointer(GLint size, GLenum type, GLsizei stride, const void *ptr)
@@ -65,7 +65,7 @@ GL_API void GL_APIENTRY glTexCoordPointer(GLint size, GLenum type, GLsizei strid
 		GL_ERR(GL_INVALID_ENUM);
 	if (stride < 0)
 		GL_ERR(GL_INVALID_VALUE);
-	set_array(&gl_cur->va_tex[gl_cur->client_active_texture - GL_TEXTURE0], size, type, stride, ptr);
+	set_array(&gl_cur_int->va_tex[gl_cur_int->client_active_texture - GL_TEXTURE0], size, type, stride, ptr);
 }
 
 GL_API void GL_APIENTRY glPointSizePointerOES(GLenum type, GLsizei stride, const void *ptr)
@@ -74,12 +74,12 @@ GL_API void GL_APIENTRY glPointSizePointerOES(GLenum type, GLsizei stride, const
 		GL_ERR(GL_INVALID_ENUM);
 	if (stride < 0)
 		GL_ERR(GL_INVALID_VALUE);
-	set_array(&gl_cur->va_pointsize, 1, type, stride, ptr);
+	set_array(&gl_cur_int->va_pointsize, 1, type, stride, ptr);
 }
 
 static struct gl_array *client_array(GLenum cap)
 {
-	struct gl_context *c = gl_cur;
+	struct gl_context *c = gl_cur_int;
 
 	switch (cap) {
 	case GL_VERTEX_ARRAY: return &c->va_vertex;
@@ -240,16 +240,20 @@ GL_API void GL_APIENTRY glDeleteBuffers(GLsizei n, const GLuint *names)
 		free(b);
 		if (names[i] < c->sh->next_buffer_name)
 			c->sh->next_buffer_name = names[i];
-		if (c->array_buffer == names[i])
-			c->array_buffer = 0;
-		if (c->element_buffer == names[i])
-			c->element_buffer = 0;
-		if (c->va_vertex.buffer == names[i]) c->va_vertex.buffer = 0;
-		if (c->va_normal.buffer == names[i]) c->va_normal.buffer = 0;
-		if (c->va_color.buffer == names[i]) c->va_color.buffer = 0;
-		if (c->va_tex[0].buffer == names[i]) c->va_tex[0].buffer = 0;
-		if (c->va_tex[1].buffer == names[i]) c->va_tex[1].buffer = 0;
-		if (c->va_pointsize.buffer == names[i]) c->va_pointsize.buffer = 0;
+		for (int m = 0; m < c->sh->nmembers; m++) {
+			struct gl_context *mc = c->sh->members[m];
+
+			if (mc->array_buffer == names[i])
+				mc->array_buffer = 0;
+			if (mc->element_buffer == names[i])
+				mc->element_buffer = 0;
+			if (mc->va_vertex.buffer == names[i]) mc->va_vertex.buffer = 0;
+			if (mc->va_normal.buffer == names[i]) mc->va_normal.buffer = 0;
+			if (mc->va_color.buffer == names[i]) mc->va_color.buffer = 0;
+			if (mc->va_tex[0].buffer == names[i]) mc->va_tex[0].buffer = 0;
+			if (mc->va_tex[1].buffer == names[i]) mc->va_tex[1].buffer = 0;
+			if (mc->va_pointsize.buffer == names[i]) mc->va_pointsize.buffer = 0;
+		}
 	}
 }
 
