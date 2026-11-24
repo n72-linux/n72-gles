@@ -175,7 +175,7 @@ measured and what it costs). Everything else keeps the CPU path, draw by draw.
 | Variable | Effect |
 | --- | --- |
 | `N72_GLES_VGP=1` | use the vertex processor where the state allows |
-| `N72_GLES_VGP_STATS=1` | at exit: draws and vertices per path, and what kept draws on the CPU |
+| `N72_GLES_VGP_STATS=1` | at exit: draws and vertices per path, and what kept draws on the CPU; while running: the routing's decisions, scenes with and without the depth buffer, and every 120 frames where a frame's time went (submit ioctls: the TA phase and the wait for the GPU to take the job; explicit waits for the GPU; the rest) |
 | `N72_GLES_VGP_STRIPS=0` | indexed lists as lists (default: triangles sharing an edge are chained into strips, fewer words) |
 | `N72_GLES_VGP_MESH=0` | big non-indexed lists as they come (default: one index list per mesh, in strip order) |
 | `N72_GLES_VGP_QUADS=0` | non-indexed lists as they come (default: repeated vertices found by comparing, then strips) |

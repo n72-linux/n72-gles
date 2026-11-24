@@ -297,16 +297,63 @@ static int async_off;		/* the kernel has no MBX_TA_ASYNC */
 static int fence_off;		/* ... or no MBX_TA_FENCE */
 static uint32_t async_fenced_gpu;	/* the running job's target, fenced for the display (0: not) */
 
+/*
+ * N72_GLES_VGP_STATS=1 also prints, every 120 frames, where a frame's time went, averaged:
+ * the submit ioctls (of which the TA phase: the rest is waiting for the GPU to
+ * take the job), explicit waits for the GPU (texture writes, glFinish,
+ * presenting an unfenced buffer), and the rest of the frame (the caller's own
+ * work, the CPU path, building the stream).
+ */
+static struct {
+	int on;				/* -1: not read yet */
+	uint64_t last_end;
+	uint32_t frames, scenes;
+	uint64_t frame_us, ioctl_us, ta_us, sync_us;
+} tline = { -1, 0, 0, 0, 0, 0, 0, 0 };
+
+static int tline_on(void)
+{
+	if (tline.on < 0)
+		tline.on = getenv("N72_GLES_VGP_STATS") != NULL;
+	return tline.on;
+}
+
+static void tline_frame(void)
+{
+	uint64_t now = mbx_now_us();
+	uint32_t n;
+
+	if (tline.last_end) {
+		tline.frame_us += now - tline.last_end;
+		tline.frames++;
+	}
+	tline.last_end = now;
+	n = tline.frames;
+	if (n < 120)
+		return;
+	fprintf(stderr, "n72-gles timeline: %.1f ms a frame = submit %.1f (TA %.1f, waiting for the GPU %.1f) + "
+		"GPU waits %.1f + the rest %.1f; %.2f scenes a frame\n",
+		tline.frame_us / 1000.0 / n, tline.ioctl_us / 1000.0 / n, tline.ta_us / 1000.0 / n,
+		(tline.ioctl_us > tline.ta_us ? tline.ioctl_us - tline.ta_us : 0) / 1000.0 / n, tline.sync_us / 1000.0 / n,
+		((double)tline.frame_us - (double)tline.ioctl_us - (double)tline.sync_us) / 1000.0 / n, (double)tline.scenes / n);
+	tline.frames = tline.scenes = 0;
+	tline.frame_us = tline.ioctl_us = tline.ta_us = tline.sync_us = 0;
+}
+
 static void mbx_gpu_sync(void)
 {
 	struct mbx_wait w = { 0 };
+	uint64_t t0;
 
 	if (!async_seq)
 		return;
+	t0 = tline_on() ? mbx_now_us() : 0;
 	w.wait_seq = async_seq;
 	w.timeout_ms = 1000;
 	if (mbx_wait_jobs(async_fd, &w))
 		fprintf(stderr, "be_mbx: waiting for frame %u failed: %s\n", async_seq, strerror(errno));
+	if (t0)
+		tline.sync_us += mbx_now_us() - t0;
 	async_seq = 0;
 	async_fenced_gpu = 0;
 	memset(async_frames, 0, sizeof(async_frames));
@@ -836,7 +883,7 @@ static int mbx_be_flush(struct backend *b)
 	 */
 	if (m->opt_async && !async_off && !t->sync)
 		fr.flags |= MBX_TA_ASYNC | (fence_off ? 0 : MBX_TA_FENCE);
-	t_sub = m->opt_stats ? mbx_now_us() : 0;
+	t_sub = m->opt_stats || tline_on() ? mbx_now_us() : 0;
 	ret = mbx_ta_submit(m->fd, &fr);
 	if (ret && errno == EINVAL && (fr.flags & MBX_TA_FENCE)) {
 		fence_off = 1;		/* an older kernel: no fences */
@@ -859,6 +906,11 @@ static int mbx_be_flush(struct backend *b)
 
 		nanosleep(&ts, NULL);
 		ret = mbx_ta_submit(m->fd, &fr);
+	}
+	if (tline.on > 0) {
+		tline.ioctl_us += mbx_now_us() - t_sub;
+		tline.ta_us += fr.ta_us;
+		tline.scenes++;
 	}
 	b->stat_words += m->nwords;
 	m->frame_words += m->nwords;
@@ -934,6 +986,8 @@ static void mbx_end(struct backend *b)
 	m->ending = 1;
 	mbx_be_flush(b);
 	m->ending = 0;
+	if (tline_on())
+		tline_frame();
 	b->frame_open = 0;
 	b->target = NULL;
 	b->frame_id = next_frame_id();
