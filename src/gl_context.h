@@ -10,6 +10,7 @@
 #ifndef GL_CONTEXT_H
 #define GL_CONTEXT_H
 
+#include <limits.h>
 #include <stdint.h>
 #include <stddef.h>
 #ifndef GL_GLEXT_PROTOTYPES
@@ -128,7 +129,7 @@ struct be_target {
 };
 
 /*
- * Hardware transform & lighting (optional; MBX: the VGP, see n72-ramboot/VGP.md).
+ * Hardware transform & lighting (optional; MBX VGPLite vertex processor).
  * The front end hands over the client arrays as they are plus the matrices
  * and light constants; the backend clips, culls and lights. Triangles only.
  */
@@ -194,7 +195,7 @@ struct be_ops {
 		      int x, int y, int w, int h);	/* rect in target pixels, y down */
 	void (*state)(struct backend *, const struct be_state *);
 	void (*draw)(struct backend *, enum be_prim, const struct be_vertex *, int n, float size);
-	void (*draw_quad)(struct backend *, const struct be_vertex q[4]);
+	void (*draw_quad)(struct backend *, const struct be_vertex q[4], int exact_nearest);
 	int (*flush)(struct backend *);		/* submit what is pending; the target stays bound */
 	int (*finish)(struct backend *);	/* flush and wait */
 	void (*end)(struct backend *);		/* finish + unbind */
@@ -264,11 +265,9 @@ struct gl_texture {
 	uint32_t level_off[11];		/* byte offset of each level */
 	uint32_t gpu, handle;		/* MBX */
 	int twiddled;
-	int has_alpha;			/* some texel uploaded so far is not fully opaque (or unknown: render targets);
-					 * kept only with N72_GLES_STATE_STATS, whose table shows it */
+	int has_alpha;			/* some texel uploaded so far is not fully opaque (or unknown: render targets) */
 	int rt;				/* attached to a framebuffer object: linear ARGB8888, uncached */
 	struct be_extent ext;		/* as a render target (be_target.ext) */
-	int linear;			/* a stream kept in rows (N72_GLES_STREAM_LINEAR): the backend must not twiddle it */
 	int uploads;			/* level-0 re-uploads into the same storage (streamed textures) */
 	uint32_t used_frame;		/* backend frame number that last referenced it */
 	uint32_t gen;			/* bumped on parameter/storage changes (detected by gl_update_bstate) */
@@ -327,6 +326,7 @@ struct gl_rt_ops {
 
 struct gl_renderbuffer {
 	GLuint name;
+	uint8_t gen_only;		/* from glGenRenderbuffersOES, not bound yet */
 	GLenum format;			/* 0 until RenderbufferStorage */
 	int w, h;
 	struct be_target store;		/* colour: cpu/gpu/handle/stride; depth: depth_* */
@@ -336,6 +336,7 @@ struct gl_renderbuffer {
 
 struct gl_framebuffer {
 	GLuint name;
+	uint8_t gen_only;		/* from glGenFramebuffersOES, not bound yet */
 	GLuint color_rb, color_tex, depth_rb;	/* attachments (0 = none) */
 	int color_level;
 	struct be_target target;	/* composed from the attachments when complete */
@@ -411,7 +412,7 @@ struct gl_context {
 
 	/* enables */
 	GLboolean en_lighting, en_cull, en_depth, en_blend, en_alpha, en_scissor,
-		  en_fog, en_normalize, en_rescale, en_color_material, en_dither,
+		  en_stencil, en_fog, en_normalize, en_rescale, en_color_material, en_dither,
 		  en_tex[GLES_MAX_TEX_UNITS], en_clip[GLES_MAX_CLIP_PLANES],
 		  en_poly_offset, en_multisample, en_point_smooth, en_line_smooth,
 		  en_sample_alpha_to_coverage, en_sample_alpha_to_one, en_sample_coverage,
@@ -480,12 +481,12 @@ struct gl_context {
 	int out_cap, out_n;
 	struct be_tl tl;		/* scratch for gl_vgp_draw (avoids ~700 B stack frame & canary) */
 
-	/* options (env N72_GLES_*) */
+	/* options */
 	int opt_hw_scissor;		/* GL_SCISSOR_TEST on VGP: 0 never, 1 always, 2 where the mask is cheap (gl_hw_scissor) */
 	int opt_vp_scissor;		/* a viewport that does not cover the target: hardware scissor to it, draws stay on the
 					 * VGP. 0 never, 1 always, 2 where the mask is cheap (gl_vp_scissor) */
 	int scissor_empty;		/* the hardware scissor leaves nothing: draws are dropped (set with bstate) */
-	int opt_vgp;			/* N72_GLES_VGP: hardware transform & lighting where the backend has it */
+	int opt_vgp;			/* hardware transform & lighting where the backend has it */
 	float guard_band;
 };
 
@@ -499,7 +500,7 @@ struct xvert {
 };
 
 GL_API void GL_APIENTRY glRenderbufferWindowBackedN72(GLuint name, GLboolean on);
-extern struct gl_context *gl_cur;	/* exported for device tests (vgp_device); kept in sync with hidden gl_cur_int */
+extern struct gl_context *gl_cur;	/* current context (for device tests and static links); internal code reads gl_cur_int */
 
 /*
  * Hidden: internal symbols of the shared library are not interposable,
@@ -528,7 +529,7 @@ extern unsigned gl_window_gen;		/* bumped whenever a window surface moves to a n
 void gl_fbo_window_check(struct gl_context *c);
 int gl_fbo_on_window(struct gl_context *c);
 void gl_gpu_sync(struct gl_context *c);
-extern int gl_opt_fast_upload, gl_opt_stream_linear;	/* gl_texture.c; -1: from the environment */
+extern int gl_opt_fast_upload;	/* gl_texture.c */
 void gl_update_mv_derived(struct gl_context *c);
 
 /* The normal matrix, its scale and "is the modelview the identity": only lighting, fog and clip planes ask. */
@@ -542,7 +543,11 @@ void gl_pgo_tick(void);	/* profile-generating build: a frame or a glFinish went 
 #else
 static inline void gl_pgo_tick(void) {}
 #endif
-void gl_state_stats(struct gl_context *c, int count);	/* N72_GLES_STATE_STATS */	/* CPU access to GPU memory follows */	/* a window-backed bound FBO follows the window's buffer */
+#ifdef N72_GLES_DEBUG
+void gl_state_stats(struct gl_context *c, int count);
+#else
+static inline void gl_state_stats(struct gl_context *c, int count) { (void)c; (void)count; }
+#endif
 void gl_fbo_validate(struct gl_context *c);	/* recompose the bound FBO's target if needed */
 /* gl_texture.c */
 int gl_tex_make_rt(struct gl_context *c, struct gl_texture *t);
@@ -561,10 +566,9 @@ static inline int gl_scissor_clips(const struct gl_context *c)
 }
 
 /*
- * The hardware scissor for GL_SCISSOR_TEST (N72_GLES_HW_SCISSOR, see
- * gl_update_bstate): by default on window/renderbuffer targets and on
- * small-frame RT textures when the VGP is on, so scissored draws stay on
- * hardware T&L without paying a full-texture mask on huge RT textures.
+ * Hardware scissor for GL_SCISSOR_TEST (see gl_update_bstate): enabled by default on
+ * window/renderbuffer targets and on small-frame RT textures when VGP is active, so
+ * scissored draws stay on hardware T&L without paying a full-texture mask on large RTs.
  */
 static inline int gl_hw_scissor(const struct gl_context *c)
 {
@@ -574,10 +578,9 @@ static inline int gl_hw_scissor(const struct gl_context *c)
 }
 
 /*
- * The hardware scissor for a viewport smaller than the target
- * (N72_GLES_VP_SCISSOR, see gl_update_bstate): by default where the scene is
- * submitted as a frame of the viewport's corner, so the mask covers a few
- * tiles and not the whole target.
+ * Hardware scissor for a viewport smaller than the target (see gl_update_bstate):
+ * enabled by default where the scene is submitted as a frame of the viewport corner,
+ * keeping the mask small instead of covering the entire target.
  */
 static inline int gl_vp_scissor(const struct gl_context *c)
 {
@@ -647,5 +650,18 @@ static inline float clampf(float v, float lo, float hi)
 }
 
 #define X_TO_F(x) ((float)(x) * (1.0f / 65536.0f))
+
+static inline GLfixed gl_f2x(float f)
+{
+	double d = (double)f * 65536.0;
+
+	if (!(d == d))
+		return 0;
+	if (d <= (double)INT32_MIN)
+		return INT32_MIN;
+	if (d >= (double)INT32_MAX)
+		return INT32_MAX;
+	return (GLfixed)d;
+}
 
 #endif

@@ -2,15 +2,14 @@
 /*
  * n72-gles: MBX Lite tile-accelerator backend.
  *
- * Builds the TA word stream MBXGLEngine would build for the passthrough
- * vertex format (screen-space vertices, see n72-ramboot/GPU.md "Real 3D")
- * and submits it with the render node's TA_FRAME ioctl: one scene per frame (or per
- * glFlush / glFinish / glReadPixels / texture hazard, the later scenes
- * loading the colour and depth buffers left by the earlier ones).
+ * Builds the TA word stream for passthrough screen-space vertices and submits
+ * it with DRM_IOCTL_APPLE_MBX_TA_FRAME: one scene per frame (or per glFlush /
+ * glFinish / glReadPixels / texture hazard, later scenes loading the colour and
+ * depth buffers left by earlier ones).
  *
- * Word encodings (GPU.md and the MBXGLEngine decompile):
+ * Word encodings:
  *   state block   0x10000000 | present bits: 0 ISP, 1 TSP, 2 tex unit 0 (3
- *                 words), 4 region clip, 5 VGP input format, 6 ctx+0x68
+ *                 words), 4 region clip, 5 VGP input format, 6 blend state
  *   ISP           31:29 src blend, 28:26 dst blend, 25 blend unit, 24/23 fog,
  *                 22 Gouraud, 21 always set, 19:17 texture passes, 14:13
  *                 object type (01 translucent, 10 punch-through), 11:9 depth
@@ -24,9 +23,9 @@
  *                 word 0xb00e4000; vertices 0, x, y, z, colour[, u, v]; 2
  *                 ends a primitive inside a block, 3 ends the block
  *
- * Hardware transform & lighting (draw_tl, N72_GLES_VGP=1; n72-ramboot/VGP.md):
+ * Hardware transform & lighting (draw_tl):
  * object-space vertices straight from the client arrays, transformed, lit
- * and clipped by the vertex processor running one program of ours:
+ * and clipped by the VGPLite vertex processor:
  *   0x80000004, def              section slot 2: start/end address, constant page hint
  *   0x90000000 | first << 16 | last, 2 words per instruction
  *   0xa0000000 | first << 16 | last, 4 floats per constant register
@@ -43,12 +42,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <linux/apple-mbx.h>
+#include <drm/apple_mbx_drm.h>
 #include "be_mbx_priv.h"
-#include "mbxmem.h"
+#include <n72mbxmem.h>
 #include "pixfmt.h"
 
-/* texture combine words [unit 0][class][env] (MBXGLEngine _aui32LayerBlendWord) */
+/* texture combine words [unit 0][class][env] */
 static const uint32_t combine_tab[5][5] = {
 	{ 0xc6084610, 0xc6087610, 0xc6084610, 0xc6087610, 0xc6084610 },	/* A8 */
 	{ 0x86086610, 0xd6086610, 0x84e06610, 0xd6086610, 0xc6806610 },	/* L8 */
@@ -73,9 +72,14 @@ uint64_t mbx_now_us(void)
 
 int mbx_env_int(const char *n, int def)
 {
+#if defined(N72_HOST) || defined(N72_GLES_DEBUG)
 	const char *e = getenv(n);
 
 	return e ? (int)strtol(e, NULL, 0) : def;
+#else
+	(void)n;
+	return def;
+#endif
 }
 
 /* ----------------------------------------------------------- the stream */
@@ -125,7 +129,7 @@ void mbx_end_block(struct mbx_backend *m)
 	m->block_strip = 0;
 }
 
-/* The scene start iOS sends: region clip control, then the PRN739 dummy triangle. */
+/* Scene start: region clip control, followed by the hardware dummy triangle. */
 static void preamble(struct mbx_backend *m)
 {
 	m->nwords = 0;
@@ -138,8 +142,10 @@ static void preamble(struct mbx_backend *m)
 	put(m, 0); put(m, fbits(-1.f)); put(m, 0); put(m, 0); put(m, 0);
 	put(m, 3);
 	m->preamble_words = m->nwords;
+#ifdef N72_GLES_DEBUG
 	if (m->opt_stats)
 		m->t_scene = mbx_now_us();
+#endif
 	m->drew = 0;
 	m->scene_depth = 0;
 	m->have_state = 0;
@@ -255,7 +261,7 @@ static int mbx_tex_alloc(struct backend *b, struct gl_texture *t)
 	struct mbx_backend *m = (struct mbx_backend *)b;
 	struct mbx_buf buf;
 	int pvrtc = pixfmt_is_pvrtc(t->fmt);
-	int twiddled = pvrtc || (m->opt_twiddle && !t->rt && !t->linear), i, ww, hh;
+	int twiddled = pvrtc || (m->opt_twiddle && !t->rt), i, ww, hh;
 	uint32_t off = 0, bpp = pixfmt_bpp(t->fmt);
 
 	if (t->levels > 1 && (!m->opt_mipmap || !twiddled))
@@ -318,13 +324,10 @@ static uint32_t async_frames[ASYNC_FRAMES];
 static unsigned async_frames_at;
 static uint32_t async_fenced_gpu;	/* the running job's target, fenced for the display (0: not) */
 
+#ifdef N72_GLES_DEBUG
 /*
- * N72_GLES_VGP_STATS=1 also prints, every 120 frames, where a frame's time went, averaged:
- * the submit ioctls (a synchronous frame's include its TA phase; an
- * asynchronous one's are the stream's copy into the kernel and the wait for a
- * free slot in its queue), explicit waits for the GPU (texture writes,
- * glFinish, presenting an unfenced buffer), and the rest of the frame (the
- * caller's own work and the driver's on the CPU).
+ * N72_GLES_VGP_STATS=1 prints every 120 frames where frame time went, averaged:
+ * submit ioctls, explicit GPU waits, and remaining CPU work.
  */
 static struct {
 	int on;				/* -1: not read yet */
@@ -363,21 +366,28 @@ static void tline_frame(void)
 	tline.frames = tline.scenes = 0;
 	tline.frame_us = tline.ioctl_us = tline.ta_us = tline.sync_us = 0;
 }
+#endif
 
 static void mbx_gpu_sync(void)
 {
 	struct mbx_wait w = { 0 };
+#ifdef N72_GLES_DEBUG
 	uint64_t t0;
+#endif
 
 	if (!async_seq)
 		return;
+#ifdef N72_GLES_DEBUG
 	t0 = tline_on() ? mbx_now_us() : 0;
+#endif
 	w.wait_seq = async_seq;
 	w.timeout_ms = 1000;
 	if (mbx_wait_jobs(async_fd, &w))
 		fprintf(stderr, "be_mbx: waiting for frame %u failed: %s\n", async_seq, strerror(errno));
+#ifdef N72_GLES_DEBUG
 	if (t0)
 		tline.sync_us += mbx_now_us() - t0;
+#endif
 	async_seq = 0;
 	async_fenced_gpu = 0;
 	memset(async_frames, 0, sizeof(async_frames));
@@ -429,15 +439,9 @@ static void mbx_tex_sync(struct backend *b, struct gl_texture *t)
  */
 static void mbx_be_sync_scanout(struct backend *b, uint32_t gpu)
 {
-	static int no_fence = -1;	/* N72_GLES_NO_FENCE_PRESENT: wait anyway (read once) */
-
 	(void)b;
-	if (async_seq && async_fenced_gpu && async_fenced_gpu == gpu) {
-		if (no_fence < 0)
-			no_fence = getenv("N72_GLES_NO_FENCE_PRESENT") != NULL;
-		if (!no_fence)
-			return;
-	}
+	if (async_seq && async_fenced_gpu && async_fenced_gpu == gpu)
+		return;
 	mbx_gpu_sync();
 }
 
@@ -454,7 +458,7 @@ static void mbx_target_cpu_read(struct backend *b, struct be_target *t)
 	}
 }
 
-/* 2D engine copy (GPU.md "2D copy"): the target into a render-target texture */
+/* 2D engine copy: blit current target into a render-target texture */
 static int mbx_copy_to_tex(struct backend *b, const struct be_target *src, int sx, int sy, int w, int h,
 			   struct gl_texture *t)
 {
@@ -564,13 +568,9 @@ static void build_words(struct mbx_backend *m, const struct be_state *s, uint32_
 	} else {
 		*fmt = FMT_XYZC;
 	}
-	if (m->blend_scene && m->opt_blend_scene == 2)
-		w |= 7u << 9 | 0x80;	/* this scene is rendered without the depth buffer */
-	else {
-		w |= (uint32_t)s->depth_func << 9;
-		if (!(s->flags & BE_DEPTH_WRITE))
-			w |= 0x80;
-	}
+	w |= (uint32_t)s->depth_func << 9;
+	if (!(s->flags & BE_DEPTH_WRITE))
+		w |= 0x80;
 	if (!(s->flags & BE_COLOR_WRITE))
 		w |= 0x100;
 	*isp = w;
@@ -589,21 +589,6 @@ void mbx_state(struct backend *b, const struct be_state *s)
 	uint32_t isp, tsp, tex[3] = { 0 }, fmt, hdr;
 
 	m->cur_state = *s;
-	if (b->target->depth_gpu && m->opt_blend_scene) {
-		/*
-		 * Blended objects vanish from scenes that carry the depth buffer
-		 * (device result); render them in scenes of their own: with the depth
-		 * buffer loaded (policy 1, experiment) or without any depth buffer
-		 * (policy 2: works, but the depth test is skipped for them).
-		 */
-		int want = (s->flags & BE_BLEND) != 0;
-
-		if (want != m->blend_scene && m->drew) {
-			mbx_end_block(m);
-			b->ops->flush(b);
-		}
-		m->blend_scene = want;
-	}
 	build_words(m, s, &isp, &tsp, tex, &fmt, &hdr);
 	m->cur_isp = isp;
 	m->cur_tsp = tsp;
@@ -652,6 +637,7 @@ static void mbx_draw(struct backend *b, enum be_prim prim, const struct be_verte
 	emit_state(m, m->cur_isp, m->cur_tsp, (m->cur_state.flags & BE_TEXTURE) ? m->cur_tex : NULL, fmt);
 	m->drew = 1;
 	bb_draw(m);
+#ifdef N72_GLES_DEBUG
 	if (m->opt_state_stats) {
 		/* screen area of this draw, for the state statistics */
 		double area = 0;
@@ -662,15 +648,16 @@ static void mbx_draw(struct backend *b, enum be_prim prim, const struct be_verte
 		if (area >= 1)
 			gl_state_stats(NULL, -(int)area);
 	}
+#endif
 	switch (prim) {
 	case BE_TRIANGLES:
 		for (i = 0; i + 2 < n; i += 3) {
 			/*
 			 * A quad as two triangles (a b c)(a c d), as text and
 			 * images come: one four-vertex strip b c a d instead
-			 * (29 words rather than 42). Strips carry no cull or
-			 * offset bits (iOS: ctx[0x98] & 0x8000000 | 0x40000000),
-			 * so only for the plain list header.
+			 * (29 words rather than 42). Strip headers carry no
+			 * cull or polygon offset bits, so only for plain list
+			 * headers.
 			 */
 			if (m->opt_quad_strips && i + 5 < n && m->last_hdr == HDR_LIST &&
 			    !memcmp(&v[i + 3], &v[i], sizeof(*v)) &&
@@ -715,7 +702,6 @@ static void mbx_draw(struct backend *b, enum be_prim prim, const struct be_verte
 full:
 	/* stream full: render what we have and continue in a new scene */
 	mbx_end_block(m);
-	m->splitting = 1;
 	b->ops->flush(b);
 	if (mbx_reserve(m, (uint32_t)n * 8 + 64) == 0) {
 		mbx_state(b, &m->cur_state);
@@ -738,12 +724,13 @@ static inline uint32_t *put_vertex_ptr(uint32_t *w, const struct be_vertex *v, u
 	return w + 5;
 }
 
-static void mbx_draw_quad(struct backend *b, const struct be_vertex q[4])
+static void mbx_draw_quad(struct backend *b, const struct be_vertex q[4], int exact_nearest)
 {
 	struct mbx_backend *m = (struct mbx_backend *)b;
 	uint32_t fmt = m->cur_fmt;
 	int vw = fmt == FMT_XYZCUV ? 7 : 5;
 	int textured = (m->cur_state.flags & BE_TEXTURE) != 0;
+	uint32_t tex1 = (textured && exact_nearest) ? (m->cur_tex[1] & ~0x80000000u) : m->cur_tex[1];
 	uint32_t *w;
 
 	if (!b->frame_open)
@@ -756,20 +743,23 @@ static void mbx_draw_quad(struct backend *b, const struct be_vertex q[4])
 	}
 	if (mbx_reserve(m, (uint32_t)(4 * vw + 32))) {
 		mbx_end_block(m);
-		m->splitting = 1;
 		b->ops->flush(b);
 		if (mbx_reserve(m, (uint32_t)(4 * vw + 32)) == 0) {
 			mbx_state(b, &m->cur_state);
-			mbx_draw_quad(b, q);
+			mbx_draw_quad(b, q, exact_nearest);
 		}
 		return;
 	}
 	if (!m->have_state || m->cur_isp != m->last_isp || m->cur_tsp != m->last_tsp || fmt != m->last_fmt ||
-	    (textured && (m->cur_tex[0] != m->last_tex[0] || m->cur_tex[1] != m->last_tex[1] ||
-			  m->cur_tex[2] != m->last_tex[2])))
-		emit_state(m, m->cur_isp, m->cur_tsp, textured ? m->cur_tex : NULL, fmt);
+	    (textured && (m->cur_tex[0] != m->last_tex[0] || tex1 != m->last_tex[1] ||
+			  m->cur_tex[2] != m->last_tex[2]))) {
+		uint32_t tex[3] = { m->cur_tex[0], tex1, m->cur_tex[2] };
+
+		emit_state(m, m->cur_isp, m->cur_tsp, textured ? tex : NULL, fmt);
+	}
 	m->drew = 1;
 	bb_draw(m);
+#ifdef N72_GLES_DEBUG
 	if (m->opt_state_stats) {
 		double area = fabs((double)(q[1].x - q[0].x) * (q[2].y - q[0].y) -
 				   (double)(q[2].x - q[0].x) * (q[1].y - q[0].y)) * 0.5 +
@@ -779,6 +769,7 @@ static void mbx_draw_quad(struct backend *b, const struct be_vertex q[4])
 		if (area >= 1)
 			gl_state_stats(NULL, -(int)area);
 	}
+#endif
 	if (m->block_tris && (!m->block_strip || m->opt_quad_strips == 2))
 		mbx_end_block(m);
 	w = &m->words[m->nwords];
@@ -840,14 +831,8 @@ static void mbx_clear(struct backend *b, uint32_t mask, uint32_t abgr, float dep
 	 */
 	if (m->nwords + 96 > m->cap && mbx_reserve(m, 96)) {
 		mbx_end_block(m);
-		m->splitting = 1;
 		b->ops->flush(b);
 	}
-	if (m->blend_scene && m->drew) {	/* back to a normal scene first */
-		mbx_end_block(m);
-		b->ops->flush(b);
-	}
-	m->blend_scene = 0;
 	if (!m->drew && (mask & GL_COLOR_BUFFER_BIT) && !(mask & BE_CLEAR_MASKED) && full && !m->submitted)
 		m->full_clear_first = 1;
 	if (mask & GL_COLOR_BUFFER_BIT) {
@@ -898,9 +883,7 @@ static void mbx_begin(struct backend *b, struct be_target *t)
 	m->submitted = 0;
 	m->depth_stored = 0;
 	m->last_hdr = HDR_LIST;
-	m->blend_scene = 0;
 	m->b.state_epoch++;
-	m->splitting = 0;
 	preamble(m);
 }
 
@@ -909,15 +892,15 @@ static int mbx_be_flush(struct backend *b)
 	struct mbx_backend *m = (struct mbx_backend *)b;
 	struct be_target *t = b->target;
 	struct mbx_ta_frame fr;
+#ifdef N72_GLES_DEBUG
 	uint64_t t_sub;
+#endif
 	int use_depth, ret;
 
-	if (!b->frame_open || !m->drew) {
-		m->splitting = 0;
+	if (!b->frame_open || !m->drew)
 		return 0;
-	}
 	mbx_end_block(m);
-	use_depth = t->depth_gpu && m->scene_depth && !(m->blend_scene && m->opt_blend_scene == 2);
+	use_depth = t->depth_gpu && m->scene_depth;
 	if (mbx_reserve(m, 2))
 		return -1;
 	put(m, 0xf0000000);
@@ -979,6 +962,7 @@ static int mbx_be_flush(struct backend *b)
 		else
 			m->depth_stored = 1;
 	}
+#ifdef N72_GLES_DEBUG
 	if (t->depth_gpu) {
 		/* N72_GLES_VGP_STATS=1: how many scenes of targets with a depth buffer went without it */
 		static int on = -1;
@@ -997,6 +981,7 @@ static int mbx_be_flush(struct backend *b)
 			}
 		}
 	}
+#endif
 	if (!m->submitted && (m->full_clear_first || t->undefined))
 		fr.flags |= MBX_TA_DISCARD;
 	if (m->bg_clear) {
@@ -1004,6 +989,7 @@ static int mbx_be_flush(struct backend *b)
 		fr.clear_color = m->bg_clear_argb;
 		fr.clear_depth = m->bg_clear_depth;
 	}
+#ifdef N72_GLES_DEBUG
 	if (m->opt_verbose) {
 		uint32_t i;
 
@@ -1013,38 +999,38 @@ static int mbx_be_flush(struct backend *b)
 			for (i = 0; i < m->nwords; i++)
 				fprintf(stderr, "  ta[%4u] = %08x\n", i, m->words[i]);
 	}
+#endif
 	/*
-	 * Pixmaps (n72-ui's labels) go synchronously: their owner reads them
-	 * back at once, and the kernel runs a synchronous frame ahead of
-	 * queued ones instead of behind a game's queue.
+	 * Synchronous targets (e.g. external pixmaps) bypass the async queue so
+	 * CPU readbacks see finished pixels immediately.
 	 */
 	if (m->opt_async && !t->sync)
 		fr.flags |= MBX_TA_ASYNC | MBX_TA_FENCE;
 	fr.flags |= MBX_TA_GEM_WORDS;
+#ifdef N72_GLES_DEBUG
 	t_sub = m->opt_stats || tline_on() ? mbx_now_us() : 0;
+#endif
 	ret = mbx_ta_submit(m->fd, &fr);
+#ifdef N72_GLES_DEBUG
 	if (tline.on > 0) {
 		tline.ioctl_us += mbx_now_us() - t_sub;
 		tline.ta_us += fr.ta_us;
 		tline.scenes++;
 	}
+#endif
 	b->stat_words += m->nwords;
-	m->frame_words += m->nwords;
-	if (m->splitting)
-		m->frame_splits++;
-	else
-		mbx_tl_budget_update(m);
-	m->splitting = 0;
 	b->stat_ta_us += fr.ta_us;
 	if (!(fr.flags & MBX_TA_ASYNC))
 		b->stat_render_us += fr.render_us;
 	if (ret)
-		fprintf(stderr, "be_mbx: MBX_IOC_TA_FRAME failed: %s, stage %u status %08x (%u words)\n",
+		fprintf(stderr, "be_mbx: DRM_IOCTL_APPLE_MBX_TA_FRAME failed: %s, stage %u status %08x (%u words)\n",
 			strerror(errno), fr.stage, fr.status, m->nwords);
+#ifdef N72_GLES_DEBUG
 	else if (m->opt_stats)
 		fprintf(stderr, "be_mbx: %u words, TA %u us, render %u us, ioctl %u us, since scene start %u us\n",
 			m->nwords, fr.ta_us, fr.flags & MBX_TA_ASYNC ? 0 : fr.render_us, (unsigned)(mbx_now_us() - t_sub),
 			(unsigned)(t_sub - m->t_scene));
+#endif
 	if (!ret)
 		t->undefined = 0;
 	if (t->ext) {
@@ -1074,7 +1060,7 @@ static int mbx_be_flush(struct backend *b)
 		unsigned next = (m->ta_ring_idx + 1) & (TA_RING_BUFS - 1);
 
 		async_fd = m->fd;
-		async_seq = fr.render_us;	/* seq */
+		async_seq = fr.seq;
 		async_frames[async_frames_at++ % ASYNC_FRAMES] = b->frame_id;
 		async_fenced_gpu = (fr.status & MBX_TA_STATUS_FENCED) ? fr.dst_gpu : 0;
 		m->nwords = 0;
@@ -1112,8 +1098,10 @@ static void mbx_end(struct backend *b)
 	m->ending = 1;
 	mbx_be_flush(b);
 	m->ending = 0;
+#ifdef N72_GLES_DEBUG
 	if (tline_on())
 		tline_frame();
+#endif
 	b->frame_open = 0;
 	b->target = NULL;
 	b->frame_id = next_frame_id();
@@ -1126,6 +1114,7 @@ static void mbx_destroy(struct backend *b)
 
 	if (async_fd == m->fd)
 		mbx_gpu_sync();
+	mbx_tl_meshes_free();
 	for (i = 0; i < TA_RING_BUFS; i++)
 		mbx_free(m->fd, &m->ta_ring[i]);
 	free(m);
@@ -1164,35 +1153,22 @@ struct backend *be_mbx_create(int fd)
 	m->b.frame_id = next_frame_id();
 	m->fd = fd;
 	m->opt_async = mbx_env_int("N72_GLES_ASYNC", 1);
-	m->opt_twiddle = mbx_env_int("N72_GLES_TWIDDLE", 1);	/* iOS twiddles glTexImage2D textures: linear ones fetch far slower (bilinear full-screen quad 11.1 -> 5.4 ms) */
+	m->opt_twiddle = mbx_env_int("N72_GLES_TWIDDLE", 1);	/* twiddled layout is substantially faster for GPU sampling than linear */
 	m->opt_mipmap = mbx_env_int("N72_GLES_MIPMAP", 0);
 	m->opt_quad_strips = mbx_env_int("N72_GLES_QUAD_STRIPS", 1);
 	m->opt_tl_strips = mbx_env_int("N72_GLES_VGP_STRIPS", 1);	/* indexed lists: chain triangles that share an edge into strips */
-	m->opt_state_stats = getenv("N72_GLES_STATE_STATS") != NULL;
 	m->opt_tl_mesh = mbx_env_int("N72_GLES_VGP_MESH", 1);	/* big non-indexed lists: one index list per mesh, in strip order */
-#ifdef N72_HOST
-	m->tl_split = n72_host_force_split;
-#endif
 	m->opt_tl_quads = mbx_env_int("N72_GLES_VGP_QUADS", 1);	/* non-indexed lists: repeated vertices found by comparing, then strips */
-	{
-		const char *e = getenv("N72_GLES_BLEND_SCENE");
-
-		/*
-		 * Default: blended draws share the scene and its depth buffer
-		 * (es1blendz: every depth function, depth writes on and off,
-		 * plain, RGBA- and A8-textured, matches GL). "nodepth" / "load"
-		 * keep the old workarounds for comparison.
-		 */
-		m->opt_blend_scene = e && !strcmp(e, "nodepth") ? 2 : e && !strcmp(e, "load") ? 1 : 0;
-	}
 	m->opt_small_frames = mbx_env_int("N72_GLES_SMALL_FRAMES", 1);
 	m->b.small_frames = m->opt_small_frames;
+#ifdef N72_GLES_DEBUG
+	m->opt_state_stats = getenv("N72_GLES_STATE_STATS") != NULL;
 	m->opt_verbose = mbx_env_int("N72_GLES_VERBOSE", 0);
 	m->opt_stats = mbx_env_int("N72_GLES_STATS", 0);
+#endif
 	m->max_words = (uint32_t)mbx_env_int("N72_GLES_MAX_WORDS", TA_MAX_WORDS);
 	if (m->max_words < 4096)
 		m->max_words = 4096;
-	m->tl_budget = m->max_words;
 	if (mbx_reserve(m, 4096)) {
 		free(m);
 		return NULL;

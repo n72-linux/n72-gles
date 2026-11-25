@@ -926,6 +926,65 @@ uint32_t gl_sprite_draws;
 int n72_host_no_sprites;
 #endif
 
+static inline int sp_is_int(float f)
+{
+	float r, d;
+
+	if (!(f > -1e6f && f < 1e6f))
+		return 0;
+	r = (float)(int)(f + (f >= 0.f ? 0.5f : -0.5f));
+	d = f - r;
+	return d >= -2e-3f && d <= 2e-3f;
+}
+
+static int sp_exact_nearest(const struct be_vertex q[4], const struct gl_texture *tex)
+{
+	float sw = (float)tex->sw, sh = (float)tex->sh;
+	float x0 = q[0].x, y0 = q[0].y;
+	float u0 = q[0].u * sw, v0 = q[0].v * sh;
+	float dx1 = q[1].x - x0, dy1 = q[1].y - y0;
+	float du1 = q[1].u * sw - u0, dv1 = q[1].v * sh - v0;
+	float dx2 = q[2].x - x0, dy2 = q[2].y - y0;
+	float du2 = q[2].u * sw - u0, dv2 = q[2].v * sh - v0;
+	float dx, dy, dux, dvx, duy, dvy;
+
+	if (fabsf((q[3].x - x0) - (dx1 + dx2)) > 1e-3f ||
+	    fabsf((q[3].y - y0) - (dy1 + dy2)) > 1e-3f ||
+	    fabsf((q[3].u * sw - u0) - (du1 + du2)) > 1e-3f ||
+	    fabsf((q[3].v * sh - v0) - (dv1 + dv2)) > 1e-3f)
+		return 0;
+
+	if (fabsf(dy1) < 1e-3f && fabsf(dx2) < 1e-3f) {
+		dx = dx1; dux = du1; dvx = dv1;
+		dy = dy2; duy = du2; dvy = dv2;
+	} else if (fabsf(dx1) < 1e-3f && fabsf(dy2) < 1e-3f) {
+		dx = dx2; dux = du2; dvx = dv2;
+		dy = dy1; duy = du1; dvy = dv1;
+	} else {
+		return 0;
+	}
+
+	if (fabsf(dvx) < 1e-3f && fabsf(duy) < 1e-3f) {
+		int u_ok = (fabsf(fabsf(dux) - fabsf(dx)) < 2e-3f)
+			   ? sp_is_int((dux * dx > 0.f) ? (u0 - x0) : (u0 + x0))
+			   : (fabsf(dux) < 1e-3f && sp_is_int(u0 - 0.5f));
+		int v_ok = (fabsf(fabsf(dvy) - fabsf(dy)) < 2e-3f)
+			   ? sp_is_int((dvy * dy > 0.f) ? (v0 - y0) : (v0 + y0))
+			   : (fabsf(dvy) < 1e-3f && sp_is_int(v0 - 0.5f));
+		return u_ok && v_ok;
+	}
+	if (fabsf(dux) < 1e-3f && fabsf(dvy) < 1e-3f) {
+		int v_ok = (fabsf(fabsf(dvx) - fabsf(dx)) < 2e-3f)
+			   ? sp_is_int((dvx * dx > 0.f) ? (v0 - x0) : (v0 + x0))
+			   : (fabsf(dvx) < 1e-3f && sp_is_int(v0 - 0.5f));
+		int u_ok = (fabsf(fabsf(duy) - fabsf(dy)) < 2e-3f)
+			   ? sp_is_int((duy * dy > 0.f) ? (u0 - y0) : (u0 + y0))
+			   : (fabsf(duy) < 1e-3f && sp_is_int(u0 - 0.5f));
+		return u_ok && v_ok;
+	}
+	return 0;
+}
+
 /*
  * Lean affine quad/sprite batcher: avoids division (requires w == 1) and
  * emits directly to backend->ops->draw_quad so consecutive same-state quads
@@ -1265,7 +1324,14 @@ static int sprite_quad(struct gl_context *c, GLenum mode, GLint first, GLsizei c
 			return 0;
 	}
 
-	c->be->ops->draw_quad(c->be, q);
+	{
+		const struct gl_texture *tex = textured ? c->bound[0] : NULL;
+		int exact_nearest = tex && tex->levels == 1 &&
+				    (tex->min_filter == GL_LINEAR || tex->mag_filter == GL_LINEAR) &&
+				    sp_exact_nearest(q, tex);
+
+		c->be->ops->draw_quad(c->be, q, exact_nearest);
+	}
 	gl_sprite_draws++;
 	return 1;
 }

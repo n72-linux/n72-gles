@@ -393,9 +393,11 @@ static void sw_draw(struct backend *b, enum be_prim prim, const struct be_vertex
 	}
 }
 
-static void sw_draw_quad(struct backend *b, const struct be_vertex q[4])
+static void sw_draw_quad(struct backend *b, const struct be_vertex q[4], int exact_nearest)
 {
 	struct sw_backend *s = (struct sw_backend *)b;
+
+	(void)exact_nearest;
 
 	raster_tri(s, &q[0], &q[1], &q[2]);
 	raster_tri(s, &q[2], &q[1], &q[3]);

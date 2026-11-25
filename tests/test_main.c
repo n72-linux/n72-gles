@@ -12,7 +12,7 @@
 #include <EGL/egl.h>
 #include <GLES/gl.h>
 #include <n72egl.h>
-#include "mbxmem.h"
+#include <n72mbxmem.h>
 #include "mbxmem_host.h"
 #include "gl_context.h"
 #include "gbm_int.h"
@@ -772,7 +772,6 @@ static void test_ta_stream(void)
 
 	printf("MBX TA stream\n");
 	(void)c;
-	setenv("N72_GLES_BLEND_SCENE", "none", 1);	/* one scene per frame for the word checks */
 	/* the texture word checks below are for the linear layout (default: twiddled) */
 	{
 		struct backend *tw = be_mbx_create(1000);
@@ -781,7 +780,7 @@ static void test_ta_stream(void)
 		memset(&tt, 0, sizeof(tt));
 		tt.w = tt.h = tt.sw = tt.sh = 64; tt.lw = tt.lh = 6; tt.levels = 1; tt.fmt = BE_TEX_ARGB8888;
 		tw->ops->tex_alloc(tw, &tt);
-		CHECK(tt.twiddled == 1, "textures are twiddled by default (as on iOS)");
+		CHECK(tt.twiddled == 1, "textures are twiddled by default");
 		tw->ops->tex_free(tw, &tt);
 		tw->ops->destroy(tw);
 	}
@@ -987,34 +986,7 @@ static void test_ta_stream(void)
 	}
 	be->ops->destroy(be);
 
-	/* default policy: blended objects with a depth buffer go to a scene of their own, without the depth buffer */
-	setenv("N72_GLES_BLEND_SCENE", "nodepth", 1);
-	be = be_mbx_create(1000);
-	memset(&t, 0, sizeof(t));
-	t.width = 320; t.height = 480; t.stride = 1280; t.gpu = 0x400000; t.depth_gpu = 0x900000; t.depth_cpu = (void *)1;
-	be->ops->begin(be, &t);
-	be->ops->clear(be, GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, 0xff000000, 1.f, 0, 0, 320, 480);
-	memset(&s, 0, sizeof(s));
-	s.flags = BE_COLOR_WRITE | BE_SMOOTH | BE_DEPTH_TEST | BE_DEPTH_WRITE;
-	s.depth_func = 1; s.blend_src = 1;
-	be->ops->state(be, &s);
-	be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
-	i = host_ta_submits;
-	s.flags |= BE_BLEND;
-	s.blend_src = 4; s.blend_dst = 5;
-	be->ops->state(be, &s);			/* -> the opaque scene is submitted with the depth buffer */
-	CHECK(host_ta_submits == i + 1 && host_ta_last.flags == (MBX_TA_DISCARD | MBX_TA_DEPTH),
-	      "opaque scene submitted with MBX_TA_DEPTH (%#x)", host_ta_last.flags);
-	be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
-	be->ops->end(be);
-	CHECK(host_ta_submits == i + 2 && host_ta_last.flags == 0 && host_ta_last.depth_gpu == 0, "blend scene without the depth buffer (%#x)", host_ta_last.flags);
-	k = find_word(0x10000063, 20);
-	CHECK(k > 0 && host_ta_words[k + 1] == (4u << 29 | 5u << 26 | 0x2000000 | 0x600000 | 0x2000 | 7u << 9 | 0x80),
-	      "translucent ISP with depth forced off: %08x", k > 0 ? host_ta_words[k + 1] : 0);
-	be->ops->destroy(be);
-
 	/* small frames: a scene in a corner of a texture is a frame of that corner */
-	setenv("N72_GLES_BLEND_SCENE", "none", 1);
 	{
 		struct be_extent ext = { 0, 0, 0, 0 };
 		int n0;
@@ -1182,7 +1154,6 @@ static void test_ta_stream(void)
 #undef SMALL_SCENE
 #undef FRAME_IS
 	}
-	unsetenv("N72_GLES_BLEND_SCENE");
 	unsetenv("N72_GLES_TWIDDLE");
 }
 
@@ -1935,28 +1906,13 @@ static void test_uploads_mbx(void)
 		glBindTexture(GL_TEXTURE_2D, tex);
 	}
 
-	/* a stream stays twiddled (the GPU's fast layout) unless N72_GLES_STREAM_LINEAR asks for rows */
+	/* a streamed texture stays twiddled (fast layout for GPU sampling) */
 	for (i = 0; i < 5; i++)
 		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 224, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, frame);
-	CHECK(t->twiddled && t->fmt == BE_TEX_RGB565, "a streamed RGB565 texture stays twiddled by default");
-	gl_opt_stream_linear = 1;
-	up_fill((uint8_t *)frame, sizeof(frame) / 2);	/* the top half changes; the rest must survive the re-layout */
-	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 112, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, frame);
-	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 224, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, frame);
-	CHECK(!t->twiddled && t->fmt == BE_TEX_RGB565 && t->store_size == 256 * 256 * 2,
-	      "N72_GLES_STREAM_LINEAR=1: the stream goes linear and stays RGB565 (%u bytes)", t->store_size);
-	for (bad = 0, y = 0; y < 256; y++)
-		if (memcmp((const uint16_t *)t->store + y * 256, y < 224 ? (const void *)(frame + y * 256) : (const void *)(frame + 0),
-			   y < 224 ? 512 : 0))
-			bad++;
-	for (x = 0; x < 256 * 32; x++)
-		if (((const uint16_t *)t->store)[224 * 256 + x])
-			bad++;
-	CHECK(bad == 0, "... each frame row is one row of the store (%d wrong)", bad);
+	CHECK(t->twiddled && t->fmt == BE_TEX_RGB565, "a streamed RGB565 texture stays twiddled");
 	{
-		/* the hardware words: RGB565, 256x256, stride field 256 / 16 (0 would mean twiddled) */
-		GLfloat vtx[] = { -1, -1, 1, -1, 1, 1, -1, 1 }, tc[] = { 0, 0, 1, 0, 1, 1, 0, 1 };
-		int at;
+		static const GLfloat vtx[] = { -1, -1, 1, -1, 1, 1, -1, 1 };
+		static const GLfloat tc[] = { 0, 0, 1, 0, 1, 1, 0, 1 };
 
 		glEnable(GL_TEXTURE_2D);
 		glEnableClientState(GL_VERTEX_ARRAY);
@@ -1965,13 +1921,7 @@ static void test_uploads_mbx(void)
 		glTexCoordPointer(2, GL_FLOAT, 0, tc);
 		glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
 		eglSwapBuffers(dpy, surf);
-		at = find_word(0x10000067, 0);
-		CHECK(at >= 0 && (host_ta_words[at + 3] & 0x3c000) == 0x4000 &&
-		      (host_ta_words[at + 4] >> 18 & 0x7f) == 16 && (host_ta_words[at + 4] & 0x3ffff) == t->gpu >> 7,
-		      "linear RGB565 texture words: format %#x, stride field %u",
-		      at >= 0 ? host_ta_words[at + 3] & 0x3c000 : 0, at >= 0 ? host_ta_words[at + 4] >> 18 & 0x7f : 0);
 	}
-	gl_opt_stream_linear = 0;
 
 	/*
 	 * Waiting for the GPU before a texture is written: only when the frame
@@ -2173,7 +2123,7 @@ struct ta_scene {
 	uint32_t last_fmt, last_enables, last_hdr;
 };
 
-/* the hardware's float -> 8 bit: 8.8 truncation, then * 255 / 256 rounded (measured, VGP.md) */
+/* hardware float -> 8 bit conversion: 8.8 truncation, then * 255 / 256 rounded */
 static uint32_t hw_col8(float c)
 {
 	int f = c <= 0.f ? 0 : c >= 1.f ? 256 : (int)(c * 256.f);
@@ -2670,43 +2620,6 @@ static void sc_long(void)
 	glDrawArrays(GL_TRIANGLE_STRIP, 0, NLONG);
 	glDrawArrays(GL_TRIANGLES, 3, NLONG - 3);
 }
-static void sc_overflow(void)	/* six draws of which two fit a 30000-word scene as untransformed vertices */
-{
-	int i;
-
-	sc_long();
-	for (i = 0; i < 5; i++) {
-		glTranslatef(0.01f, 0.01f, 0);
-		glDrawElements(GL_TRIANGLES, 3000, GL_UNSIGNED_SHORT, vg_long_idx);
-	}
-}
-/* a menu: the six big draws of sc_overflow, then 150 quads, each with a matrix of its own */
-static void sc_menu(void)
-{
-	static const GLfloat q[] = { -0.05f, -0.05f, 0, 0.05f, -0.05f, 0, 0.05f, 0.05f, 0, -0.05f, 0.05f, 0 };
-	static const GLushort qi[] = { 0, 1, 2, 0, 2, 3 };
-	int i;
-
-	sc_overflow();
-	glVertexPointer(3, GL_FLOAT, 0, q);
-	for (i = 0; i < 150; i++) {
-		glLoadIdentity();
-		glTranslatef(-0.9f + 0.012f * (float)i, 0.5f - 0.006f * (float)i, -4.f);
-		glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, qi);
-	}
-}
-
-/* the clock of the routing tests: a frame takes route_us_split if it was drawn with splitting on */
-extern uint64_t (*n72_host_clock)(void);
-extern int n72_host_force_split, n72_host_tl_split;
-static uint64_t route_now;
-static uint32_t route_us_one, route_us_split;
-static uint64_t route_clock(void)
-{
-	route_now += n72_host_tl_split ? route_us_split : route_us_one;
-	return route_now;
-}
-
 static void sc_fog(void)
 {
 	static const GLfloat fc[] = { 0.5f, 0.5f, 0.5f, 1 };
@@ -3062,118 +2975,10 @@ static void test_vgp(void)
 	      vgp_scene_name, vs.last_enables);
 	/* draws longer than a scene */
 	setenv("N72_GLES_MAX_WORDS", "30000", 1);
-	n72_host_force_split = 1;
 	vgp_scene_name = "draws longer than a scene";
 	vgp_compare(sc_long, &vs, 1);
 	CHECK(vs.scenes >= 3 && vs.vgp_prims >= 5, "%s: in pieces over %d scenes (%d primitives)", vgp_scene_name, vs.scenes,
 	      vs.vgp_prims);
-	n72_host_force_split = 0;
-	/* the default: no new scene for a T&L draw; what does not fit goes to the CPU path, and the next frames get a budget */
-	vgp_scene_name = "frames longer than a scene";
-	vgp_compare(sc_overflow, &vs, 1);
-	CHECK(vs.vgp_prims >= 1 && vs.pass_prims > 2, "%s: T&L while it fits, then the CPU path (%d T&L, %d passthrough primitives)",
-	      vgp_scene_name, vs.vgp_prims, vs.pass_prims);
-	{
-		struct gl_context *c;
-		int f, first = 0, last = 0;
-
-		setenv("N72_GLES_VGP", "1", 1);
-		setup(1);
-		c = gl_cur;
-		for (f = 0; f < 6; f++) {
-			glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-			host_ta_log_count = 0;
-			sc_overflow();
-			eglSwapBuffers(dpy, surf);
-			ta_walk(&vs);
-			if (f == 0)
-				first = vs.vgp_verts;
-			last = vs.vgp_verts;
-		}
-		(void)c;
-		CHECK(first > 0 && last < first, "%s: the T&L budget shrinks after split frames (%d -> %d vertices)",
-		      vgp_scene_name, first, last);
-		glDisableClientState(GL_VERTEX_ARRAY);
-		teardown();
-		setenv("N72_GLES_VGP", "0", 1);
-	}
-	/*
-	 * Routing while running (be_mbx.c tl_route_update), with a clock of the
-	 * test's own: a frame of sc_menu, quads over big draws, does not fit a
-	 * scene. Splitting is tried after a window of frames and kept or dropped
-	 * by what the frames then took.
-	 */
-	{
-		static const struct { const char *name; uint32_t us_one, us_split; int keeps; } cases[] = {
-			{ "routing: split frames are faster", 100000, 50000, 1 },
-			{ "routing: split frames are slower", 50000, 100000, 0 },
-			{ "routing: no difference", 50000, 49000, 0 },
-		};
-		unsigned k;
-
-		for (k = 0; k < sizeof(cases) / sizeof(cases[0]); k++) {
-			int f, try_at = -1, back_at = -1, split_end, quads_cpu = 0, scenes = 0, vgp = 0;
-
-			vgp_scene_name = cases[k].name;
-			route_us_one = cases[k].us_one; route_us_split = cases[k].us_split; route_now = 1000000;
-			n72_host_clock = route_clock;
-			setenv("N72_GLES_VGP", "1", 1);
-			setup(1);
-			for (f = 0; f < 120; f++) {
-				glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-				host_ta_log_count = 0;
-				sc_menu();
-				eglSwapBuffers(dpy, surf);
-				if (n72_host_tl_split && try_at < 0)
-					try_at = f;
-				if (try_at >= 0 && !n72_host_tl_split && back_at < 0)
-					back_at = f;
-				if (f == 119) {
-					ta_walk(&vs);
-					quads_cpu = vs.pass_prims; scenes = vs.scenes; vgp = vs.vgp_prims;
-				}
-			}
-			split_end = n72_host_tl_split;
-			CHECK(try_at >= 15 && try_at <= 40, "%s: splitting is tried after a window of frames (frame %d)", vgp_scene_name, try_at);
-			if (cases[k].keeps) {
-				CHECK(split_end && back_at < 0, "%s: and kept (%d, back at %d)", vgp_scene_name, split_end, back_at);
-				CHECK(scenes >= 2 && vgp >= 156 && quads_cpu <= scenes + 1,
-				      "%s: the six big draws and the 150 quads on the hardware over %d scenes (%d T&L, %d passthrough primitives: the clear and one a scene)",
-				      vgp_scene_name, scenes, vgp, quads_cpu);
-			} else {
-				CHECK(!split_end && back_at > try_at && back_at <= try_at + 24, "%s: and dropped after its window (%d, back at %d)",
-				      vgp_scene_name, split_end, back_at);
-			}
-			glDisableClientState(GL_VERTEX_ARRAY);
-			teardown();
-		}
-		/* a frame that fits: nothing changes */
-		{
-			int f, any = 0, vgp0 = 0, pass0 = 0;
-
-			vgp_scene_name = "routing: a frame that fits";
-			setup(1);
-			for (f = 0; f < 60; f++) {
-				glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-				host_ta_log_count = 0;
-				sc_two_draws();
-				eglSwapBuffers(dpy, surf);
-				any |= n72_host_tl_split;
-				if (f == 0) {
-					ta_walk(&vs);
-					vgp0 = vs.vgp_prims; pass0 = vs.pass_prims;	/* (the clear is a passthrough primitive) */
-				}
-			}
-			ta_walk(&vs);
-			CHECK(!any && vgp0 >= 2 && vs.vgp_prims == vgp0 && vs.pass_prims == pass0 && vs.scenes == 1,
-			      "%s: frame 60 as frame 1, one scene (%d T&L, %d passthrough; first %d, %d)",
-			      vgp_scene_name, vs.vgp_prims, vs.pass_prims, vgp0, pass0);
-			glDisableClientState(GL_VERTEX_ARRAY);
-			teardown();
-		}
-		n72_host_clock = NULL;
-		setenv("N72_GLES_VGP", "0", 1);
-	}
 	unsetenv("N72_GLES_MAX_WORDS");
 	/* word-level checks on one stream: section definition, code load, state block with the window transform */
 	{
@@ -3461,7 +3266,7 @@ static void test_pvrtc(void)
 			glDrawArrays(GL_TRIANGLES, 0, 3);
 			glFinish();
 			for (i = 0; i + 6 < host_ta_log_count; i++) {
-				if (host_ta_log[i] == 0x10000067u) {
+				if ((host_ta_log[i] & ~0x180u) == 0x10000067u) {
 					w1 = host_ta_log[i + 3];
 					w2 = host_ta_log[i + 4];
 					w3 = host_ta_log[i + 5];
@@ -3513,13 +3318,13 @@ static void test_pvrtc(void)
 		glDrawArrays(GL_TRIANGLES, 0, 3);
 		glFinish();
 		for (i = 0; i + 6 < host_ta_log_count; i++)
-			if (host_ta_log[i] == 0x10000067u) {
+			if ((host_ta_log[i] & ~0x180u) == 0x10000067u) {
 				w2 = host_ta_log[i + 4];
 				break;
 			}
 		CHECK((w2 & 0x60000000u) == 0, "PVRTC incomplete mip chain does not set HW mip bit (w2=%08x)", w2);
 
-		/* upload levels 1..4 (grows store from 1 level -> 5 levels, exact MBXGLEngine offsets) */
+		/* upload levels 1..4 (grows store from 1 level -> 5 levels) */
 		glCompressedTexImage2D(GL_TEXTURE_2D, 1, GL_COMPRESSED_RGBA_PVRTC_4BPPV1_IMG, 8, 8, 0, 32, buf);
 		glCompressedTexImage2D(GL_TEXTURE_2D, 2, GL_COMPRESSED_RGBA_PVRTC_4BPPV1_IMG, 4, 4, 0, 32, buf);
 		glCompressedTexImage2D(GL_TEXTURE_2D, 3, GL_COMPRESSED_RGBA_PVRTC_4BPPV1_IMG, 2, 2, 0, 32, buf);
@@ -3539,7 +3344,7 @@ static void test_pvrtc(void)
 		glDrawArrays(GL_TRIANGLES, 0, 3);
 		glFinish();
 		for (i = 0; i + 6 < host_ta_log_count; i++)
-			if (host_ta_log[i] == 0x10000067u) {
+			if ((host_ta_log[i] & ~0x180u) == 0x10000067u) {
 				w2 = host_ta_log[i + 4];
 				break;
 			}
@@ -3884,6 +3689,80 @@ static void test_sprites(void)
 
 		h_after = sp_sw_hash(sp_scene_batch);
 		CHECK(h_after == h_before, "sp_scene_batch hash unchanged (%08x vs %08x)", h_after, h_before);
+	}
+
+	/* 5. Exact 1:1 pixel-aligned sprites clear bilinear filter bit (w2 bit 31) */
+	{
+		static const GLfloat q0[8] = { 0.f, 0.f, 16.f, 0.f, 0.f, 16.f, 16.f, 16.f };
+		static const GLfloat q2x[8] = { 0.f, 0.f, 32.f, 0.f, 0.f, 32.f, 32.f, 32.f };
+		static const GLfloat qsub[8] = { 0.25f, 0.f, 16.25f, 0.f, 0.25f, 16.f, 16.25f, 16.f };
+		static const GLfloat quv[8] = { 0.f, 0.f, 1.f, 0.f, 0.f, 1.f, 1.f, 1.f };
+		static const GLushort qidx[6] = { 0, 1, 2, 2, 1, 3 };
+		uint32_t img[16 * 16];
+		GLuint tex;
+		int at;
+
+		memset(img, 0xff, sizeof(img));
+		setup(1);
+		glGenTextures(1, &tex);
+		glBindTexture(GL_TEXTURE_2D, tex);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, img);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glEnable(GL_TEXTURE_2D);
+		glMatrixMode(GL_PROJECTION);
+		glOrthof(0.f, 64.f, 0.f, 64.f, -1.f, 1.f);
+		glMatrixMode(GL_MODELVIEW);
+		glEnableClientState(GL_VERTEX_ARRAY);
+		glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+		glTexCoordPointer(2, GL_FLOAT, 0, quv);
+
+		/* 0 deg 1:1 integer-aligned */
+		glLoadIdentity();
+		glClear(GL_COLOR_BUFFER_BIT);
+		glVertexPointer(2, GL_FLOAT, 0, q0);
+		glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, qidx);
+		glFinish();
+		at = find_word(0x10000067, 0);
+		CHECK(at >= 0 && (host_ta_words[at + 4] & 0x80000000u) == 0,
+		      "0 deg 1:1 aligned sprite uses GL_NEAREST (w2=%08x)", at >= 0 ? host_ta_words[at + 4] : 0);
+
+		/* 90 deg 1:1 integer-aligned */
+		glLoadIdentity();
+		glTranslatef(32.f, 16.f, 0.f);
+		glRotatef(90.f, 0.f, 0.f, 1.f);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glVertexPointer(2, GL_FLOAT, 0, q0);
+		glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, qidx);
+		glFinish();
+		at = find_word(0x10000067, 0);
+		CHECK(at >= 0 && (host_ta_words[at + 4] & 0x80000000u) == 0,
+		      "90 deg 1:1 aligned sprite uses GL_NEAREST (w2=%08x)", at >= 0 ? host_ta_words[at + 4] : 0);
+
+		/* 2x scaled keeps GL_LINEAR */
+		glLoadIdentity();
+		glClear(GL_COLOR_BUFFER_BIT);
+		glVertexPointer(2, GL_FLOAT, 0, q2x);
+		glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, qidx);
+		glFinish();
+		at = find_word(0x10000067, 0);
+		CHECK(at >= 0 && (host_ta_words[at + 4] & 0x80000000u) != 0,
+		      "2x scaled sprite keeps GL_LINEAR (w2=%08x)", at >= 0 ? host_ta_words[at + 4] : 0);
+
+		/* subpixel-shifted 1:1 keeps GL_LINEAR */
+		glLoadIdentity();
+		glClear(GL_COLOR_BUFFER_BIT);
+		glVertexPointer(2, GL_FLOAT, 0, qsub);
+		glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, qidx);
+		glFinish();
+		at = find_word(0x10000067, 0);
+		CHECK(at >= 0 && (host_ta_words[at + 4] & 0x80000000u) != 0,
+		      "subpixel-shifted sprite keeps GL_LINEAR (w2=%08x)", at >= 0 ? host_ta_words[at + 4] : 0);
+
+		glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+		glDisableClientState(GL_VERTEX_ARRAY);
+		glDeleteTextures(1, &tex);
+		teardown();
 	}
 
 	unsetenv("N72_GLES_VGP");
