@@ -998,8 +998,9 @@ static int sprite_quad(struct gl_context *c, GLenum mode, GLint first, GLsizei c
 	const float *m = c->mvp, *tm = NULL;
 	const uint8_t *vp, *tp = NULL, *cp = NULL;
 	int textured = (c->bstate.flags & BE_TEXTURE) != 0;
-	int tex_affine = 0, vp_full, sc_full, vbytes, tbytes = 0;
-	float lim, us = 1.f, vs = 1.f, tu = 0.f, tv = 0.f;
+	int tex_affine = 0, vp_full, sc_full, vbytes, tbytes = 0, alpha_noop;
+	float lim, us = 1.f, vs = 1.f, tu = 0.f, tv = 0.f, a0, a1;
+	float cx0, cx1, cy0, cy1, minx, maxx, miny, maxy;
 	uint32_t abgr = 0;
 	int sv[4], k;
 	struct be_vertex q[4];
@@ -1021,6 +1022,9 @@ static int sprite_quad(struct gl_context *c, GLenum mode, GLint first, GLsizei c
 		  c->vp_x + c->vp_w >= (int)c->target->width &&
 		  c->vp_y + c->vp_h >= (int)c->target->height;
 	lim = vp_full ? c->guard_band : 1.f;
+	alpha_noop = (c->bstate.flags & BE_BLEND) && !(c->bstate.flags & BE_DEPTH_WRITE) &&
+		     c->bstate.blend_src == 4 && (c->bstate.blend_dst == 5 || c->bstate.blend_dst == 1) &&
+		     (!textured || c->bstate.tex_env == 0);
 	if (ca->enabled) {
 		if (ca->type != GL_UNSIGNED_BYTE || ca->size != 4 || c->shade_model != GL_SMOOTH)
 			return 0;
@@ -1029,6 +1033,8 @@ static int sprite_quad(struct gl_context *c, GLenum mode, GLint first, GLsizei c
 			return 0;
 	} else {
 		abgr = pack_abgr(c->color[0], c->color[1], c->color[2], c->color[3]);
+		if (alpha_noop && (abgr >> 24) == 0)
+			return 1;
 	}
 	if (textured) {
 		us = c->bound[0]->u_scale;
@@ -1176,6 +1182,37 @@ static int sprite_quad(struct gl_context *c, GLenum mode, GLint first, GLsizei c
 		}
 	}
 
+	if (cp && alpha_noop && (((q[0].abgr | q[1].abgr | q[2].abgr | q[3].abgr) & 0xff000000u) == 0))
+		return 1;
+
+	cx0 = 0.f; cx1 = (float)c->target->width;
+	cy0 = 0.f; cy1 = (float)c->target->height;
+	if (c->en_scissor) {
+		float sx0 = (float)c->sc_x, sx1 = (float)(c->sc_x + c->sc_w);
+		float sy0 = (float)(c->target->y_up ? c->sc_y : (int)c->target->height - (c->sc_y + c->sc_h));
+		float sy1 = (float)(c->target->y_up ? c->sc_y + c->sc_h : (int)c->target->height - c->sc_y);
+
+		if (sx0 > cx0) cx0 = sx0;
+		if (sx1 < cx1) cx1 = sx1;
+		if (sy0 > cy0) cy0 = sy0;
+		if (sy1 < cy1) cy1 = sy1;
+	}
+	minx = maxx = q[0].x;
+	miny = maxy = q[0].y;
+	for (k = 1; k < 4; k++) {
+		if (q[k].x < minx) minx = q[k].x;
+		if (q[k].x > maxx) maxx = q[k].x;
+		if (q[k].y < miny) miny = q[k].y;
+		if (q[k].y > maxy) maxy = q[k].y;
+	}
+	if (cx1 <= cx0 || cy1 <= cy0 || maxx <= cx0 || minx >= cx1 || maxy <= cy0 || miny >= cy1)
+		return 1;
+
+	a0 = tri_area(&q[0], &q[1], &q[2]);
+	a1 = tri_area(&q[2], &q[1], &q[3]);
+	if (a0 == 0.f && a1 == 0.f)
+		return 1;
+
 	if (c->en_cull) {
 		struct draw_env ce;
 		int c0, c1;
@@ -1186,8 +1223,8 @@ static int sprite_quad(struct gl_context *c, GLenum mode, GLint first, GLsizei c
 		}
 		ce.cull = (int)c->cull_face;
 		ce.front_ccw = (c->front_face == GL_CCW) != c->target->y_up;
-		c0 = cull_test(&ce, tri_area(&q[0], &q[1], &q[2]));
-		c1 = cull_test(&ce, tri_area(&q[2], &q[1], &q[3]));
+		c0 = cull_test(&ce, a0);
+		c1 = cull_test(&ce, a1);
 		if (c0 && c1) {
 			gl_sprite_draws++;
 			return 1;

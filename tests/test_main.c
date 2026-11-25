@@ -3760,6 +3760,86 @@ static void test_sprites(void)
 	CHECK(gl_sprite_draws == sp0 && !sp_s.parse_error && sp_s.vgp_prims >= 1,
 	      "declined draws stay off sprite_quad (sprites=%u, vgp=%d)", gl_sprite_draws - sp0, sp_s.vgp_prims);
 
+	/* 4. Bit-exact sprite culling: off-screen, zero-alpha, zero-area */
+	{
+		static const GLfloat qpos[8] = { -4.f, -4.f, 4.f, -4.f, -4.f, 4.f, 4.f, 4.f };
+		static const GLfloat zarea[8] = { 0.f, 0.f, 4.f, 0.f, 0.f, 0.f, 4.f, 0.f };
+		static const GLubyte zeroa[16] = { 255, 0, 0, 0,  0, 255, 0, 0,  0, 0, 255, 0,  255, 255, 255, 0 };
+		static const GLushort qidx[6] = { 0, 1, 2, 0, 2, 3 };
+		struct ta_scene culled_s, active_s;
+		uint32_t culled_words, h_before, h_after;
+
+		n72_host_no_sprites = 1;
+		h_before = sp_sw_hash(sp_scene_batch);
+		n72_host_no_sprites = 0;
+
+		setup(1);
+		glClearColor(0.2f, 0.3f, 0.4f, 1.f);
+		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+		glMatrixMode(GL_PROJECTION);
+		glOrthof(-32, 32, -32, 32, -10, 10);
+		glMatrixMode(GL_MODELVIEW);
+		glEnableClientState(GL_VERTEX_ARRAY);
+		glEnable(GL_BLEND);
+		glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+		glDepthMask(GL_FALSE);
+
+		host_ta_log_count = 0;
+		/* off-screen (outside [-32, 32], inside guard band 1.25) */
+		glLoadIdentity();
+		glTranslatef(36.f, 0.f, 0.f);
+		glColor4f(1.f, 0.f, 0.f, 1.f);
+		glVertexPointer(2, GL_FLOAT, 0, qpos);
+		glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, qidx);
+		/* zero constant alpha */
+		glLoadIdentity();
+		glColor4f(1.f, 0.f, 0.f, 0.f);
+		glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, qidx);
+		/* zero vertex alpha array */
+		glEnableClientState(GL_COLOR_ARRAY);
+		glColorPointer(4, GL_UNSIGNED_BYTE, 0, zeroa);
+		glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, qidx);
+		glDisableClientState(GL_COLOR_ARRAY);
+		/* zero area */
+		glColor4f(1.f, 0.f, 0.f, 1.f);
+		glVertexPointer(2, GL_FLOAT, 0, zarea);
+		glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, qidx);
+		glFinish();
+		ta_walk(&culled_s);
+		culled_words = host_ta_log_count;
+		CHECK(culled_s.pass_prims == 2 && culled_s.vgp_prims == 0 && culled_s.nv == 0,
+		      "culled sprites emit 0 quads (pass_prims=%d, vgp=%d, nv=%d, words=%u)",
+		      culled_s.pass_prims, culled_s.vgp_prims, culled_s.nv, culled_words);
+
+		/* GL_ONE, GL_ZERO with alpha == 0 MUST still draw (overwrites dest with black) */
+		glLoadIdentity();
+		glBlendFunc(GL_ONE, GL_ZERO);
+		host_ta_log_count = 0;
+		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+		glVertexPointer(2, GL_FLOAT, 0, qpos);
+		glColor4f(0.f, 0.f, 0.f, 0.f);
+		glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, qidx);
+		/* GL_DEPTH_WRITEMASK + GL_DEPTH_TEST on with alpha == 0 MUST still draw */
+		glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+		glEnable(GL_DEPTH_TEST);
+		glDepthFunc(GL_ALWAYS);
+		glDepthMask(GL_TRUE);
+		glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, qidx);
+		glDisable(GL_DEPTH_TEST);
+		glFinish();
+		ta_walk(&active_s);
+		CHECK(active_s.pass_prims == 4 && active_s.nv == 12,
+		      "GL_ONE/GL_ZERO and depth-write alpha=0 sprites still draw (pass=%d, nv=%d)",
+		      active_s.pass_prims, active_s.nv);
+
+		glDisable(GL_BLEND);
+		glDisableClientState(GL_VERTEX_ARRAY);
+		teardown();
+
+		h_after = sp_sw_hash(sp_scene_batch);
+		CHECK(h_after == h_before, "sp_scene_batch hash unchanged (%08x vs %08x)", h_after, h_before);
+	}
+
 	unsetenv("N72_GLES_VGP");
 	unsetenv("N72_HOST_MBX");
 }
