@@ -53,10 +53,9 @@ static __attribute__((noinline)) void tl_build(struct tl_prog *p, const struct b
 
 	p->n = p->page = p->err = 0;
 	/*
-	 * Order: an instruction that reads what the one before it wrote stalls
-	 * the pipeline (24 to 46 ns, VGP.md), independent ones cost next to
-	 * nothing, so the normal goes first and the position's dot products
-	 * sit between it and its users.
+	 * Order: an instruction that reads what the previous one wrote stalls the
+	 * pipeline (24 to 46 ns); independent ones cost next to nothing, so normals
+	 * go first and position dot products sit between them and their users.
 	 */
 	if (lit)	/* four components: (normal, 1) with the bias of normalised shorts in the fourth column */
 		for (i = 0; i < 3; i++)
@@ -215,7 +214,7 @@ static void tl_state(struct mbx_backend *m, uint32_t fmt, const float *vp)
 			put(m, fbits(vp[i]));
 			m->tl_vp[i] = vp[i];
 		}
-		put(m, 0x3727c5ac);	/* 1e-5f, as MBXGLEngine sends it */
+		put(m, 0x3727c5ac);	/* 1e-5f epsilon */
 		m->tl_vp_ok = 1;
 	}
 	m->last_isp = m->cur_isp;
@@ -325,6 +324,18 @@ static inline __attribute__((always_inline)) uint32_t *tl_vtx_a31(uint32_t *w, c
 	return w + 5;
 }
 
+static inline __attribute__((always_inline)) uint32_t *tl_vtx_a31_t(uint32_t *w, const struct tl_src *s, int ns, uint32_t e)
+{
+	const tl_u32 *a = (const tl_u32 *)(s[0].ptr + e * 12u);
+	const tl_u32 *b = (const tl_u32 *)(s[1].ptr + e * 4u);
+
+	(void)ns;
+	w[0] = 0;
+	w[1] = a[0]; w[2] = a[1]; w[3] = a[2];
+	w[4] = b[0];
+	return w + 5;
+}
+
 static inline __attribute__((always_inline)) uint32_t *tl_vtx_a32(uint32_t *w, const struct tl_src *s, int ns, uint32_t e)
 {
 	const tl_u32 *a = (const tl_u32 *)(s[0].ptr + e * s[0].stride);
@@ -413,6 +424,23 @@ static inline __attribute__((always_inline)) uint32_t *tl_vtx_u12_6_4(uint32_t *
 	const uint8_t *a = s[0].ptr + e * s[0].stride;
 	const uint8_t *b = s[1].ptr + e * s[1].stride;
 	const uint8_t *c = s[2].ptr + e * s[2].stride;
+
+	(void)ns;
+	w[0] = 0;
+	w[1] = tl_ld32(a);
+	w[2] = tl_ld32(a + 4);
+	w[3] = tl_ld32(a + 8);
+	w[4] = tl_ld32(b);
+	w[5] = tl_ld16(b + 4) | (s[1].fill & 0xffff0000u);
+	w[6] = tl_ld32(c);
+	return w + 7;
+}
+
+static inline __attribute__((always_inline)) uint32_t *tl_vtx_u12_6_4_t(uint32_t *w, const struct tl_src *s, int ns, uint32_t e)
+{
+	const uint8_t *a = s[0].ptr + e * 12u;
+	const uint8_t *b = s[1].ptr + e * 6u;
+	const uint8_t *c = s[2].ptr + e * 4u;
 
 	(void)ns;
 	w[0] = 0;
@@ -568,6 +596,7 @@ static uint32_t *NAME(uint32_t *w, const struct tl_src *s, int ns, const TYPE *i
 }
 TL_STRIPS(tl_strips16_a, uint16_t, tl_vertex_a_call)
 TL_STRIPS(tl_strips16_a31, uint16_t, tl_vtx_a31)
+TL_STRIPS(tl_strips16_a31_t, uint16_t, tl_vtx_a31_t)
 TL_STRIPS(tl_strips16_a32, uint16_t, tl_vtx_a32)
 TL_STRIPS(tl_strips16_a331, uint16_t, tl_vtx_a331)
 TL_STRIPS(tl_strips16_a332, uint16_t, tl_vtx_a332)
@@ -577,13 +606,16 @@ TL_STRIPS(tl_strips16_u64, uint16_t, tl_vtx_u64)
 TL_STRIPS(tl_strips16_u6_8, uint16_t, tl_vtx_u6_8)
 TL_STRIPS(tl_strips16_u664, uint16_t, tl_vtx_u664)
 TL_STRIPS(tl_strips16_u12_6_4, uint16_t, tl_vtx_u12_6_4)
+TL_STRIPS(tl_strips16_u12_6_4_t, uint16_t, tl_vtx_u12_6_4_t)
 TL_STRIPS(tl_strips8_u, uint8_t, tl_vertex_u_call)
 
-static uint32_t *tl_draw_strips16_a(uint32_t *w, const struct tl_src *s, int ns, const uint16_t *idx, int count)
+static __attribute__((noinline)) uint32_t *tl_draw_strips16_a(uint32_t *w, const struct tl_src *s, int ns, const uint16_t *idx, int count)
 {
 	if (ns == 2 && s[0].words == 3) {
 		if (s[1].words == 1)
-			return tl_strips16_a31(w, s, ns, idx, count);
+			return (s[0].stride == 12 && s[1].stride == 4)
+			       ? tl_strips16_a31_t(w, s, ns, idx, count)
+			       : tl_strips16_a31(w, s, ns, idx, count);
 		if (s[1].words == 2)
 			return tl_strips16_a32(w, s, ns, idx, count);
 	}
@@ -596,7 +628,7 @@ static uint32_t *tl_draw_strips16_a(uint32_t *w, const struct tl_src *s, int ns,
 	return tl_strips16_a(w, s, ns, idx, count);
 }
 
-static uint32_t *tl_draw_strips16_u(uint32_t *w, const struct tl_src *s, int ns, const uint16_t *idx, int count)
+static __attribute__((noinline)) uint32_t *tl_draw_strips16_u(uint32_t *w, const struct tl_src *s, int ns, const uint16_t *idx, int count)
 {
 	if (ns == 2 && s[0].bytes == 6 && s[0].words == 2) {
 		if (s[1].bytes == 4 && s[1].words == 1)
@@ -608,7 +640,9 @@ static uint32_t *tl_draw_strips16_u(uint32_t *w, const struct tl_src *s, int ns,
 		if (s[0].bytes == 6 && s[0].words == 2)
 			return tl_strips16_u664(w, s, ns, idx, count);
 		if (s[0].bytes == 12 && s[0].words == 3)
-			return tl_strips16_u12_6_4(w, s, ns, idx, count);
+			return (s[0].stride == 12 && s[1].stride == 6 && s[2].stride == 4)
+			       ? tl_strips16_u12_6_4_t(w, s, ns, idx, count)
+			       : tl_strips16_u12_6_4(w, s, ns, idx, count);
 	}
 	return tl_strips16_u(w, s, ns, idx, count);
 }
@@ -930,6 +964,18 @@ struct tl_mesh {
 static struct tl_mesh tl_meshes[TL_MESH_SLOTS];
 static uint32_t tl_mesh_clock, tl_mesh_draws, tl_mesh_builds, tl_mesh_off;
 
+void mbx_tl_meshes_free(void)
+{
+	int i;
+
+	for (i = 0; i < TL_MESH_SLOTS; i++) {
+		free(tl_meshes[i].rep);
+		free(tl_meshes[i].idx);
+	}
+	memset(tl_meshes, 0, sizeof(tl_meshes));
+	tl_mesh_clock = tl_mesh_draws = tl_mesh_builds = tl_mesh_off = 0;
+}
+
 static int tl_mesh_valid(const struct tl_mesh *me, const struct tl_src *s, int ns, int words_ok)
 {
 	uint32_t first = (uint32_t)me->first;
@@ -1222,70 +1268,6 @@ static __attribute__((noinline)) uint32_t *tl_emit_quads_win(uint32_t *w, const 
 	return w;
 }
 
-/*
- * N72_GLES_LOG_BIG=n: the first few draws of n vertices or more,
- * with the start of their positions: what kind of mesh a game
- * sends (which vertices repeat, and where) decides how short its
- * stream can be made.
- */
-static int tl_big_min = -1;
-
-static __attribute__((noinline)) void tl_log_big(const struct mbx_backend *m, const struct be_tl *tl,
-						 const struct tl_src *src, int nattr, int aligned,
-						 const uint16_t *idx16, int quads, int strips, uint32_t words_before)
-{
-	static int left = 8;
-	static const char *dump_dir;
-	int i, count;
-
-	if (tl_big_min < 0) {
-		tl_big_min = mbx_env_int("N72_GLES_LOG_BIG", 0);
-		dump_dir = getenv("N72_GLES_DUMP_BIG");
-	}
-	count = tl->count;
-	if (tl_big_min > 0 && count >= tl_big_min && left > 0 && src[0].stride && aligned) {
-		left--;
-		fprintf(stderr, "n72-gles big draw: mode %#x, %d vertices from %d, %s, %d attributes, strides",
-			tl->mode, count, tl->first, tl->idx16 ? "16-bit indices" : tl->idx8 ? "8-bit indices" : "no indices",
-			nattr);
-		for (i = 0; i < nattr; i++)
-			fprintf(stderr, " %u", src[i].stride);
-		fprintf(stderr, "; as %s, %u words in the stream; positions:",
-			idx16 && !tl->idx16 ? "strips from its mesh order" : quads ? "quad strips" : strips ? "strips" : "sent as it is",
-			m->nwords - words_before);
-		for (i = 0; i < 36 && i < count; i++) {
-			const float *p = (const float *)(src[0].ptr + (uint32_t)(tl->first + i) * src[0].stride);
-
-			fprintf(stderr, "%s(%.1f %.1f %.1f)", i % 3 ? " " : "\n   ", (double)p[0], (double)p[1],
-				src[0].words > 2 ? (double)p[2] : 0.);
-		}
-		fprintf(stderr, "\n");
-		if (dump_dir) {
-			/* the whole arrays, for looking at the mesh offline: count, attributes, then per
-			 * attribute its element size and count elements */
-			char name[256];
-			FILE *f;
-
-			snprintf(name, sizeof(name), "%s/big_%d_%d.bin", dump_dir, count, left);
-			f = fopen(name, "wb");
-			if (f) {
-				uint32_t hdr2[2] = { (uint32_t)count, (uint32_t)nattr };
-				int a;
-
-				fwrite(hdr2, 4, 2, f);
-				for (a = 0; a < nattr; a++) {
-					uint32_t bytes = src[a].words * 4;
-
-					fwrite(&bytes, 4, 1, f);
-					for (i = 0; i < count; i++)
-						fwrite(src[a].ptr + (uint32_t)(tl->first + i) * src[a].stride, 1, bytes, f);
-				}
-				fclose(f);
-			}
-		}
-	}
-}
-
 /* Single indexed 6-index quad (2 triangles): fast path for 2D sprite draws, matching TL_STRIPS bit-for-bit. */
 static uint32_t *tl_strip_quad16(uint32_t *w, const struct tl_src *src, int nattr, int aligned, const uint16_t *idx)
 {
@@ -1313,7 +1295,7 @@ int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 	struct tl_src src[4];
 	int lit = (tl->flags & BE_TL_LIT) != 0, textured = (tl->flags & BE_TL_TEX) != 0;
 	int tex_plain, nattr = 0, vw = 1, i, count = tl->count, strips, quads = 0, aligned = 1, start, step, chunk, drawn = 0;
-	uint32_t fmt, key, hdr, room, *w, words_before = 0;
+	uint32_t fmt, key, hdr, room, *w;
 	const uint16_t *idx16 = tl->idx16;
 	int win0_n = -1;
 
@@ -1411,32 +1393,15 @@ int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 	      (tl->flags & BE_TL_CULL_CCW ? 0x40000u : 0) | (tl->flags & BE_TL_CULL_CW ? 0x80000u : 0);
 	hdr |= strips || tl->mode == GL_TRIANGLE_STRIP ? 0x40000000u : tl->mode == GL_TRIANGLES ? 0x70000000u : 0x50000000u;
 
-	if (!m->tl_split) {
-		/*
-		 * Do not start a new scene for a T&L draw: when it does not fit the
-		 * rest of this one, or the frame's budget, the CPU path takes it
-		 * (fewer words; it splits the scene only when it has to). What is
-		 * refused is counted: tl_route_update decides from it whether
-		 * splitting should be tried.
-		 */
-		uint32_t need = TL_SETUP_WORDS + (uint32_t)count * (uint32_t)vw + (strips ? (count == 6 ? 2u : (uint32_t)count / 3) : 0) + 16;
-
-		if (count > chunk || m->nwords + need > m->max_words || m->tl_frame_words + need > m->tl_budget) {
-			m->tl_denied += (uint32_t)count;
-			return -1;
-		}
-	}
-	words_before = m->nwords;
 	for (start = 0; start + 2 < count; start += step) {
 		int n = count - start < chunk ? count - start : chunk;
-		uint32_t need = TL_SETUP_WORDS + (uint32_t)n * (uint32_t)vw + (strips ? (n == 6 ? 2u : (uint32_t)n / 3) : 0) + 16, before;
+		uint32_t need = TL_SETUP_WORDS + (uint32_t)n * (uint32_t)vw + (strips ? (n == 6 ? 2u : (uint32_t)n / 3) : 0) + 16;
 
 		step = tl->mode == GL_TRIANGLE_STRIP && start + n < count ? n - 2 : n;
 		mbx_end_block(m);
 		if (mbx_reserve(m, need)) {
 			/* the scene is full: render what it holds and go on in a new one */
 			if (m->drew) {
-				m->splitting = 1;
 				b->ops->flush(b);
 				mbx_state(b, &m->cur_state);
 				mbx_end_block(m);
@@ -1444,7 +1409,6 @@ int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 			if (mbx_reserve(m, need))
 				return drawn ? 0 : -1;
 		}
-		before = m->nwords;
 		if (tl_setup(m, tl, key, tex_plain, fmt))
 			return drawn ? 0 : -1;
 		m->drew = 1;
@@ -1459,7 +1423,6 @@ int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 			if (w == w0) {
 				/* nothing but triangles without area: no primitive block at all */
 				m->nwords -= 2;
-				m->tl_frame_words += m->nwords - before;
 				continue;
 			}
 		} else if (strips) {
@@ -1484,13 +1447,10 @@ int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 		}
 		*w++ = 3;
 		m->nwords = (uint32_t)(w - m->words);
-		m->tl_frame_words += m->nwords - before;
 		m->block_tris = 0;
 		m->block_strip = 0;
 		drawn = 1;
 	}
 	b->stat_tris += tl->mode == GL_TRIANGLES ? (count == 6 ? 2 : count / 3) : count - 2;
-	if (tl_big_min != 0)
-		tl_log_big(m, tl, src, nattr, aligned, idx16, quads, strips, words_before);
 	return 0;
 }

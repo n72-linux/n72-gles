@@ -765,17 +765,9 @@ static void fog_pass_flush(struct draw_env *e)
  */
 struct fast_aux { float x, y, z; uint32_t oc; };
 
-static int dt_on = -1;			/* N72_GLES_DRAWTIME: per-draw timing */
+#ifdef N72_GLES_DEBUG
 static int state_stats = -1;		/* N72_GLES_STATE_STATS (gl_state_stats), read once */
-static uint64_t dt[4];
-
-static __attribute__((noinline)) uint64_t dt_now(void)
-{
-	struct timespec ts;
-
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
-}
+#endif
 
 static int fast_tris(struct draw_env *e, GLint first, GLsizei count, const uint8_t *idx8,
 		     const uint16_t *idx16, int lo, int hi)
@@ -939,29 +931,35 @@ static inline int sp_is_int(float f)
 
 static int sp_exact_nearest(const struct be_vertex q[4], const struct gl_texture *tex)
 {
-	float sw = (float)tex->sw, sh = (float)tex->sh;
 	float x0 = q[0].x, y0 = q[0].y;
-	float u0 = q[0].u * sw, v0 = q[0].v * sh;
 	float dx1 = q[1].x - x0, dy1 = q[1].y - y0;
-	float du1 = q[1].u * sw - u0, dv1 = q[1].v * sh - v0;
 	float dx2 = q[2].x - x0, dy2 = q[2].y - y0;
-	float du2 = q[2].u * sw - u0, dv2 = q[2].v * sh - v0;
-	float dx, dy, dux, dvx, duy, dvy;
+	float sw, sh, u0, v0, du1, dv1, du2, dv2, dx, dy, dux, dvx, duy, dvy;
+	int swap_edges;
 
 	if (fabsf((q[3].x - x0) - (dx1 + dx2)) > 1e-3f ||
-	    fabsf((q[3].y - y0) - (dy1 + dy2)) > 1e-3f ||
-	    fabsf((q[3].u * sw - u0) - (du1 + du2)) > 1e-3f ||
-	    fabsf((q[3].v * sh - v0) - (dv1 + dv2)) > 1e-3f)
+	    fabsf((q[3].y - y0) - (dy1 + dy2)) > 1e-3f)
+		return 0;
+	if (fabsf(dy1) < 1e-3f && fabsf(dx2) < 1e-3f)
+		swap_edges = 0;
+	else if (fabsf(dx1) < 1e-3f && fabsf(dy2) < 1e-3f)
+		swap_edges = 1;
+	else
 		return 0;
 
-	if (fabsf(dy1) < 1e-3f && fabsf(dx2) < 1e-3f) {
+	sw = (float)tex->sw; sh = (float)tex->sh;
+	u0 = q[0].u * sw; v0 = q[0].v * sh;
+	du1 = q[1].u * sw - u0; dv1 = q[1].v * sh - v0;
+	du2 = q[2].u * sw - u0; dv2 = q[2].v * sh - v0;
+	if (fabsf((q[3].u * sw - u0) - (du1 + du2)) > 1e-3f ||
+	    fabsf((q[3].v * sh - v0) - (dv1 + dv2)) > 1e-3f)
+		return 0;
+	if (!swap_edges) {
 		dx = dx1; dux = du1; dvx = dv1;
 		dy = dy2; duy = du2; dvy = dv2;
-	} else if (fabsf(dx1) < 1e-3f && fabsf(dy2) < 1e-3f) {
+	} else {
 		dx = dx2; dux = du2; dvx = dv2;
 		dy = dy1; duy = du1; dvy = dv1;
-	} else {
-		return 0;
 	}
 
 	if (fabsf(dvx) < 1e-3f && fabsf(duy) < 1e-3f) {
@@ -1085,43 +1083,40 @@ static int sprite_quad(struct gl_context *c, GLenum mode, GLint first, GLsizei c
 		sv[2] = i0;
 		sv[3] = idx8 ? idx8[3] : idx16 ? idx16[3] : first + 3;
 	} else if (idx8 || idx16) {
-		const int a[3] = {
-			idx8 ? idx8[0] : idx16[0],
-			idx8 ? idx8[1] : idx16[1],
-			idx8 ? idx8[2] : idx16[2],
-		};
-		const int b[3] = {
-			idx8 ? idx8[3] : idx16[3],
-			idx8 ? idx8[4] : idx16[4],
-			idx8 ? idx8[5] : idx16[5],
-		};
-		int p, q, matched = 0;
+		int i0 = idx8 ? idx8[0] : idx16[0];
+		int i1 = idx8 ? idx8[1] : idx16[1];
+		int i2 = idx8 ? idx8[2] : idx16[2];
+		int j0 = idx8 ? idx8[3] : idx16[3];
+		int j1 = idx8 ? idx8[4] : idx16[4];
+		int j2 = idx8 ? idx8[5] : idx16[5];
 
-		if (a[0] == b[0] && a[2] == b[1]) {
-			sv[0] = a[1]; sv[1] = a[2]; sv[2] = a[0]; sv[3] = b[2];
-			matched = 1;
-		} else if (a[2] == b[0] && a[1] == b[1]) {
-			sv[0] = a[0]; sv[1] = a[1]; sv[2] = a[2]; sv[3] = b[2];
-			matched = 1;
+		if (i0 == j0 && i2 == j1) {
+			sv[0] = i1; sv[1] = i2; sv[2] = i0; sv[3] = j2;
+		} else if (i2 == j0 && i1 == j1) {
+			sv[0] = i0; sv[1] = i1; sv[2] = i2; sv[3] = j2;
 		} else {
+			const int a[3] = { i0, i1, i2 };
+			const int b[3] = { j0, j1, j2 };
+			int p, r, matched = 0;
+
 			for (p = 0; p < 3 && !matched; p++) {
 				int u = a[p], v = a[nxt3[p]], w = a[prv3[p]];
 
-				for (q = 0; q < 3; q++) {
-					if ((b[q] == v && b[nxt3[q]] == u) ||
-					    (!c->en_cull && b[q] == u && b[nxt3[q]] == v)) {
+				for (r = 0; r < 3; r++) {
+					if ((b[r] == v && b[nxt3[r]] == u) ||
+					    (!c->en_cull && b[r] == u && b[nxt3[r]] == v)) {
 						sv[0] = w;
 						sv[1] = u;
 						sv[2] = v;
-						sv[3] = b[prv3[q]];
+						sv[3] = b[prv3[r]];
 						matched = 1;
 						break;
 					}
 				}
 			}
+			if (!matched)
+				return 0;
 		}
-		if (!matched)
-			return 0;
 	} else {
 		uint8_t eq[3][3];
 		int p, q, matched = 0;
@@ -1153,10 +1148,15 @@ static int sprite_quad(struct gl_context *c, GLenum mode, GLint first, GLsizei c
 	}
 
 	{
-		float px[4], py[4], pz[4], pu[4], pv[4];
 		int v3 = va->size == 3;
 		int cz_const = m[2] == 0.f && m[6] == 0.f && (!v3 || m[10] == 0.f);
 		float const_wz = 0.f;
+		float sx = c->vp_sx, sy = c->vp_sy;
+		float mx0 = sx * m[0], mx4 = sx * m[4], mx8 = sx * m[8], mx12 = c->vp_ox + sx * m[12];
+		float my1 = sy * m[1], my5 = sy * m[5], my9 = sy * m[9], my13 = c->vp_oy + sy * m[13];
+		float gx = fabsf(sx) * lim, gy = fabsf(sy) * lim;
+		float glox = c->vp_ox - gx, ghix = c->vp_ox + gx;
+		float gloy = c->vp_oy - gy, ghiy = c->vp_oy + gy;
 
 		if (cz_const) {
 			float cz = m[14], wz = c->vp_oz + c->vp_sz * cz;
@@ -1165,108 +1165,108 @@ static int sprite_quad(struct gl_context *c, GLenum mode, GLint first, GLsizei c
 				return 0;
 			const_wz = wz < 0.f ? 0.f : wz > 1.f ? 1.f : wz;
 		}
+#define SP_XFORM(PX, PY, PZ) do { \
+	float _x = (PX), _y = (PY), _z = (PZ), _wx, _wy, _wz; \
+	_wx = v3 ? (mx0 * _x + mx4 * _y + mx8 * _z + mx12) : (mx0 * _x + mx4 * _y + mx12); \
+	_wy = v3 ? (my1 * _x + my5 * _y + my9 * _z + my13) : (my1 * _x + my5 * _y + my13); \
+	if (_wx < glox || _wx > ghix || _wy < gloy || _wy > ghiy) \
+		return 0; \
+	if (cz_const) { \
+		_wz = const_wz; \
+	} else { \
+		float _cz = m[2] * _x + m[6] * _y + m[10] * _z + m[14]; \
+		if (_cz < -1.f || _cz > 1.f) \
+			return 0; \
+		_wz = c->vp_oz + c->vp_sz * _cz; \
+		_wz = _wz < 0.f ? 0.f : _wz > 1.f ? 1.f : _wz; \
+	} \
+	q[k].x = _wx; q[k].y = _wy; q[k].z = _wz; \
+} while (0)
 		switch (va->type) {
 		case GL_FLOAT:
 			for (k = 0; k < 4; k++) {
 				const float *f = (const float *)(vp + (size_t)sv[k] * va->real_stride);
 
-				px[k] = f[0]; py[k] = f[1]; pz[k] = v3 ? f[2] : 0.f;
+				SP_XFORM(f[0], f[1], v3 ? f[2] : 0.f);
 			}
 			break;
 		case GL_FIXED:
 			for (k = 0; k < 4; k++) {
 				const int32_t *v = (const int32_t *)(vp + (size_t)sv[k] * va->real_stride);
 
-				px[k] = X_TO_F(v[0]); py[k] = X_TO_F(v[1]); pz[k] = v3 ? X_TO_F(v[2]) : 0.f;
+				SP_XFORM(X_TO_F(v[0]), X_TO_F(v[1]), v3 ? X_TO_F(v[2]) : 0.f);
 			}
 			break;
 		case GL_SHORT:
 			for (k = 0; k < 4; k++) {
 				const int16_t *v = (const int16_t *)(vp + (size_t)sv[k] * va->real_stride);
 
-				px[k] = (float)v[0]; py[k] = (float)v[1]; pz[k] = v3 ? (float)v[2] : 0.f;
+				SP_XFORM((float)v[0], (float)v[1], v3 ? (float)v[2] : 0.f);
 			}
 			break;
 		default:
 			for (k = 0; k < 4; k++) {
 				const int8_t *v = (const int8_t *)(vp + (size_t)sv[k] * va->real_stride);
 
-				px[k] = (float)v[0]; py[k] = (float)v[1]; pz[k] = v3 ? (float)v[2] : 0.f;
+				SP_XFORM((float)v[0], (float)v[1], v3 ? (float)v[2] : 0.f);
 			}
 			break;
 		}
+#undef SP_XFORM
+		if (cp) {
+			for (k = 0; k < 4; k++) {
+				const uint8_t *col = cp + (size_t)sv[k] * ca->real_stride;
+
+				q[k].abgr = (uint32_t)col[0] | (uint32_t)col[1] << 8 |
+					    (uint32_t)col[2] << 16 | (uint32_t)col[3] << 24;
+			}
+		} else {
+			q[0].abgr = q[1].abgr = q[2].abgr = q[3].abgr = abgr;
+		}
 		if (tp) {
+#define SP_UV(S, T) do { \
+	float _s = (S), _t = (T); \
+	if (tex_affine) { \
+		q[k].u = (tm[0] * _s + tm[4] * _t + tm[12]) * us; \
+		q[k].v = (tm[1] * _s + tm[5] * _t + tm[13]) * vs; \
+	} else { \
+		q[k].u = _s * us; \
+		q[k].v = _t * vs; \
+	} \
+} while (0)
 			switch (ta->type) {
 			case GL_FLOAT:
 				for (k = 0; k < 4; k++) {
 					const float *f = (const float *)(tp + (size_t)sv[k] * ta->real_stride);
 
-					pu[k] = f[0]; pv[k] = f[1];
+					SP_UV(f[0], f[1]);
 				}
 				break;
 			case GL_FIXED:
 				for (k = 0; k < 4; k++) {
 					const int32_t *x = (const int32_t *)(tp + (size_t)sv[k] * ta->real_stride);
 
-					pu[k] = X_TO_F(x[0]); pv[k] = X_TO_F(x[1]);
+					SP_UV(X_TO_F(x[0]), X_TO_F(x[1]));
 				}
 				break;
 			case GL_SHORT:
 				for (k = 0; k < 4; k++) {
 					const int16_t *s = (const int16_t *)(tp + (size_t)sv[k] * ta->real_stride);
 
-					pu[k] = (float)s[0]; pv[k] = (float)s[1];
+					SP_UV((float)s[0], (float)s[1]);
 				}
 				break;
 			default:
 				for (k = 0; k < 4; k++) {
 					const int8_t *b = (const int8_t *)(tp + (size_t)sv[k] * ta->real_stride);
 
-					pu[k] = (float)b[0]; pv[k] = (float)b[1];
+					SP_UV((float)b[0], (float)b[1]);
 				}
 				break;
 			}
-		}
-		for (k = 0; k < 4; k++) {
-			float x = px[k], y = py[k], z = pz[k];
-			float cx = v3 ? (m[0] * x + m[4] * y + m[8] * z + m[12]) : (m[0] * x + m[4] * y + m[12]);
-			float cy = v3 ? (m[1] * x + m[5] * y + m[9] * z + m[13]) : (m[1] * x + m[5] * y + m[13]);
-			float wz;
-
-			if (cz_const) {
-				wz = const_wz;
-			} else {
-				float cz = m[2] * x + m[6] * y + m[10] * z + m[14];
-
-				if (cz < -1.f || cz > 1.f)
-					return 0;
-				wz = c->vp_oz + c->vp_sz * cz;
-				wz = wz < 0.f ? 0.f : wz > 1.f ? 1.f : wz;
-			}
-			if (cx < -lim || cx > lim || cy < -lim || cy > lim)
-				return 0;
-			q[k].x = c->vp_ox + c->vp_sx * cx;
-			q[k].y = c->vp_oy + c->vp_sy * cy;
-			q[k].z = wz;
-			if (cp) {
-				const uint8_t *col = cp + (size_t)sv[k] * ca->real_stride;
-
-				q[k].abgr = (uint32_t)col[0] | (uint32_t)col[1] << 8 |
-					    (uint32_t)col[2] << 16 | (uint32_t)col[3] << 24;
-			} else {
-				q[k].abgr = abgr;
-			}
-			if (tp) {
-				float s = pu[k], t = pv[k];
-
-				if (tex_affine) {
-					q[k].u = (tm[0] * s + tm[4] * t + tm[12]) * us;
-					q[k].v = (tm[1] * s + tm[5] * t + tm[13]) * vs;
-				} else {
-					q[k].u = s * us;
-					q[k].v = t * vs;
-				}
-			} else {
+#undef SP_UV
+		} else {
+			for (k = 0; k < 4; k++) {
 				q[k].u = tu;
 				q[k].v = tv;
 			}
@@ -1416,13 +1416,8 @@ static __attribute__((noinline)) void draw_cpu(struct gl_context *c, GLenum mode
 	e.front_ccw = (c->front_face == GL_CCW) != (c->target && c->target->y_up);
 	e.fog_out = c->out + OUT_CAP;
 	setup_planes(&e);
-	if (mode == GL_TRIANGLES && fast_tris(&e, first, count, idx8, idx16, lo, hi)) {
-		if (dt_on)
-			fprintf(stderr, "draw %d (fast): begin %u, tex %u, state %u, rest %u us\n", count,
-				(unsigned)(dt[1] - dt[0]), (unsigned)(dt[2] - dt[1]), (unsigned)(dt[3] - dt[2]),
-				(unsigned)(dt_now() - dt[3]));
+	if (mode == GL_TRIANGLES && fast_tris(&e, first, count, idx8, idx16, lo, hi))
 		return;
-	}
 	transform_range(&e, lo, hi);
 
 #define V(k) (&c->xv[(idx8 ? idx8[k] : idx16 ? idx16[k] : (first + (k))) - lo])
@@ -1478,10 +1473,6 @@ static __attribute__((noinline)) void draw_cpu(struct gl_context *c, GLenum mode
 #undef V
 	gl_draw_flush_out(c);
 	fog_pass_flush(&e);
-	if (dt_on)
-		fprintf(stderr, "draw %d: begin %u, tex %u, state %u, rest %u us\n", count,
-			(unsigned)(dt[1] - dt[0]), (unsigned)(dt[2] - dt[1]), (unsigned)(dt[3] - dt[2]),
-			(unsigned)(dt_now() - dt[3]));
 }
 
 static void draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
@@ -1502,14 +1493,8 @@ static void draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 		return;
 	if (!arrays_ok(c))
 		GL_ERR(GL_INVALID_OPERATION);
-	if (dt_on < 0)
-		dt_on = getenv("N72_GLES_DRAWTIME") != NULL;
-	if (dt_on)
-		dt[0] = dt_now();
 	if (!c->frame_open && gl_begin_frame(c))
 		return;
-	if (dt_on)
-		dt[1] = dt_now();
 
 	if (indexed) {
 		if (c->element_buffer) {
@@ -1529,8 +1514,6 @@ static void draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 		gl_update_matrices(c);
 	if (c->en_tex[0] && (!c->bound[0] || c->bound[0]->dirty))
 		gl_tex_unit0_prepare(c);
-	if (dt_on)
-		dt[2] = dt_now();
 	if (c->state_dirty) {
 		if (c->state_dirty == 1 && c->en_blend == c->bstate_en_blend && c->en_tex[0] == c->bstate_en_tex0)
 			c->state_dirty = 0;
@@ -1539,10 +1522,12 @@ static void draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 	}
 	if (c->scissor_empty)
 		return;
+#ifdef N72_GLES_DEBUG
 	if (state_stats < 0)
 		state_stats = getenv("N72_GLES_STATE_STATS") != NULL;
 	if (state_stats)
 		gl_state_stats(c, count);
+#endif
 	/* the backend holds this state already unless it or the state changed since it was sent */
 	if (c->bstate_sent_be != c->be || c->bstate_sent_gen != c->bstate_gen || c->bstate_sent_epoch != c->be->state_epoch) {
 		c->be->ops->state(c->be, &c->bstate);
@@ -1550,8 +1535,6 @@ static void draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 		c->bstate_sent_gen = c->bstate_gen;
 		c->bstate_sent_epoch = c->be->state_epoch;
 	}
-	if (dt_on)
-		dt[3] = dt_now();
 	/* lean affine quad/sprite batcher: packs same-state sprites directly into HDR_STRIP blocks */
 	if (((mode == GL_TRIANGLES && count == 6) ||
 	     ((mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN) && count == 4)) &&
@@ -1559,13 +1542,8 @@ static void draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 	    sprite_quad(c, mode, first, count, idx8, idx16))
 		return;
 	/* hardware transform & lighting, when the backend has it and the state allows */
-	if (gl_vgp_draw(c, mode, first, count, idx8, idx16)) {
-		if (dt_on)
-			fprintf(stderr, "draw %d (vgp): begin %u, tex %u, state %u, rest %u us\n", count,
-				(unsigned)(dt[1] - dt[0]), (unsigned)(dt[2] - dt[1]), (unsigned)(dt[3] - dt[2]),
-				(unsigned)(dt_now() - dt[3]));
+	if (gl_vgp_draw(c, mode, first, count, idx8, idx16))
 		return;
-	}
 
 	draw_cpu(c, mode, first, count, idx8, idx16);
 }
