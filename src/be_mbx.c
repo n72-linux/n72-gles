@@ -80,21 +80,38 @@ int mbx_env_int(const char *n, int def)
 
 /* ----------------------------------------------------------- the stream */
 
+static int ta_ring_alloc(struct mbx_backend *m, unsigned idx, uint32_t cap_words)
+{
+	struct mbx_buf nb;
+	uint32_t size = (cap_words * 4 + 4095u) & ~4095u;
+
+	if (mbx_alloc(m->fd, size, MBX_ALLOC_CONTIG | MBX_ALLOC_CACHED | MBX_ALLOC_NO_GPU, &nb))
+		return -1;
+	if (m->ta_ring[idx].cpu) {
+		if (idx == m->ta_ring_idx && m->nwords)
+			memcpy(nb.cpu, m->ta_ring[idx].cpu, (size_t)m->nwords * 4);
+		mbx_free(m->fd, &m->ta_ring[idx]);
+	}
+	m->ta_ring[idx] = nb;
+	m->ta_ring_cap[idx] = cap_words;
+	if (idx == m->ta_ring_idx) {
+		m->words = nb.cpu;
+		m->cap = cap_words;
+	}
+	return 0;
+}
+
 int mbx_reserve(struct mbx_backend *m, uint32_t n)
 {
 	if (m->nwords + n > m->cap) {
 		uint32_t cap = m->cap ? m->cap * 2 : (TA_INITIAL_WORDS < m->max_words ? TA_INITIAL_WORDS : m->max_words);
-		uint32_t *p;
 
 		while (cap < m->nwords + n)
 			cap *= 2;
 		if (cap > m->max_words)
 			return -1;
-		p = realloc(m->words, cap * sizeof(uint32_t));
-		if (!p)
+		if (ta_ring_alloc(m, m->ta_ring_idx, cap))
 			return -1;
-		m->words = p;
-		m->cap = cap;
 	}
 	return 0;
 }
@@ -862,7 +879,7 @@ static int mbx_be_flush(struct backend *b)
 		return -1;
 	put(m, 0xf0000000);
 	memset(&fr, 0, sizeof(fr));
-	fr.words = (uintptr_t)m->words;
+	fr.words = m->ta_ring[m->ta_ring_idx].handle;
 	fr.count = m->nwords;
 	fr.dst_gpu = t->gpu;
 	fr.width = t->width;
@@ -955,6 +972,7 @@ static int mbx_be_flush(struct backend *b)
 	 */
 	if (m->opt_async && !t->sync)
 		fr.flags |= MBX_TA_ASYNC | MBX_TA_FENCE;
+	fr.flags |= MBX_TA_GEM_WORDS;
 	t_sub = m->opt_stats || tline_on() ? mbx_now_us() : 0;
 	ret = mbx_ta_submit(m->fd, &fr);
 	if (tline.on > 0) {
@@ -1005,10 +1023,20 @@ static int mbx_be_flush(struct backend *b)
 		}
 	}
 	if (!ret && (fr.flags & MBX_TA_ASYNC)) {
+		unsigned next = (m->ta_ring_idx + 1) & (TA_RING_BUFS - 1);
+
 		async_fd = m->fd;
 		async_seq = fr.render_us;	/* seq */
 		async_frames[async_frames_at++ % ASYNC_FRAMES] = b->frame_id;
 		async_fenced_gpu = (fr.status & MBX_TA_STATUS_FENCED) ? fr.dst_gpu : 0;
+		m->nwords = 0;
+		if (m->ta_ring[next].cpu || !ta_ring_alloc(m, next, m->cap)) {
+			m->ta_ring_idx = next;
+			m->words = m->ta_ring[next].cpu;
+			m->cap = m->ta_ring_cap[next];
+		} else {
+			mbx_gpu_sync();
+		}
 	}
 	m->submitted++;
 	preamble(m);
@@ -1046,8 +1074,12 @@ static void mbx_end(struct backend *b)
 static void mbx_destroy(struct backend *b)
 {
 	struct mbx_backend *m = (struct mbx_backend *)b;
+	unsigned i;
 
-	free(m->words);
+	if (async_fd == m->fd)
+		mbx_gpu_sync();
+	for (i = 0; i < TA_RING_BUFS; i++)
+		mbx_free(m->fd, &m->ta_ring[i]);
 	free(m);
 }
 

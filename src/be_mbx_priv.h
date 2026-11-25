@@ -11,9 +11,11 @@
 #include <stdint.h>
 #include <string.h>
 #include "gl_context.h"
+#include "mbxmem.h"
 
 #define TA_INITIAL_WORDS	(64 * 1024)
 #define TA_MAX_WORDS		262144		/* apple-mbx refuses longer streams (MBX_TA_MAX_WORDS): the scene is split (N72_GLES_MAX_WORDS) */
+#define TA_RING_BUFS		4		/* MBX_TA_QUEUE + 1: next slot is idle once submit returns */
 #define BLOCK_TRIS		32		/* triangles per list block */
 
 #define HDR_STRIP	0x48000000u
@@ -63,6 +65,9 @@ struct mbx_backend {
 	int fd;
 	uint32_t *words;
 	uint32_t nwords, cap;
+	struct mbx_buf ta_ring[TA_RING_BUFS];
+	uint32_t ta_ring_cap[TA_RING_BUFS];
+	unsigned ta_ring_idx;
 	uint32_t preamble_words;
 	/* per frame */
 	int submitted;		/* scenes already rendered for this frame (later ones load the buffers) */

@@ -12,6 +12,7 @@
 #include <EGL/egl.h>
 #include <GLES/gl.h>
 #include <n72egl.h>
+#include "mbxmem.h"
 #include "mbxmem_host.h"
 #include "gl_context.h"
 #include "gbm_int.h"
@@ -881,6 +882,33 @@ static void test_ta_stream(void)
 	      host_ta_words[k + 9] == fb(0.5f) && host_ta_words[k + 10] == 0xff0000ff, "vertex 0");
 	CHECK(host_ta_words[k + 16] == 0 && host_ta_words[k + 21] == 3 && host_ta_words[k + 22] == 0xf0000000,
 	      "three vertices, end block, terminate");
+	{
+		int g0 = host_ta_gem_submits, j, m;
+		uint32_t handles[4];
+		struct mbx_buf nb;
+
+		for (j = 0; j < 4; j++) {
+			be->ops->begin(be, &t);
+			be->ops->state(be, &s);
+			be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
+			be->ops->end(be);
+			handles[j] = host_ta_last_handle;
+			CHECK(handles[j] >= 0x8000u, "async GEM TA submit %d uses NO_GPU handle (%#x)", j, handles[j]);
+			for (m = 0; m < j; m++)
+				CHECK(handles[j] != handles[m], "async GEM ring slot %d distinct from %d", j, m);
+		}
+		CHECK(host_ta_gem_submits == g0 + 4, "all 4 frames submitted via MBX_TA_GEM_WORDS");
+		CHECK(host_nogpu_allocs >= 4, "ta_ring allocates with MBX_ALLOC_NO_GPU (%d total)", host_nogpu_allocs);
+		be->ops->begin(be, &t);
+		be->ops->state(be, &s);
+		be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
+		be->ops->end(be);
+		CHECK(host_ta_last_handle == handles[0], "5th async frame wraps back to slot 0 handle");
+		be->ops->sync(be);
+		CHECK(mbx_alloc(1000, 4096, MBX_ALLOC_CONTIG | MBX_ALLOC_CACHED | MBX_ALLOC_NO_GPU, &nb) == 0 &&
+		      nb.gpu == 0 && nb.handle != 0, "MBX_ALLOC_NO_GPU leaves gpu == 0 with valid handle");
+		mbx_free(1000, &nb);
+	}
 	free(t.cpu);
 
 	/* with a depth buffer: depth clear object, depth func/mask in the ISP, DEPTH flag; blend + alpha + texture words */

@@ -20,6 +20,51 @@ uint32_t host_ta_log_count;
 static uint32_t host_ta_log_cap;
 int host_ta_async, host_waits;
 uint32_t host_seq_sub, host_seq_waited;
+int host_ta_gem_submits;
+uint32_t host_ta_last_handle;
+int host_nogpu_allocs;
+
+#define HOST_MAX_BOS 256
+static struct {
+	uint32_t handle;
+	void *cpu;
+} host_bos[HOST_MAX_BOS];
+
+static void host_bo_add(uint32_t handle, void *cpu)
+{
+	int i;
+
+	for (i = 0; i < HOST_MAX_BOS; i++) {
+		if (!host_bos[i].handle) {
+			host_bos[i].handle = handle;
+			host_bos[i].cpu = cpu;
+			return;
+		}
+	}
+}
+
+static void host_bo_del(uint32_t handle)
+{
+	int i;
+
+	for (i = 0; i < HOST_MAX_BOS; i++) {
+		if (host_bos[i].handle == handle) {
+			host_bos[i].handle = 0;
+			host_bos[i].cpu = NULL;
+			return;
+		}
+	}
+}
+
+static const uint32_t *host_bo_cpu(uint32_t handle)
+{
+	int i;
+
+	for (i = 0; i < HOST_MAX_BOS; i++)
+		if (host_bos[i].handle == handle)
+			return (const uint32_t *)host_bos[i].cpu;
+	return NULL;
+}
 
 int mbx_open(void) { return 1000; }
 
@@ -30,26 +75,35 @@ int mbx_export(int fd, uint32_t handle, int cloexec) { (void)fd; (void)handle; (
 int mbx_alloc(int fd, uint32_t size, uint32_t flags, struct mbx_buf *b)
 {
 	static uint32_t next_gpu = 0x1000000;
+	static uint32_t next_nogpu_handle = 0x8000;
 
 	(void)fd;
 	memset(b, 0, sizeof(*b));
 	b->cpu = calloc(1, size);
 	if (!b->cpu)
 		return -1;
-	/* made-up addresses, kept below 32 MiB like the device's (texture word 2 holds address >> 7 in 18 bits) */
-	if (next_gpu + size > 0x2000000)
-		next_gpu = 0x1000000;
-	b->gpu = next_gpu;
-	next_gpu += (size + 4095) & ~4095u;
-	b->handle = b->gpu >> 12;
+	if (flags & MBX_ALLOC_NO_GPU) {
+		b->gpu = 0;
+		b->handle = next_nogpu_handle++;
+		host_nogpu_allocs++;
+	} else {
+		/* made-up addresses, kept below 32 MiB like the device's (texture word 2 holds address >> 7 in 18 bits) */
+		if (next_gpu + size > 0x2000000)
+			next_gpu = 0x1000000;
+		b->gpu = next_gpu;
+		next_gpu += (size + 4095) & ~4095u;
+		b->handle = b->gpu >> 12;
+	}
 	b->size = size;
 	b->cached = (flags & MBX_ALLOC_CACHED) != 0;
+	host_bo_add(b->handle, b->cpu);
 	return 0;
 }
 
 void mbx_free(int fd, struct mbx_buf *b)
 {
 	(void)fd;
+	host_bo_del(b->handle);
 	free(b->cpu);
 	memset(b, 0, sizeof(*b));
 }
@@ -76,15 +130,24 @@ int mbx_ta_submit(int fd, struct mbx_ta_frame *f)
 {
 	static int hash_on = -1, dump_on = -1;
 	static FILE *dump;
+	const uint32_t *w;
 
 	(void)fd;
+	if (f->flags & MBX_TA_GEM_WORDS) {
+		w = host_bo_cpu((uint32_t)f->words);
+		if (!w)
+			return -1;
+		host_ta_gem_submits++;
+		host_ta_last_handle = (uint32_t)f->words;
+	} else {
+		w = (const uint32_t *)(uintptr_t)f->words;
+	}
 	if (hash_on < 0) {
 		hash_on = getenv("N72_HOST_TA_HASH") != NULL;
 		if (hash_on)
 			atexit(ta_hash_print);
 	}
 	if (hash_on) {
-		const uint32_t *w = (const uint32_t *)(uintptr_t)f->words;
 		uint32_t i;
 
 		for (i = 0; i < f->count; i++)
@@ -102,7 +165,7 @@ int mbx_ta_submit(int fd, struct mbx_ta_frame *f)
 	free(host_ta_words);
 	host_ta_words = malloc((size_t)f->count * 4);
 	if (host_ta_words) {
-		memcpy(host_ta_words, (const void *)(uintptr_t)f->words, (size_t)f->count * 4);
+		memcpy(host_ta_words, w, (size_t)f->count * 4);
 		host_ta_count = f->count;
 	}
 	if (host_ta_log_count + f->count > host_ta_log_cap) {
@@ -115,11 +178,11 @@ int mbx_ta_submit(int fd, struct mbx_ta_frame *f)
 		}
 	}
 	if (host_ta_log_count + f->count <= host_ta_log_cap) {
-		memcpy(host_ta_log + host_ta_log_count, (const void *)(uintptr_t)f->words, (size_t)f->count * 4);
+		memcpy(host_ta_log + host_ta_log_count, w, (size_t)f->count * 4);
 		host_ta_log_count += f->count;
 	}
 	host_ta_last = *f;
-	host_ta_last.flags &= ~(3u << 8);	/* MBX_TA_ASYNC, MBX_TA_FENCE: counted, not compared */
+	host_ta_last.flags &= ~((3u << 8) | MBX_TA_GEM_WORDS);	/* MBX_TA_ASYNC, MBX_TA_FENCE, MBX_TA_GEM_WORDS: counted, not compared */
 	host_ta_submits++;
 	f->ta_us = 100;
 	if (f->flags & (1u << 8)) {
