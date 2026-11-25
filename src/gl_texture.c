@@ -749,7 +749,8 @@ static void store_rect(struct gl_context *c, struct gl_texture *t, int level, in
 static void gen_mip_level(struct gl_context *c, struct gl_texture *t, int level)
 {
 	const struct be_ops *ops = c->be->ops;
-	int w = t->sw >> level, h = t->sh >> level, nw = w > 1 ? w / 2 : 1, nh = h > 1 ? h / 2 : 1;
+	int w = t->sw >> level ? t->sw >> level : 1, h = t->sh >> level ? t->sh >> level : 1;
+	int nw = w > 1 ? w / 2 : 1, nh = h > 1 ? h / 2 : 1;
 	int bpp = pixfmt_bpp(t->fmt), x, y;
 	const uint8_t *sb = (const uint8_t *)t->store + t->level_off[level];
 	uint8_t *db = (uint8_t *)t->store + t->level_off[level + 1];
@@ -772,6 +773,36 @@ static void gen_mip_level(struct gl_context *c, struct gl_texture *t, int level)
 			v = (acc[3] / n) << 24 | (acc[2] / n) << 16 | (acc[1] / n) << 8 | (acc[0] / n);
 			pixfmt_write(t->fmt, db + (size_t)ops->tex_index(t, level + 1, x, y) * bpp, v);
 		}
+}
+
+/* Grow a single-level power-of-two texture store to hold its full mipmap chain. */
+static int tex_grow_mips(struct gl_context *c, struct gl_texture *t)
+{
+	uint32_t keep_size;
+	void *keep;
+
+	if (!t->store || t->levels > 1)
+		return 0;
+	if (t->rt || t->sw != t->w || t->sh != t->h)
+		return 0;
+	keep_size = t->store_size;
+	keep = malloc(keep_size);
+	if (!keep)
+		return -1;
+	memcpy(keep, t->store, keep_size);
+	c->be->ops->tex_free(c->be, t);
+	t->store = NULL;
+	t->levels = (t->lw > t->lh ? t->lw : t->lh) + 1;
+	if (c->be->ops->tex_alloc(c->be, t)) {
+		free(keep);
+		t->complete = 0;
+		return -1;
+	}
+	memcpy(t->store, keep, keep_size);
+	free(keep);
+	t->gen++;
+	c->state_dirty |= 2;
+	return 0;
 }
 
 /* ---------------------------------------------------------- tex image */
@@ -826,7 +857,7 @@ GL_API void GL_APIENTRY glTexImage2D(GLenum target, GLint level, GLint internalf
 			t->fmt = fmt;
 			t->gl_format = format;
 			maxlevels = (t->lw > t->lh ? t->lw : t->lh) + 1;
-			t->levels = (t->generate_mipmap || mip_filter(t->min_filter)) && sw == w && sh == h ? maxlevels : 1;
+			t->levels = t->generate_mipmap && sw == w && sh == h ? maxlevels : 1;
 			/* the backend lays the levels out (linear or twiddled) and allocates the store */
 			if (c->be->ops->tex_alloc(c->be, t))
 				GL_ERR(GL_OUT_OF_MEMORY);
@@ -834,17 +865,23 @@ GL_API void GL_APIENTRY glTexImage2D(GLenum target, GLint level, GLint internalf
 		/* a texture re-specified again and again at one size is a stream of
 		 * frames (touchHLE's composition, video): keep it linear so each
 		 * upload is a row copy (gl_tex_make_rt also makes it ARGB8888) */
-		if (!realloced && t->twiddled && fmt == BE_TEX_ARGB8888 && pixels && ++t->uploads >= 3 &&
-		    w * h >= 64 * 64)
+		if (!realloced && t->twiddled && fmt == BE_TEX_ARGB8888 && pixels &&
+		    t->levels == 1 && !t->generate_mipmap && ++t->uploads >= 3 && w * h >= 64 * 64)
 			gl_tex_make_rt(c, t);
 		t->texclass = fmt == BE_TEX_ARGB8888 && format == GL_RGB ? BE_TEXCLASS_RGB : gl_tex_class_of(fmt);
 		if (t->rt)	/* a render target keeps its ARGB8888 storage; colours convert */
 			t->texclass = format == GL_RGB || format == GL_LUMINANCE ? BE_TEXCLASS_RGB : BE_TEXCLASS_RGBA;
+		t->mip_mask = realloced ? 1u : (uint16_t)(t->mip_mask | 1u);
 		if (pixels)
 			store_rect(c, t, 0, 0, 0, w, h, format, type, pixels);
-		if (t->generate_mipmap && pixels)
-			for (i = 0; i + 1 < t->levels; i++)
+		if (t->generate_mipmap && pixels) {
+			if (t->levels == 1 && tex_grow_mips(c, t))
+				GL_ERR(GL_OUT_OF_MEMORY);
+			for (i = 0; i + 1 < t->levels; i++) {
 				gen_mip_level(c, t, i);
+				t->mip_mask |= (uint16_t)(1u << (i + 1));
+			}
+		}
 		t->dirty = 1;
 		t->ext.valid = 0;
 		t->gen++;
@@ -858,14 +895,21 @@ GL_API void GL_APIENTRY glTexImage2D(GLenum target, GLint level, GLint internalf
 	if (!t->store || (fmt != t->fmt && !t->rt) || w != (t->w >> level ? t->w >> level : 1) ||
 	    h != (t->h >> level ? t->h >> level : 1))
 		GL_ERR(GL_INVALID_OPERATION);
-	if (level >= t->levels)
-		return;		/* the backend keeps level 0 only */
 	tex_before_modify(c, t);
+	if (level >= t->levels) {
+		if (tex_grow_mips(c, t))
+			GL_ERR(GL_OUT_OF_MEMORY);
+		if (level >= t->levels)
+			return;		/* the backend keeps level 0 only */
+	}
 	if (pixels)
 		store_rect(c, t, level, 0, 0, w, h, format, type, pixels);
+	t->mip_mask |= (uint16_t)(1u << level);
 	t->dirty = 1;
 	t->ext.valid = 0;
+	t->gen++;
 	tex_check_complete(t);
+	c->state_dirty |= 2;
 }
 
 GL_API void GL_APIENTRY glTexSubImage2D(GLenum target, GLint level, GLint x, GLint y, GLsizei w,
@@ -895,8 +939,12 @@ GL_API void GL_APIENTRY glTexSubImage2D(GLenum target, GLint level, GLint x, GLi
 	if (t->generate_mipmap && level == 0) {
 		int i;
 
-		for (i = 0; i + 1 < t->levels; i++)
+		if (t->levels == 1 && tex_grow_mips(c, t))
+			GL_ERR(GL_OUT_OF_MEMORY);
+		for (i = 0; i + 1 < t->levels; i++) {
 			gen_mip_level(c, t, i);
+			t->mip_mask |= (uint16_t)(1u << (i + 1));
+		}
 	}
 	t->dirty = 1;
 	t->ext.valid = 0;
@@ -924,7 +972,7 @@ GL_API void GL_APIENTRY glCompressedTexImage2D(GLenum target, GLint level, GLenu
 	struct gl_context *c = gl_cur;
 	struct gl_texture *t = unit_tex(c, c->active_texture - GL_TEXTURE0);
 	enum be_texfmt fmt;
-	int texclass, maxlevels, realloced = 0;
+	int texclass, realloced = 0;
 	GLenum gl_format;
 	uint32_t expected;
 
@@ -965,8 +1013,7 @@ GL_API void GL_APIENTRY glCompressedTexImage2D(GLenum target, GLint level, GLenu
 			t->v_scale = 1.f;
 			t->fmt = fmt;
 			t->gl_format = gl_format;
-			maxlevels = (t->lw > t->lh ? t->lw : t->lh) + 1;
-			t->levels = mip_filter(t->min_filter) ? maxlevels : 1;
+			t->levels = 1;
 			if (c->be->ops->tex_alloc(c->be, t))
 				GL_ERR(GL_OUT_OF_MEMORY);
 		}
@@ -991,25 +1038,8 @@ GL_API void GL_APIENTRY glCompressedTexImage2D(GLenum target, GLint level, GLenu
 		GL_ERR(GL_INVALID_OPERATION);
 	tex_before_modify(c, t);
 	if (level >= t->levels) {
-		/* level 0 was allocated without mip storage (min_filter was LINEAR/NEAREST): grow to full chain */
-		uint32_t keep_size = t->store_size;
-		void *keep = malloc(keep_size);
-
-		if (!keep)
+		if (tex_grow_mips(c, t))
 			GL_ERR(GL_OUT_OF_MEMORY);
-		memcpy(keep, t->store, keep_size);
-		c->be->ops->tex_free(c->be, t);
-		t->store = NULL;
-		t->levels = (t->lw > t->lh ? t->lw : t->lh) + 1;
-		if (c->be->ops->tex_alloc(c->be, t)) {
-			free(keep);
-			t->complete = 0;
-			GL_ERR(GL_OUT_OF_MEMORY);
-		}
-		memcpy(t->store, keep, keep_size);
-		free(keep);
-		t->gen++;
-		c->state_dirty |= 2;
 		if (level >= t->levels)
 			return;
 	}
@@ -1062,11 +1092,17 @@ void gl_tex_generate_mipmap(struct gl_context *c, struct gl_texture *t)
 	if (!t->store || pixfmt_is_pvrtc(t->fmt))
 		return;
 	tex_before_modify(c, t);
-	for (i = 0; i + 1 < t->levels; i++)
+	if (t->levels == 1 && tex_grow_mips(c, t))
+		GL_ERR(GL_OUT_OF_MEMORY);
+	t->mip_mask |= 1u;
+	for (i = 0; i + 1 < t->levels; i++) {
 		gen_mip_level(c, t, i);
+		t->mip_mask |= (uint16_t)(1u << (i + 1));
+	}
 	t->dirty = 1;
 	t->ext.valid = 0;
 	t->gen++;
+	tex_check_complete(t);
 	c->state_dirty |= 2;
 }
 
@@ -1099,6 +1135,7 @@ int gl_tex_make_rt(struct gl_context *c, struct gl_texture *t)
 	t->store = NULL;
 	t->fmt = BE_TEX_ARGB8888;
 	t->levels = 1;
+	t->mip_mask = 1u;
 	t->rt = 1;
 	t->has_alpha = 1;	/* whatever gets rendered into it */
 	if (ops->tex_alloc(c->be, t)) {

@@ -3295,13 +3295,12 @@ static void test_pvrtc(void)
 	glCompressedTexSubImage2D(GL_TEXTURE_2D, 0, 4, 0, 16, 16, GL_COMPRESSED_RGBA_PVRTC_2BPPV1_IMG, 64, buf);
 	CHECK(glGetError() == GL_INVALID_VALUE, "PVRTC partial CompressedTexSubImage2D -> GL_INVALID_VALUE");
 
-	/* mipmap chain (with N72_GLES_MIPMAP=1): incomplete chain keeps HW mip bit off; complete chain enables it */
+	/* mipmap chain (enabled by default): incomplete chain keeps HW mip bits off; complete chain enables w1 max-level + w2 mip/D_ADJUST */
 	{
-		uint32_t w2 = 0;
+		uint32_t isp = 0, w1 = 0, w2 = 0;
 
 		glDeleteTextures(1, &tex);
 		teardown();
-		setenv("N72_GLES_MIPMAP", "1", 1);
 		setup(0);
 		glGenTextures(1, &tex);
 		glBindTexture(GL_TEXTURE_2D, tex);
@@ -3319,10 +3318,12 @@ static void test_pvrtc(void)
 		glFinish();
 		for (i = 0; i + 6 < host_ta_log_count; i++)
 			if ((host_ta_log[i] & ~0x180u) == 0x10000067u) {
+				w1 = host_ta_log[i + 3];
 				w2 = host_ta_log[i + 4];
 				break;
 			}
-		CHECK((w2 & 0x60000000u) == 0, "PVRTC incomplete mip chain does not set HW mip bit (w2=%08x)", w2);
+		CHECK((w1 & 0x1e00u) == 0 && (w2 & 0x60000000u) == 0,
+		      "PVRTC incomplete mip chain keeps HW mip bits off (w1=%08x w2=%08x)", w1, w2);
 
 		/* upload levels 1..4 (grows store from 1 level -> 5 levels) */
 		glCompressedTexImage2D(GL_TEXTURE_2D, 1, GL_COMPRESSED_RGBA_PVRTC_4BPPV1_IMG, 8, 8, 0, 32, buf);
@@ -3345,11 +3346,111 @@ static void test_pvrtc(void)
 		glFinish();
 		for (i = 0; i + 6 < host_ta_log_count; i++)
 			if ((host_ta_log[i] & ~0x180u) == 0x10000067u) {
+				isp = host_ta_log[i + 1];
+				w1 = host_ta_log[i + 3];
 				w2 = host_ta_log[i + 4];
 				break;
 			}
-		CHECK((w2 & 0xe0000000u) == 0xa0000000u, "PVRTC complete mip chain enables HW mipmap bit (w2=%08x)", w2);
-		unsetenv("N72_GLES_MIPMAP");
+		CHECK((w1 & 0x1e00u) == (4u << 9) && (w2 & 0xfe000000u) == (0xa0000000u | 9u << 25) &&
+		      (isp >> 17 & 7) == 1,
+		      "PVRTC complete mip chain enables max_level + mip + D_ADJUST=9 (w1=%08x w2=%08x isp=%08x)", w1, w2, isp);
+
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+		host_ta_log_count = 0;
+		glDrawArrays(GL_TRIANGLES, 0, 3);
+		glFinish();
+		for (i = 0; i + 6 < host_ta_log_count; i++)
+			if ((host_ta_log[i] & ~0x180u) == 0x10000067u) {
+				isp = host_ta_log[i + 1];
+				w1 = host_ta_log[i + 3];
+				w2 = host_ta_log[i + 4];
+				break;
+			}
+		CHECK((w1 & 0x1e00u) == (4u << 9) && (w2 & 0xfe000000u) == (0xc0000000u | 7u << 25) &&
+		      (isp >> 17 & 7) == 2,
+		      "PVRTC trilinear uses 2 passes and D_ADJUST=7 (w1=%08x w2=%08x isp=%08x)", w1, w2, isp);
+	}
+
+	/* uncompressed mipmap chains: lazy allocation, explicit uploads, non-square GL_GENERATE_MIPMAP, glGenerateMipmapOES */
+	{
+		unsigned char px64[64 * 16 * 4];
+		uint32_t isp = 0, w1 = 0, w2 = 0;
+		GLuint ut;
+		struct gl_texture *t;
+
+		memset(px64, 0xaa, sizeof(px64));
+		glGenTextures(1, &ut);
+		glBindTexture(GL_TEXTURE_2D, ut);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, px64);
+		t = gl_tex_lookup(gl_cur, ut);
+		CHECK(t && t->levels == 1 && t->mip_mask == 1,
+		      "default NEAREST_MIPMAP_LINEAR allocates 1 level lazily (%d %#x)", t ? t->levels : 0, t ? t->mip_mask : 0);
+
+		host_ta_log_count = 0;
+		glDrawArrays(GL_TRIANGLES, 0, 3);
+		glFinish();
+		for (i = 0; i + 6 < host_ta_log_count; i++)
+			if ((host_ta_log[i] & ~0x180u) == 0x10000067u) {
+				w1 = host_ta_log[i + 3];
+				w2 = host_ta_log[i + 4];
+				break;
+			}
+		CHECK((w1 & 0x1e00u) == 0 && (w2 & 0x60000000u) == 0,
+		      "uncompressed incomplete mip chain keeps HW mip bits off (w1=%08x w2=%08x)", w1, w2);
+
+		/* explicit mip upload even when min_filter was GL_LINEAR grows store */
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexImage2D(GL_TEXTURE_2D, 1, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, px64);
+		glTexImage2D(GL_TEXTURE_2D, 2, GL_RGBA, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, px64);
+		glTexImage2D(GL_TEXTURE_2D, 3, GL_RGBA, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, px64);
+		glTexImage2D(GL_TEXTURE_2D, 4, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, px64);
+		t = gl_tex_lookup(gl_cur, ut);
+		CHECK(glGetError() == GL_NO_ERROR && t && t->levels == 5 && t->mip_mask == 0x1fu,
+		      "explicit uncompressed mip upload grows chain (levels=%d mask=%#x)",
+		      t ? t->levels : 0, t ? t->mip_mask : 0);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+		host_ta_log_count = 0;
+		glDrawArrays(GL_TRIANGLES, 0, 3);
+		glFinish();
+		for (i = 0; i + 6 < host_ta_log_count; i++)
+			if ((host_ta_log[i] & ~0x180u) == 0x10000067u) {
+				isp = host_ta_log[i + 1];
+				w1 = host_ta_log[i + 3];
+				w2 = host_ta_log[i + 4];
+				break;
+			}
+		CHECK((w1 & 0x1e00u) == (4u << 9) && (w2 & 0xfe000000u) == (0xa0000000u | 9u << 25) &&
+		      (isp >> 17 & 7) == 1,
+		      "uncompressed complete mip chain sets max_level + mip + D_ADJUST=9 (w1=%08x w2=%08x)", w1, w2);
+
+		/* non-square 64x16 with GL_GENERATE_MIPMAP */
+		glTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, GL_TRUE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_NEAREST);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 64, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, px64);
+		t = gl_tex_lookup(gl_cur, ut);
+		CHECK(glGetError() == GL_NO_ERROR && t && t->levels == 7 && t->mip_mask == 0x7fu,
+		      "non-square 64x16 GL_GENERATE_MIPMAP (levels=%d mask=%#x)", t ? t->levels : 0, t ? t->mip_mask : 0);
+		host_ta_log_count = 0;
+		glDrawArrays(GL_TRIANGLES, 0, 3);
+		glFinish();
+		for (i = 0; i + 6 < host_ta_log_count; i++)
+			if ((host_ta_log[i] & ~0x180u) == 0x10000067u) {
+				w1 = host_ta_log[i + 3];
+				w2 = host_ta_log[i + 4];
+				break;
+			}
+		CHECK((w1 & 0x1e00u) == (6u << 9) && (w2 & 0xfe000000u) == (0xa0000000u | 9u << 25),
+		      "non-square 64x16 mip HW words (w1=%08x w2=%08x)", w1, w2);
+
+		/* glGenerateMipmapOES on a texture created with GL_LINEAR lazily grows and completes */
+		glTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, GL_FALSE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, px64);
+		glGenerateMipmapOES(GL_TEXTURE_2D);
+		t = gl_tex_lookup(gl_cur, ut);
+		CHECK(glGetError() == GL_NO_ERROR && t && t->levels == 5 && t->mip_mask == 0x1fu,
+		      "glGenerateMipmapOES lazily grows chain (levels=%d mask=%#x)", t ? t->levels : 0, t ? t->mip_mask : 0);
+		glDeleteTextures(1, &ut);
 	}
 
 	glDisableClientState(GL_TEXTURE_COORD_ARRAY);

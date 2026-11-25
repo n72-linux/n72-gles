@@ -135,7 +135,7 @@ the MBX hardware:
 | `./es1cube -e replace` / `decal` / `blend` / `add` | texture environment combine words | replace/decal/blend/add modes match GL |
 | `./es1cube -N` | GL_NEAREST (word 2 bit 31 clear) | blocky checker edges |
 | `N72_GLES_TWIDDLE=0 ./es1cube` *(debug build)* | linear texture layout instead of default twiddled (Morton) layout | identical picture (slower texture fetches) |
-| `N72_GLES_MIPMAP=1 ./es1cube -m` *(debug build)* | mip chain (levels concatenated after level 0, twiddled), filter bits 30:29, 2 passes for `*_MIPMAP_LINEAR` | smoother checkerboard at a distance |
+| `./es1cube -m` | mip chain (levels concatenated after level 0, twiddled), Word 1 max-level `[12:9]`, filter bits 30:29, `D_ADJUST` 9 (7 trilinear), 2 passes for `*_MIPMAP_LINEAR` (`N72_GLES_MIPMAP=0` disables in debug builds) | smoother checkerboard at a distance |
 | `./es1cube -w` / `-p` | lines / points (expanded to screen quads on CPU) | red/green edges / dots at corners |
 | `N72_GLES_HW_SCISSOR=1` *(debug build)* + glScissor app | hardware draw-mask objects instead of CPU clipping | covered by host test suite |
 | `N72_GLES_GUARD_PCT=0` *(debug build)* | no guard band: clip every triangle to viewport [25 %] | same picture |
@@ -387,10 +387,11 @@ Hardware TA stream words emitted by `be_mbx.c`:
 - TSP: `[31:29]` alpha func, `[28:21]` alpha ref, `[20:0]` BLEND env colour
   (A6 R5 G5 B5); `0xe0000000` = ALWAYS.
 - Texture word 1: wrap `[31:30]` S / `[29:28]` T (10 clamp, 00 repeat),
-  `[27:24]` log2 w - 3, `[23:20]` log2 h - 3, `[17:14]` format, bit 0 odd
-  8-pixel stride unit; word 2: bit 31 bilinear, 30 trilinear (2 passes), 29
-  mipmap, `[28:25]` level count (7), `[24:18]` linear stride / 16 px (0 =
-  twiddled), `[17:0]` address >> 7; word 3: combine table `[class][env]`.
+  `[27:24]` log2 w - 3, `[23:20]` log2 h - 3, `[17:14]` format, `[12:9]`
+  max mip level (`levels - 1`), bit 0 odd 8-pixel stride unit; word 2: bit
+  31 bilinear, 30 trilinear (2 passes), 29 mipmap, `[28:25]` `D_ADJUST` LOD
+  bias (9 twiddled, 7 linear or trilinear), `[24:18]` linear stride / 16 px
+  (0 = twiddled), `[17:0]` address >> 7; word 3: combine table `[class][env]`.
 - Primitive headers: strip `0x48000000`, list `0x78020000`, line strip
   `0x68020000` + float half width, points `0xe8020000` + float half size, then
   the VGP enables word `0xb00e4000`; bits `[19:18]` cull, `[16:0]` polygon

@@ -252,7 +252,7 @@ struct gl_texture {
 	int lw, lh;			/* log2 of the storage size */
 	float u_scale, v_scale;		/* w / sw, h / sh: applied to texture coordinates */
 	int levels;			/* levels present (1 unless mipmapped) */
-	uint16_t mip_mask;		/* compressed levels uploaded (bit i = level i) */
+	uint16_t mip_mask;		/* levels defined (bit i = level i) */
 	enum be_texfmt fmt;
 	int texclass;			/* BE_TEXCLASS_* */
 	GLenum gl_format;		/* as uploaded */

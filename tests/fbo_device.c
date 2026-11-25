@@ -237,6 +237,70 @@ int main(void)
 		glDeleteTextures(1, &gt);
 	}
 
+	/* hardware mipmap sampling: distinct solid colors per level + trilinear blend + non-square gen */
+	{
+		static const unsigned char cols[7][4] = {
+			{ 255,   0,   0, 255 },	/* L0: 64x64 red */
+			{   0, 255,   0, 255 },	/* L1: 32x32 green */
+			{   0,   0, 255, 255 },	/* L2: 16x16 blue */
+			{ 255, 255,   0, 255 },	/* L3:  8x8  yellow */
+			{   0, 255, 255, 255 },	/* L4:  4x4  cyan */
+			{ 255,   0, 255, 255 },	/* L5:  2x2  magenta */
+			{ 255, 255, 255, 255 },	/* L6:  1x1  white */
+		};
+		static unsigned char lv[64 * 64 * 4];
+		GLuint mt;
+		int l;
+		unsigned tri_px;
+
+		glGenTextures(1, &mt);
+		glBindTexture(GL_TEXTURE_2D, mt);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		for (l = 0; l < 7; l++) {
+			int sz = 64 >> l, k;
+
+			for (k = 0; k < sz * sz; k++)
+				memcpy(lv + k * 4, cols[l], 4);
+			glTexImage2D(GL_TEXTURE_2D, l, GL_RGBA, sz, sz, 0, GL_RGBA, GL_UNSIGNED_BYTE, lv);
+		}
+		glClearColor(0, 0, 0, 1);
+		glClear(GL_COLOR_BUFFER_BIT);
+		tex_quad(0, 0, 64, 64);
+		check(near(pixel(32, 32), 255, 0, 0), "HW mipmap 64x64 -> L0 red", pixel(32, 32));
+
+		glClear(GL_COLOR_BUFFER_BIT);
+		tex_quad(0, 0, 16, 16);
+		check(near(pixel(8, 8), 0, 0, 255), "HW mipmap 16x16 -> L2 blue", pixel(8, 8));
+
+		glClear(GL_COLOR_BUFFER_BIT);
+		tex_quad(0, 0, 8, 8);
+		check(near(pixel(4, 4), 255, 255, 0), "HW mipmap 8x8 -> L3 yellow", pixel(4, 4));
+
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+		glClear(GL_COLOR_BUFFER_BIT);
+		tex_quad(0, 0, 22, 22);
+		tri_px = pixel(11, 11);
+		check((tri_px & 0xff) < 20 && (tri_px >> 8 & 0xff) > 40 && (tri_px >> 16 & 0xff) > 40,
+		      "HW trilinear 22x22 blends L1 green + L2 blue", tri_px);
+
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glClear(GL_COLOR_BUFFER_BIT);
+		tex_quad(0, 0, 16, 16);
+		check(near(pixel(8, 8), 255, 0, 0), "HW mipmap disabled with GL_LINEAR -> L0 red", pixel(8, 8));
+
+		/* non-square 64x16 GL_GENERATE_MIPMAP + GL_LINEAR_MIPMAP_NEAREST */
+		for (i = 0; i < 64 * 16; i++)
+			memcpy(lv + i * 4, cols[1], 4);
+		glTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, GL_TRUE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_NEAREST);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 64, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, lv);
+		glClear(GL_COLOR_BUFFER_BIT);
+		tex_quad(0, 0, 16, 4);
+		check(near(pixel(8, 2), 0, 255, 0), "non-square 64x16 GL_GENERATE_MIPMAP -> green", pixel(8, 2));
+		glDeleteTextures(1, &mt);
+	}
+
 	glDeleteFramebuffersOES(1, &fb);
 	glDeleteRenderbuffersOES(2, rb);
 	glDeleteTextures(1, &tex);

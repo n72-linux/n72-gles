@@ -489,9 +489,12 @@ static void mbx_tex_dirty(struct backend *b, struct gl_texture *t)
 static void tex_words(struct mbx_backend *m, const struct be_state *s, uint32_t *w, int *passes)
 {
 	const struct gl_texture *t = s->tex;
-	uint32_t w1, w2, mode, min_bits = 0;
+	uint32_t w1, w2, mode, min_bits = 0, d_adjust;
 	int lw = t->lw, lh = t->lh;	/* storage is at least 8x8: the front end replicates smaller images */
 	int stride = mbx_level_stride(t, 0);
+	int mip_ok = t->levels > 1 && t->twiddled &&
+		     (t->mip_mask & ((1u << t->levels) - 1u)) == ((1u << t->levels) - 1u);
+	int max_level = 0;
 
 	w1 = (t->wrap_s == GL_CLAMP_TO_EDGE ? 2u << 30 : 0) | (t->wrap_t == GL_CLAMP_TO_EDGE ? 2u << 28 : 0);
 	w1 |= (uint32_t)(lw - 3) << 24 | (uint32_t)(lh - 3) << 20 | texfmt_bits[t->fmt];
@@ -499,13 +502,12 @@ static void tex_words(struct mbx_backend *m, const struct be_state *s, uint32_t 
 		w1 |= 1;
 	/* filters: bit 31 bilinear, 30 trilinear (2 passes), 29 mipmap */
 	*passes = 1;
-	if (t->levels > 1 && (!pixfmt_is_pvrtc(t->fmt) ||
-			      (t->mip_mask & ((1u << t->levels) - 1u)) == ((1u << t->levels) - 1u))) {
+	if (mip_ok) {
 		switch (t->min_filter) {
-		case GL_NEAREST_MIPMAP_NEAREST: min_bits = 0x20000000; break;
-		case GL_LINEAR_MIPMAP_NEAREST: min_bits = 0xa0000000; break;
-		case GL_NEAREST_MIPMAP_LINEAR: min_bits = 0x40000000; *passes = 2; break;
-		case GL_LINEAR_MIPMAP_LINEAR: min_bits = 0xc0000000; *passes = 2; break;
+		case GL_NEAREST_MIPMAP_NEAREST: min_bits = 0x20000000; max_level = t->levels - 1; break;
+		case GL_LINEAR_MIPMAP_NEAREST: min_bits = 0xa0000000; max_level = t->levels - 1; break;
+		case GL_NEAREST_MIPMAP_LINEAR: min_bits = 0x40000000; max_level = t->levels - 1; *passes = 2; break;
+		case GL_LINEAR_MIPMAP_LINEAR: min_bits = 0xc0000000; max_level = t->levels - 1; *passes = 2; break;
 		case GL_LINEAR: min_bits = 0x80000000; break;
 		default: break;
 		}
@@ -513,9 +515,13 @@ static void tex_words(struct mbx_backend *m, const struct be_state *s, uint32_t 
 		   t->min_filter == GL_LINEAR_MIPMAP_LINEAR) {
 		min_bits = 0x80000000;
 	}
+	if (max_level > 0)
+		w1 |= (uint32_t)(max_level & 15) << 9;
 	if (t->mag_filter == GL_LINEAR)
 		min_bits |= 0x80000000;
-	w2 = min_bits | 7u << 25 | (t->gpu >> 7);
+	/* D_ADJUST (LOD bias): 9 for twiddled (7 for trilinear), 7 for linear */
+	d_adjust = (!t->twiddled || (min_bits & 0x40000000u)) ? 7u : 9u;
+	w2 = min_bits | d_adjust << 25 | (t->gpu >> 7);
 	if (!t->twiddled)
 		w2 |= ((uint32_t)stride & 0x7f0) << 14;
 	mode = s->tex_env;
@@ -1154,7 +1160,7 @@ struct backend *be_mbx_create(int fd)
 	m->fd = fd;
 	m->opt_async = mbx_env_int("N72_GLES_ASYNC", 1);
 	m->opt_twiddle = mbx_env_int("N72_GLES_TWIDDLE", 1);	/* twiddled layout is substantially faster for GPU sampling than linear */
-	m->opt_mipmap = mbx_env_int("N72_GLES_MIPMAP", 0);
+	m->opt_mipmap = mbx_env_int("N72_GLES_MIPMAP", 1);
 	m->opt_quad_strips = mbx_env_int("N72_GLES_QUAD_STRIPS", 1);
 	m->opt_tl_strips = mbx_env_int("N72_GLES_VGP_STRIPS", 1);	/* indexed lists: chain triangles that share an edge into strips */
 	m->opt_tl_mesh = mbx_env_int("N72_GLES_VGP_MESH", 1);	/* big non-indexed lists: one index list per mesh, in strip order */
