@@ -313,6 +313,18 @@ static inline __attribute__((always_inline)) uint32_t *tl_vertex_u(uint32_t *w, 
 	return w;
 }
 
+static inline __attribute__((always_inline)) uint32_t *tl_vtx_a31(uint32_t *w, const struct tl_src *s, int ns, uint32_t e)
+{
+	const tl_u32 *a = (const tl_u32 *)(s[0].ptr + e * s[0].stride);
+	const tl_u32 *b = (const tl_u32 *)(s[1].ptr + e * s[1].stride);
+
+	(void)ns;
+	w[0] = 0;
+	w[1] = a[0]; w[2] = a[1]; w[3] = a[2];
+	w[4] = b[0];
+	return w + 5;
+}
+
 static inline __attribute__((always_inline)) uint32_t *tl_vtx_a32(uint32_t *w, const struct tl_src *s, int ns, uint32_t e)
 {
 	const tl_u32 *a = (const tl_u32 *)(s[0].ptr + e * s[0].stride);
@@ -323,6 +335,20 @@ static inline __attribute__((always_inline)) uint32_t *tl_vtx_a32(uint32_t *w, c
 	w[1] = a[0]; w[2] = a[1]; w[3] = a[2];
 	w[4] = b[0]; w[5] = b[1];
 	return w + 6;
+}
+
+static inline __attribute__((always_inline)) uint32_t *tl_vtx_a331(uint32_t *w, const struct tl_src *s, int ns, uint32_t e)
+{
+	const tl_u32 *a = (const tl_u32 *)(s[0].ptr + e * s[0].stride);
+	const tl_u32 *b = (const tl_u32 *)(s[1].ptr + e * s[1].stride);
+	const tl_u32 *c = (const tl_u32 *)(s[2].ptr + e * s[2].stride);
+
+	(void)ns;
+	w[0] = 0;
+	w[1] = a[0]; w[2] = a[1]; w[3] = a[2];
+	w[4] = b[0]; w[5] = b[1]; w[6] = b[2];
+	w[7] = c[0];
+	return w + 8;
 }
 
 static inline __attribute__((always_inline)) uint32_t *tl_vtx_a332(uint32_t *w, const struct tl_src *s, int ns, uint32_t e)
@@ -352,6 +378,20 @@ static inline __attribute__((always_inline)) uint32_t *tl_vtx_u64(uint32_t *w, c
 	return w + 4;
 }
 
+static inline __attribute__((always_inline)) uint32_t *tl_vtx_u6_8(uint32_t *w, const struct tl_src *s, int ns, uint32_t e)
+{
+	const uint8_t *a = s[0].ptr + e * s[0].stride;
+	const uint8_t *b = s[1].ptr + e * s[1].stride;
+
+	(void)ns;
+	w[0] = 0;
+	w[1] = tl_ld32(a);
+	w[2] = tl_ld16(a + 4) | (s[0].fill & 0xffff0000u);
+	w[3] = tl_ld32(b);
+	w[4] = tl_ld32(b + 4);
+	return w + 5;
+}
+
 static inline __attribute__((always_inline)) uint32_t *tl_vtx_u664(uint32_t *w, const struct tl_src *s, int ns, uint32_t e)
 {
 	const uint8_t *a = s[0].ptr + e * s[0].stride;
@@ -366,6 +406,23 @@ static inline __attribute__((always_inline)) uint32_t *tl_vtx_u664(uint32_t *w, 
 	w[4] = tl_ld16(b + 4) | (s[1].fill & 0xffff0000u);
 	w[5] = tl_ld32(c);
 	return w + 6;
+}
+
+static inline __attribute__((always_inline)) uint32_t *tl_vtx_u12_6_4(uint32_t *w, const struct tl_src *s, int ns, uint32_t e)
+{
+	const uint8_t *a = s[0].ptr + e * s[0].stride;
+	const uint8_t *b = s[1].ptr + e * s[1].stride;
+	const uint8_t *c = s[2].ptr + e * s[2].stride;
+
+	(void)ns;
+	w[0] = 0;
+	w[1] = tl_ld32(a);
+	w[2] = tl_ld32(a + 4);
+	w[3] = tl_ld32(a + 8);
+	w[4] = tl_ld32(b);
+	w[5] = tl_ld16(b + 4) | (s[1].fill & 0xffff0000u);
+	w[6] = tl_ld32(c);
+	return w + 7;
 }
 
 /* (out of line where the strip builder calls them from many places) */
@@ -510,30 +567,49 @@ static uint32_t *NAME(uint32_t *w, const struct tl_src *s, int ns, const TYPE *i
 	return w; \
 }
 TL_STRIPS(tl_strips16_a, uint16_t, tl_vertex_a_call)
+TL_STRIPS(tl_strips16_a31, uint16_t, tl_vtx_a31)
 TL_STRIPS(tl_strips16_a32, uint16_t, tl_vtx_a32)
+TL_STRIPS(tl_strips16_a331, uint16_t, tl_vtx_a331)
 TL_STRIPS(tl_strips16_a332, uint16_t, tl_vtx_a332)
 TL_STRIPS(tl_strips8_a, uint8_t, tl_vertex_a_call)
 TL_STRIPS(tl_strips16_u, uint16_t, tl_vertex_u_call)
 TL_STRIPS(tl_strips16_u64, uint16_t, tl_vtx_u64)
+TL_STRIPS(tl_strips16_u6_8, uint16_t, tl_vtx_u6_8)
 TL_STRIPS(tl_strips16_u664, uint16_t, tl_vtx_u664)
+TL_STRIPS(tl_strips16_u12_6_4, uint16_t, tl_vtx_u12_6_4)
 TL_STRIPS(tl_strips8_u, uint8_t, tl_vertex_u_call)
 
 static uint32_t *tl_draw_strips16_a(uint32_t *w, const struct tl_src *s, int ns, const uint16_t *idx, int count)
 {
-	if (ns == 2 && s[0].words == 3 && s[1].words == 2)
-		return tl_strips16_a32(w, s, ns, idx, count);
-	if (ns == 3 && s[0].words == 3 && s[1].words == 3 && s[2].words == 2)
-		return tl_strips16_a332(w, s, ns, idx, count);
+	if (ns == 2 && s[0].words == 3) {
+		if (s[1].words == 1)
+			return tl_strips16_a31(w, s, ns, idx, count);
+		if (s[1].words == 2)
+			return tl_strips16_a32(w, s, ns, idx, count);
+	}
+	if (ns == 3 && s[0].words == 3 && s[1].words == 3) {
+		if (s[2].words == 1)
+			return tl_strips16_a331(w, s, ns, idx, count);
+		if (s[2].words == 2)
+			return tl_strips16_a332(w, s, ns, idx, count);
+	}
 	return tl_strips16_a(w, s, ns, idx, count);
 }
 
 static uint32_t *tl_draw_strips16_u(uint32_t *w, const struct tl_src *s, int ns, const uint16_t *idx, int count)
 {
-	if (ns == 2 && s[0].bytes == 6 && s[1].bytes == 4 && s[0].words == 2 && s[1].words == 1)
-		return tl_strips16_u64(w, s, ns, idx, count);
-	if (ns == 3 && s[0].bytes == 6 && s[1].bytes == 6 && s[2].bytes == 4 &&
-	    s[0].words == 2 && s[1].words == 2 && s[2].words == 1)
-		return tl_strips16_u664(w, s, ns, idx, count);
+	if (ns == 2 && s[0].bytes == 6 && s[0].words == 2) {
+		if (s[1].bytes == 4 && s[1].words == 1)
+			return tl_strips16_u64(w, s, ns, idx, count);
+		if (s[1].bytes == 8 && s[1].words == 2)
+			return tl_strips16_u6_8(w, s, ns, idx, count);
+	}
+	if (ns == 3 && s[1].bytes == 6 && s[1].words == 2 && s[2].bytes == 4 && s[2].words == 1) {
+		if (s[0].bytes == 6 && s[0].words == 2)
+			return tl_strips16_u664(w, s, ns, idx, count);
+		if (s[0].bytes == 12 && s[0].words == 3)
+			return tl_strips16_u12_6_4(w, s, ns, idx, count);
+	}
 	return tl_strips16_u(w, s, ns, idx, count);
 }
 

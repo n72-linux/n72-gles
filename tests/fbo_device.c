@@ -153,6 +153,23 @@ int main(void)
 	check(near(pixel(4, 2), 0, 255, 0), "CopyTexImage2D from the FBO: upright (green bottom-left)", pixel(4, 2));
 	check(near(pixel(2, 29), 0, 255, 255), "CopyTexImage2D from the FBO: cyan top-left", pixel(2, 29));
 
+	/* end-of-frame depth clear + GL_DEPTH_TEST without a mid-frame glReadPixels */
+	glBindFramebufferOES(GL_FRAMEBUFFER_OES, fb);
+	ortho(32, 16);
+	glClearColor(0.2f, 0.2f, 0.2f, 1);
+	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+	glEnable(GL_DEPTH_TEST);
+	glDepthFunc(GL_LESS);
+	glColor4f(1, 0, 0, 1);
+	quad(16, 0, 32, 16, 0.5f);	/* nearer */
+	glColor4f(0, 0, 1, 1);
+	quad(16, 0, 32, 16, -0.5f);	/* farther */
+	glDisable(GL_DEPTH_TEST);
+	glBindFramebufferOES(GL_FRAMEBUFFER_OES, 0);
+	glBindFramebufferOES(GL_FRAMEBUFFER_OES, fb);
+	check(near(pixel(24, 8), 255, 0, 0), "FBO end-of-frame depth clear + GL_DEPTH_TEST", pixel(24, 8));
+	check(near(pixel(4, 4), 51, 51, 51), "FBO end-of-frame clear colour", pixel(4, 4));
+
 	/* render to a texture */
 	glGenTextures(1, &tex2);
 	glBindTexture(GL_TEXTURE_2D, tex2);

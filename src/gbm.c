@@ -23,17 +23,18 @@
  * buffer is not locked, and EGL never renders into a locked one.
  */
 #include <errno.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 #include <drm/drm.h>
-#include <linux/apple-mbx.h>
+#include <drm/apple_mbx_drm.h>
 #include "gbm_int.h"
-#include "mbxmem.h"
+#include <n72mbxmem.h>
 
-#define NSURF_BO 3
+#define NSURF_BO 4
 
 struct gbm_device {
 	uint32_t magic;
@@ -57,6 +58,7 @@ struct gbm_surface {
 	uint32_t magic;
 	struct gbm_device *dev;
 	uint32_t width, height, format, flags;
+	pthread_mutex_t mx;
 	struct gbm_bo *bo[NSURF_BO];
 	int state[NSURF_BO];
 	unsigned int queue_seq[NSURF_BO], seq;
@@ -365,6 +367,7 @@ struct gbm_surface *gbm_surface_create(struct gbm_device *gbm, uint32_t width, u
 	s->height = height;
 	s->format = format_fourcc(format);
 	s->flags = flags;
+	pthread_mutex_init(&s->mx, NULL);
 	return s;		/* the bos come with the EGL surface (present_gbm init) */
 }
 
@@ -404,6 +407,7 @@ void gbm_surface_destroy(struct gbm_surface *s)
 	if (!s)
 		return;
 	surface_free_bos(s);
+	pthread_mutex_destroy(&s->mx);
 	s->magic = 0;
 	free(s);
 }
@@ -411,18 +415,22 @@ void gbm_surface_destroy(struct gbm_surface *s)
 struct gbm_bo *gbm_surface_lock_front_buffer(struct gbm_surface *s)
 {
 	int i, best = -1;
+	struct gbm_bo *bo = NULL;
 
+	pthread_mutex_lock(&s->mx);
 	/* the most recently swapped buffer; older unlocked ones are dropped */
 	for (i = 0; i < NSURF_BO; i++)
 		if (s->state[i] == BO_QUEUED && (best < 0 || s->queue_seq[i] > s->queue_seq[best]))
 			best = i;
-	if (best < 0)
-		return NULL;
-	for (i = 0; i < NSURF_BO; i++)
-		if (i != best && s->state[i] == BO_QUEUED)
-			s->state[i] = BO_FREE;
-	s->state[best] = BO_LOCKED;
-	return s->bo[best];
+	if (best >= 0) {
+		for (i = 0; i < NSURF_BO; i++)
+			if (i != best && s->state[i] == BO_QUEUED)
+				s->state[i] = BO_FREE;
+		s->state[best] = BO_LOCKED;
+		bo = s->bo[best];
+	}
+	pthread_mutex_unlock(&s->mx);
+	return bo;
 }
 
 void gbm_surface_release_buffer(struct gbm_surface *s, struct gbm_bo *bo)
@@ -431,9 +439,11 @@ void gbm_surface_release_buffer(struct gbm_surface *s, struct gbm_bo *bo)
 
 	if (!s || !bo)
 		return;
+	pthread_mutex_lock(&s->mx);
 	for (i = 0; i < NSURF_BO; i++)
 		if (s->bo[i] == bo && s->state[i] == BO_LOCKED)
 			s->state[i] = BO_FREE;
+	pthread_mutex_unlock(&s->mx);
 }
 
 /*
@@ -449,14 +459,20 @@ void gbm_surface_release_buffer(struct gbm_surface *s, struct gbm_bo *bo)
  */
 int gbm_surface_has_free_buffers(struct gbm_surface *s)
 {
-	int i;
+	int i, free_any = 0;
 
-	if (!s->bo[0])
-		return 1;	/* no EGL surface yet: all three will be free */
+	pthread_mutex_lock(&s->mx);
+	if (!s->bo[0]) {
+		pthread_mutex_unlock(&s->mx);
+		return 1;	/* no EGL surface yet: all will be free */
+	}
 	for (i = 0; i < NSURF_BO; i++)
-		if (s->state[i] != BO_LOCKED)
-			return 1;
-	return 0;
+		if (s->state[i] != BO_LOCKED) {
+			free_any = 1;
+			break;
+		}
+	pthread_mutex_unlock(&s->mx);
+	return free_any;
 }
 
 /* --------------------------------------------- EGL window presentation */
@@ -500,12 +516,16 @@ static int gbmp_acquire(struct present *p)
 	struct gbm_surface *s = p->priv;
 	int i, oldest = -1;
 
+	pthread_mutex_lock(&s->mx);
 	for (i = 0; i < NSURF_BO; i++)
-		if (s->state[i] == BO_RENDER)
+		if (s->state[i] == BO_RENDER) {
+			pthread_mutex_unlock(&s->mx);
 			return i;	/* already ours (a second acquire) */
+		}
 	for (i = 0; i < NSURF_BO; i++)
 		if (s->state[i] == BO_FREE) {
 			s->state[i] = BO_RENDER;
+			pthread_mutex_unlock(&s->mx);
 			return i;
 		}
 	/* none free: a swapped frame the client did not lock (it dropped the frame, or never locks) is redrawn */
@@ -514,8 +534,10 @@ static int gbmp_acquire(struct present *p)
 			oldest = i;
 	if (oldest >= 0) {
 		s->state[oldest] = BO_RENDER;
+		pthread_mutex_unlock(&s->mx);
 		return oldest;
 	}
+	pthread_mutex_unlock(&s->mx);
 	/*
 	 * Every buffer is locked: the client began a frame without a free
 	 * buffer (gbm_surface_has_free_buffers() was 0). Those buffers are on
@@ -537,8 +559,10 @@ static int gbmp_present(struct present *p, int idx, int interval)
 	struct gbm_surface *s = p->priv;
 
 	(void)interval;		/* the client flips (and waits for vblank) */
+	pthread_mutex_lock(&s->mx);
 	s->state[idx] = BO_QUEUED;
 	s->queue_seq[idx] = ++s->seq;
+	pthread_mutex_unlock(&s->mx);
 	return 0;
 }
 

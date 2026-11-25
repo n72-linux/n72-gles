@@ -1,9 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * n72-gles: MBX Lite tile-accelerator backend, what its files share.
- * be_mbx.c: the stream, state, plain draws, scenes and the backend's entry
- * points; be_mbx_tnl.c: hardware transform & lighting; be_mbx_route.c: the
- * per-frame T&L routing and word budget.
+ * n72-gles: MBX Lite tile-accelerator backend shared state and helpers.
+ * be_mbx.c: stream, state, plain draws, scenes, backend entry points;
+ * be_mbx_tnl.c: hardware transform & lighting.
  */
 #ifndef BE_MBX_PRIV_H
 #define BE_MBX_PRIV_H
@@ -11,10 +10,10 @@
 #include <stdint.h>
 #include <string.h>
 #include "gl_context.h"
-#include "mbxmem.h"
+#include <n72mbxmem.h>
 
 #define TA_INITIAL_WORDS	(64 * 1024)
-#define TA_MAX_WORDS		262144		/* apple-mbx refuses longer streams (MBX_TA_MAX_WORDS): the scene is split (N72_GLES_MAX_WORDS) */
+#define TA_MAX_WORDS		262144		/* apple-mbx rejects longer streams: scenes split at max_words */
 #define TA_RING_BUFS		4		/* MBX_TA_QUEUE + 1: next slot is idle once submit returns */
 #define BLOCK_TRIS		32		/* triangles per list block */
 
@@ -80,6 +79,8 @@ struct mbx_backend {
 	 */
 	int scene_depth, depth_stored;
 	int full_clear_first;	/* the first thing in the scene is a full colour clear */
+	int bg_clear;		/* clear colour (+ depth) via kernel MBX_TA_CLEAR_BG */
+	uint32_t bg_clear_argb, bg_clear_depth;
 	/*
 	 * Small frames (N72_GLES_SMALL_FRAMES, mbx_be_flush): what the scene can
 	 * have changed is [0, bb_w) x [0, bb_h) of the target, apart from a full
@@ -124,38 +125,17 @@ struct mbx_backend {
 	int tl_vp_ok;
 	uint16_t tl_win0[TL_WIN];	/* scratch for a single-window non-indexed quad list */
 	int opt_tl_strips;
-	/*
-	 * Untransformed vertices take more words than the culled, clipped
-	 * triangles of the CPU path, and a scene holds max_words: a frame that
-	 * had to be split because of them costs a whole extra render. So T&L
-	 * draws get a budget of words per frame, cut when a frame was split and
-	 * raised again while frames fit.
-	 */
-	uint32_t tl_budget, tl_frame_words, frame_words;
-	/*
-	 * Routing of T&L draws when a frame does not fit one scene (see
-	 * tl_route_update): which draws get the hardware, and whether a frame
-	 * is split into scenes for them. Decided per frame from what the last
-	 * frames needed and how long they took, not per application.
-	 */
-	int tl_split;			/* T&L draws may start new scenes (and go in pieces): no budget */
-	uint32_t tl_denied;		/* this frame: vertices of T&L draws refused for room */
-	int tlr_state, tlr_n, tlr_skip, tlr_quiet, tlr_hold, tlr_off;
-	uint32_t tlr_sum, tlr_max, tlr_base, tlr_denied, tlr_words, tlr_sig;
-	uint64_t tlr_t;
-	int opt_tl_quads, opt_tl_mesh, opt_state_stats;
-	int frame_splits;	/* scenes rendered early because the stream was full */
-	int splitting;		/* the flush under way is one of those */
+	int opt_tl_quads, opt_tl_mesh;
 	int sc_x, sc_y, sc_w, sc_h, sc_sent;
 	/* options */
 	int opt_quad_strips, block_strip;
 	int opt_async;
-	int opt_twiddle, opt_mipmap, opt_verbose;
-	int opt_blend_scene;	/* with a depth buffer: 0 same scene (default), 1 own scene (DEPTH_LOAD), 2 own scene without the depth buffer */
-	int blend_scene;	/* the open scene holds blended objects only (opt_blend_scene 2: rendered without depth) */
+	int opt_twiddle, opt_mipmap;
 	uint32_t max_words;
-	int opt_stats;
-	uint64_t t_scene;	/* scene start (N72_GLES_STATS) */
+#ifdef N72_GLES_DEBUG
+	int opt_state_stats, opt_verbose, opt_stats;
+	uint64_t t_scene;
+#endif
 };
 
 static inline void put(struct mbx_backend *m, uint32_t w)
@@ -205,9 +185,6 @@ static inline void bb_draw(struct mbx_backend *m)
 
 /* be_mbx.c */
 uint64_t mbx_now_us(void);
-#ifdef N72_HOST
-extern int n72_host_force_split;	/* tests: T&L draws always split (be_mbx_route.c) */
-#endif
 int mbx_env_int(const char *n, int def);
 int mbx_reserve(struct mbx_backend *m, uint32_t n);
 void mbx_end_block(struct mbx_backend *m);
@@ -215,9 +192,7 @@ void mbx_state(struct backend *b, const struct be_state *s);
 
 /* be_mbx_tnl.c */
 int mbx_draw_tl(struct backend *b, const struct be_tl *tl);
-
-/* be_mbx_route.c */
-void mbx_tl_budget_update(struct mbx_backend *m);
+void mbx_tl_meshes_free(void);
 
 #pragma GCC visibility pop
 

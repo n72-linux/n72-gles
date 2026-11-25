@@ -148,6 +148,7 @@ static void preamble(struct mbx_backend *m)
 	m->block_strip = 0;
 	m->sc_sent = 0;
 	m->full_clear_first = 0;
+	m->bg_clear = 0;
 	m->bb_w = m->bb_h = 0;
 	m->clear_first = 0;
 	/* nothing is known about the vertex processor's program and constants in a new scene */
@@ -722,11 +723,28 @@ full:
 	}
 }
 
+static inline uint32_t *put_vertex_ptr(uint32_t *w, const struct be_vertex *v, uint32_t fmt)
+{
+	w[0] = 0;
+	w[1] = fbits(v->x);
+	w[2] = fbits(v->y);
+	w[3] = fbits(v->z);
+	w[4] = v->abgr;
+	if (fmt == FMT_XYZCUV) {
+		w[5] = fbits(v->u);
+		w[6] = fbits(v->v);
+		return w + 7;
+	}
+	return w + 5;
+}
+
 static void mbx_draw_quad(struct backend *b, const struct be_vertex q[4])
 {
 	struct mbx_backend *m = (struct mbx_backend *)b;
 	uint32_t fmt = m->cur_fmt;
 	int vw = fmt == FMT_XYZCUV ? 7 : 5;
+	int textured = (m->cur_state.flags & BE_TEXTURE) != 0;
+	uint32_t *w;
 
 	if (!b->frame_open)
 		return;
@@ -746,7 +764,10 @@ static void mbx_draw_quad(struct backend *b, const struct be_vertex q[4])
 		}
 		return;
 	}
-	emit_state(m, m->cur_isp, m->cur_tsp, (m->cur_state.flags & BE_TEXTURE) ? m->cur_tex : NULL, fmt);
+	if (!m->have_state || m->cur_isp != m->last_isp || m->cur_tsp != m->last_tsp || fmt != m->last_fmt ||
+	    (textured && (m->cur_tex[0] != m->last_tex[0] || m->cur_tex[1] != m->last_tex[1] ||
+			  m->cur_tex[2] != m->last_tex[2])))
+		emit_state(m, m->cur_isp, m->cur_tsp, textured ? m->cur_tex : NULL, fmt);
 	m->drew = 1;
 	bb_draw(m);
 	if (m->opt_state_stats) {
@@ -760,17 +781,19 @@ static void mbx_draw_quad(struct backend *b, const struct be_vertex q[4])
 	}
 	if (m->block_tris && (!m->block_strip || m->opt_quad_strips == 2))
 		mbx_end_block(m);
+	w = &m->words[m->nwords];
 	if (!m->block_tris) {
-		put(m, HDR_STRIP);
-		put(m, VGP_ENABLES);
+		*w++ = HDR_STRIP;
+		*w++ = VGP_ENABLES;
 		m->block_strip = 1;
 	} else {
-		put(m, 2);	/* ends previous strip inside the block */
+		*w++ = 2;	/* ends previous strip inside the block */
 	}
-	put_vertex(m, &q[0], fmt);
-	put_vertex(m, &q[1], fmt);
-	put_vertex(m, &q[2], fmt);
-	put_vertex(m, &q[3], fmt);
+	w = put_vertex_ptr(w, &q[0], fmt);
+	w = put_vertex_ptr(w, &q[1], fmt);
+	w = put_vertex_ptr(w, &q[2], fmt);
+	w = put_vertex_ptr(w, &q[3], fmt);
+	m->nwords = (uint32_t)(w - m->words);
 	m->block_tris += 2;
 	if (m->block_tris >= BLOCK_TRIS)
 		mbx_end_block(m);
@@ -788,6 +811,25 @@ static void mbx_clear(struct backend *b, uint32_t mask, uint32_t abgr, float dep
 
 	if (!b->frame_open)
 		return;
+	/*
+	 * Hardware background clear (MBX_TA_CLEAR_BG) only for targets without
+	 * a depth buffer: on MBX Lite the PB header background object does not
+	 * initialize the on-chip depth buffer cleanly for depth-tested 3D
+	 * geometry when the ISP_CLEAR_BOTH triangle is omitted.
+	 */
+	if (!m->drew && !m->submitted && full && !(mask & BE_CLEAR_MASKED) &&
+	    (mask & GL_COLOR_BUFFER_BIT) && !t->depth_gpu) {
+		uint32_t argb = (abgr & 0xff00ff00u) | ((abgr & 0xffu) << 16) | ((abgr >> 16) & 0xffu);
+
+		m->bg_clear = 1;
+		m->bg_clear_argb = argb;
+		m->bg_clear_depth = fbits(z);
+		m->drew = 1;
+		m->full_clear_first = 1;
+		m->clear_first = 1;
+		m->clear_abgr = abgr;
+		return;
+	}
 	if (mask & GL_DEPTH_BUFFER_BIT)
 		m->scene_depth = 1;
 	/*
@@ -868,13 +910,14 @@ static int mbx_be_flush(struct backend *b)
 	struct be_target *t = b->target;
 	struct mbx_ta_frame fr;
 	uint64_t t_sub;
-	int ret;
+	int use_depth, ret;
 
 	if (!b->frame_open || !m->drew) {
 		m->splitting = 0;
 		return 0;
 	}
 	mbx_end_block(m);
+	use_depth = t->depth_gpu && m->scene_depth && !(m->blend_scene && m->opt_blend_scene == 2);
 	if (mbx_reserve(m, 2))
 		return -1;
 	put(m, 0xf0000000);
@@ -926,7 +969,7 @@ static int mbx_be_flush(struct backend *b)
 	 * not load and store it (a 320 x 480 one is 600 KB each way), and
 	 * leaves what an earlier scene stored for a later one.
 	 */
-	if (t->depth_gpu && m->scene_depth && !(m->blend_scene && m->opt_blend_scene == 2)) {
+	if (use_depth) {
 		fr.flags |= MBX_TA_DEPTH;
 		fr.depth_gpu = t->depth_gpu;
 		if (m->depth_stored)
@@ -956,6 +999,11 @@ static int mbx_be_flush(struct backend *b)
 	}
 	if (!m->submitted && (m->full_clear_first || t->undefined))
 		fr.flags |= MBX_TA_DISCARD;
+	if (m->bg_clear) {
+		fr.flags |= MBX_TA_CLEAR_BG | MBX_TA_DISCARD;
+		fr.clear_color = m->bg_clear_argb;
+		fr.clear_depth = m->bg_clear_depth;
+	}
 	if (m->opt_verbose) {
 		uint32_t i;
 

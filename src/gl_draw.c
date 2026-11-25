@@ -908,66 +908,6 @@ static int sp_elem_bytes(GLenum type)
 	}
 }
 
-static inline void sp_fetch_pos(const uint8_t *p, GLenum type, int sz, float *x, float *y, float *z)
-{
-	switch (type) {
-	case GL_FLOAT: {
-		const float *f = (const float *)p;
-
-		*x = f[0]; *y = f[1]; *z = sz == 3 ? f[2] : 0.f;
-		break;
-	}
-	case GL_FIXED: {
-		const int32_t *v = (const int32_t *)p;
-
-		*x = X_TO_F(v[0]); *y = X_TO_F(v[1]); *z = sz == 3 ? X_TO_F(v[2]) : 0.f;
-		break;
-	}
-	case GL_SHORT: {
-		const int16_t *v = (const int16_t *)p;
-
-		*x = (float)v[0]; *y = (float)v[1]; *z = sz == 3 ? (float)v[2] : 0.f;
-		break;
-	}
-	default: {
-		const int8_t *v = (const int8_t *)p;
-
-		*x = (float)v[0]; *y = (float)v[1]; *z = sz == 3 ? (float)v[2] : 0.f;
-		break;
-	}
-	}
-}
-
-static inline void sp_fetch_uv(const uint8_t *p, GLenum type, float *u, float *v)
-{
-	switch (type) {
-	case GL_FLOAT: {
-		const float *f = (const float *)p;
-
-		*u = f[0]; *v = f[1];
-		break;
-	}
-	case GL_FIXED: {
-		const int32_t *x = (const int32_t *)p;
-
-		*u = X_TO_F(x[0]); *v = X_TO_F(x[1]);
-		break;
-	}
-	case GL_SHORT: {
-		const int16_t *s = (const int16_t *)p;
-
-		*u = (float)s[0]; *v = (float)s[1];
-		break;
-	}
-	default: {
-		const int8_t *b = (const int8_t *)p;
-
-		*u = (float)b[0]; *v = (float)b[1];
-		break;
-	}
-	}
-}
-
 static inline int sp_same_vert(int a, int b, const uint8_t *vp, int vstride, int vbytes,
 				const uint8_t *tp, int tstride, int tbytes,
 				const uint8_t *cp, int cstride)
@@ -994,6 +934,8 @@ int n72_host_no_sprites;
 static int sprite_quad(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 		       const uint8_t *idx8, const uint16_t *idx16)
 {
+	static const int nxt3[3] = { 1, 2, 0 };
+	static const int prv3[3] = { 2, 0, 1 };
 	const struct gl_array *va = &c->va_vertex, *ta = &c->va_tex[0], *ca = &c->va_color;
 	const float *m = c->mvp, *tm = NULL;
 	const uint8_t *vp, *tp = NULL, *cp = NULL;
@@ -1096,18 +1038,26 @@ static int sprite_quad(struct gl_context *c, GLenum mode, GLint first, GLsizei c
 		};
 		int p, q, matched = 0;
 
-		for (p = 0; p < 3 && !matched; p++) {
-			int u = a[p], v = a[(p + 1) % 3], w = a[(p + 2) % 3];
+		if (a[0] == b[0] && a[2] == b[1]) {
+			sv[0] = a[1]; sv[1] = a[2]; sv[2] = a[0]; sv[3] = b[2];
+			matched = 1;
+		} else if (a[2] == b[0] && a[1] == b[1]) {
+			sv[0] = a[0]; sv[1] = a[1]; sv[2] = a[2]; sv[3] = b[2];
+			matched = 1;
+		} else {
+			for (p = 0; p < 3 && !matched; p++) {
+				int u = a[p], v = a[nxt3[p]], w = a[prv3[p]];
 
-			for (q = 0; q < 3; q++) {
-				if ((b[q] == v && b[(q + 1) % 3] == u) ||
-				    (!c->en_cull && b[q] == u && b[(q + 1) % 3] == v)) {
-					sv[0] = w;
-					sv[1] = u;
-					sv[2] = v;
-					sv[3] = b[(q + 2) % 3];
-					matched = 1;
-					break;
+				for (q = 0; q < 3; q++) {
+					if ((b[q] == v && b[nxt3[q]] == u) ||
+					    (!c->en_cull && b[q] == u && b[nxt3[q]] == v)) {
+						sv[0] = w;
+						sv[1] = u;
+						sv[2] = v;
+						sv[3] = b[prv3[q]];
+						matched = 1;
+						break;
+					}
 				}
 			}
 		}
@@ -1124,10 +1074,10 @@ static int sprite_quad(struct gl_context *c, GLenum mode, GLint first, GLsizei c
 								 tp, ta->real_stride, tbytes,
 								 cp, ca->real_stride);
 		for (p = 0; p < 3 && !matched; p++) {
-			int p1 = (p + 1) % 3, p2 = (p + 2) % 3;
+			int p1 = nxt3[p], p2 = prv3[p];
 
 			for (q = 0; q < 3; q++) {
-				int q1 = (q + 1) % 3, q2 = (q + 2) % 3;
+				int q1 = nxt3[q], q2 = prv3[q];
 
 				if ((eq[p1][q] && eq[p][q1]) || (!c->en_cull && eq[p][q] && eq[p1][q1])) {
 					sv[0] = first + p2;
@@ -1143,42 +1093,124 @@ static int sprite_quad(struct gl_context *c, GLenum mode, GLint first, GLsizei c
 			return 0;
 	}
 
-	for (k = 0; k < 4; k++) {
-		int idx = sv[k];
-		float x, y, z, cx, cy, cz, wz;
+	{
+		float px[4], py[4], pz[4], pu[4], pv[4];
+		int v3 = va->size == 3;
+		int cz_const = m[2] == 0.f && m[6] == 0.f && (!v3 || m[10] == 0.f);
+		float const_wz = 0.f;
 
-		sp_fetch_pos(vp + (size_t)idx * va->real_stride, va->type, va->size, &x, &y, &z);
-		cx = m[0] * x + m[4] * y + m[8] * z + m[12];
-		cy = m[1] * x + m[5] * y + m[9] * z + m[13];
-		cz = m[2] * x + m[6] * y + m[10] * z + m[14];
-		if (cx < -lim || cx > lim || cy < -lim || cy > lim || cz < -1.f || cz > 1.f)
-			return 0;
-		wz = c->vp_oz + c->vp_sz * cz;
-		q[k].x = c->vp_ox + c->vp_sx * cx;
-		q[k].y = c->vp_oy + c->vp_sy * cy;
-		q[k].z = wz < 0.f ? 0.f : wz > 1.f ? 1.f : wz;
-		if (cp) {
-			const uint8_t *col = cp + (size_t)idx * ca->real_stride;
+		if (cz_const) {
+			float cz = m[14], wz = c->vp_oz + c->vp_sz * cz;
 
-			q[k].abgr = (uint32_t)col[0] | (uint32_t)col[1] << 8 |
-				    (uint32_t)col[2] << 16 | (uint32_t)col[3] << 24;
-		} else {
-			q[k].abgr = abgr;
+			if (cz < -1.f || cz > 1.f)
+				return 0;
+			const_wz = wz < 0.f ? 0.f : wz > 1.f ? 1.f : wz;
+		}
+		switch (va->type) {
+		case GL_FLOAT:
+			for (k = 0; k < 4; k++) {
+				const float *f = (const float *)(vp + (size_t)sv[k] * va->real_stride);
+
+				px[k] = f[0]; py[k] = f[1]; pz[k] = v3 ? f[2] : 0.f;
+			}
+			break;
+		case GL_FIXED:
+			for (k = 0; k < 4; k++) {
+				const int32_t *v = (const int32_t *)(vp + (size_t)sv[k] * va->real_stride);
+
+				px[k] = X_TO_F(v[0]); py[k] = X_TO_F(v[1]); pz[k] = v3 ? X_TO_F(v[2]) : 0.f;
+			}
+			break;
+		case GL_SHORT:
+			for (k = 0; k < 4; k++) {
+				const int16_t *v = (const int16_t *)(vp + (size_t)sv[k] * va->real_stride);
+
+				px[k] = (float)v[0]; py[k] = (float)v[1]; pz[k] = v3 ? (float)v[2] : 0.f;
+			}
+			break;
+		default:
+			for (k = 0; k < 4; k++) {
+				const int8_t *v = (const int8_t *)(vp + (size_t)sv[k] * va->real_stride);
+
+				px[k] = (float)v[0]; py[k] = (float)v[1]; pz[k] = v3 ? (float)v[2] : 0.f;
+			}
+			break;
 		}
 		if (tp) {
-			float s, t;
+			switch (ta->type) {
+			case GL_FLOAT:
+				for (k = 0; k < 4; k++) {
+					const float *f = (const float *)(tp + (size_t)sv[k] * ta->real_stride);
 
-			sp_fetch_uv(tp + (size_t)idx * ta->real_stride, ta->type, &s, &t);
-			if (tex_affine) {
-				q[k].u = (tm[0] * s + tm[4] * t + tm[12]) * us;
-				q[k].v = (tm[1] * s + tm[5] * t + tm[13]) * vs;
-			} else {
-				q[k].u = s * us;
-				q[k].v = t * vs;
+					pu[k] = f[0]; pv[k] = f[1];
+				}
+				break;
+			case GL_FIXED:
+				for (k = 0; k < 4; k++) {
+					const int32_t *x = (const int32_t *)(tp + (size_t)sv[k] * ta->real_stride);
+
+					pu[k] = X_TO_F(x[0]); pv[k] = X_TO_F(x[1]);
+				}
+				break;
+			case GL_SHORT:
+				for (k = 0; k < 4; k++) {
+					const int16_t *s = (const int16_t *)(tp + (size_t)sv[k] * ta->real_stride);
+
+					pu[k] = (float)s[0]; pv[k] = (float)s[1];
+				}
+				break;
+			default:
+				for (k = 0; k < 4; k++) {
+					const int8_t *b = (const int8_t *)(tp + (size_t)sv[k] * ta->real_stride);
+
+					pu[k] = (float)b[0]; pv[k] = (float)b[1];
+				}
+				break;
 			}
-		} else {
-			q[k].u = tu;
-			q[k].v = tv;
+		}
+		for (k = 0; k < 4; k++) {
+			float x = px[k], y = py[k], z = pz[k];
+			float cx = v3 ? (m[0] * x + m[4] * y + m[8] * z + m[12]) : (m[0] * x + m[4] * y + m[12]);
+			float cy = v3 ? (m[1] * x + m[5] * y + m[9] * z + m[13]) : (m[1] * x + m[5] * y + m[13]);
+			float wz;
+
+			if (cz_const) {
+				wz = const_wz;
+			} else {
+				float cz = m[2] * x + m[6] * y + m[10] * z + m[14];
+
+				if (cz < -1.f || cz > 1.f)
+					return 0;
+				wz = c->vp_oz + c->vp_sz * cz;
+				wz = wz < 0.f ? 0.f : wz > 1.f ? 1.f : wz;
+			}
+			if (cx < -lim || cx > lim || cy < -lim || cy > lim)
+				return 0;
+			q[k].x = c->vp_ox + c->vp_sx * cx;
+			q[k].y = c->vp_oy + c->vp_sy * cy;
+			q[k].z = wz;
+			if (cp) {
+				const uint8_t *col = cp + (size_t)sv[k] * ca->real_stride;
+
+				q[k].abgr = (uint32_t)col[0] | (uint32_t)col[1] << 8 |
+					    (uint32_t)col[2] << 16 | (uint32_t)col[3] << 24;
+			} else {
+				q[k].abgr = abgr;
+			}
+			if (tp) {
+				float s = pu[k], t = pv[k];
+
+				if (tex_affine) {
+					q[k].u = (tm[0] * s + tm[4] * t + tm[12]) * us;
+					q[k].v = (tm[1] * s + tm[5] * t + tm[13]) * vs;
+				} else {
+					q[k].u = s * us;
+					q[k].v = t * vs;
+				}
+			} else {
+				q[k].u = tu;
+				q[k].v = tv;
+			}
 		}
 	}
 

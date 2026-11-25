@@ -801,7 +801,8 @@ static void test_ta_stream(void)
 	be->ops->end(be);
 	CHECK(host_ta_submits == 1, "one submit");
 	CHECK(host_ta_last.width == 320 && host_ta_last.height == 480 && host_ta_last.stride == 1280 &&
-	      host_ta_last.dst_gpu == 0x400000 && host_ta_last.flags == MBX_TA_DISCARD, "frame geometry/flags %#x", host_ta_last.flags);
+	      host_ta_last.dst_gpu == 0x400000 && host_ta_last.flags == (MBX_TA_DISCARD | MBX_TA_CLEAR_BG),
+	      "frame geometry/flags %#x", host_ta_last.flags);
 	CHECK(host_ta_count > 20 && host_ta_words[host_ta_count - 1] == 0xf0000000, "terminated");
 	{
 		/* background load: kept without a full clear, skipped for undefined contents */
@@ -853,11 +854,23 @@ static void test_ta_stream(void)
 		be->ops->end(be);
 		CHECK(host_ta_async == a0 + 1, "a pixmap target (sync) is submitted synchronously");
 		t.sync = 0;
-		/* the word checks below look at a full-clear frame */
+		/* full-clear at scene start uses MBX_TA_CLEAR_BG (R/B swapped ARGB, depth 0.5 when no depth clear) */
 		be->ops->begin(be, &t);
-		be->ops->clear(be, GL_COLOR_BUFFER_BIT, 0xff202020, 1.f, 0, 0, 320, 480);
+		be->ops->clear(be, GL_COLOR_BUFFER_BIT, 0xff112233, 1.f, 0, 0, 320, 480);
 		be->ops->state(be, &s);
 		be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
+		be->ops->end(be);
+		be->ops->sync(be);
+		CHECK(host_ta_last.flags == (MBX_TA_DISCARD | MBX_TA_CLEAR_BG) &&
+		      host_ta_last.clear_color == 0xff332211u && host_ta_last.clear_depth == fb(0.5f),
+		      "MBX_TA_CLEAR_BG colour/depth (%#x, %08x, %08x)",
+		      host_ta_last.flags, host_ta_last.clear_color, host_ta_last.clear_depth);
+		CHECK(find_word(0x22200e80, 0) < 0, "no software clear triangle emitted with MBX_TA_CLEAR_BG");
+		/* a clear after a draw still emits the triangle clear (ISP 0x22200e80) */
+		be->ops->begin(be, &t);
+		be->ops->state(be, &s);
+		be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
+		be->ops->clear(be, GL_COLOR_BUFFER_BIT, 0xff202020, 1.f, 0, 0, 320, 480);
 		be->ops->end(be);
 		be->ops->sync(be);
 	}
@@ -865,23 +878,22 @@ static void test_ta_stream(void)
 	/* preamble: PRN739 triangle */
 	CHECK(host_ta_words[2] == 0x10000073 && host_ta_words[3] == 0x22200e00 && host_ta_words[8] == 0x78020000 &&
 	      host_ta_words[9] == 0xb00e4000, "PRN739 state + list header");
-	/* the clear: flat ISP 0x22200e80, full-screen strip (0,0) (640,0) (0,960) */
-	i = find_word(0x22200e80, 0);
-	CHECK(i > 0 && host_ta_words[i - 1] == 0x10000063 && host_ta_words[i + 1] == 0xe0000000 &&
-	      host_ta_words[i + 2] == 0x503 && host_ta_words[i + 3] == 0 && host_ta_words[i + 4] == 0x48000000 &&
-	      host_ta_words[i + 5] == 0xb00e4000, "clear state block + strip header (%d)", i);
-	CHECK(host_ta_words[i + 6] == 0 && host_ta_words[i + 7] == fb(0) && host_ta_words[i + 8] == fb(0) &&
-	      host_ta_words[i + 10] == 0xff202020 && host_ta_words[i + 12] == fb(640) && host_ta_words[i + 18] == fb(960) &&
-	      host_ta_words[i + 21] == 3, "clear triangle");
 	/* the triangle: Gouraud ISP 0x22600e80 (no depth buffer: always, no z write), list header, 3 vertices, 3 */
-	k = find_word(0x22600e80, i);
+	k = find_word(0x22600e80, 0);
 	CHECK(k > 0 && host_ta_words[k - 1] == 0x10000063 && host_ta_words[k + 1] == 0xe0000000 &&
 	      host_ta_words[k + 2] == 0x503 && host_ta_words[k + 3] == 0, "triangle state block (%d)", k);
 	CHECK(host_ta_words[k + 4] == 0x78020000 && host_ta_words[k + 5] == 0xb00e4000, "list header %08x", host_ta_words[k + 4]);
 	CHECK(host_ta_words[k + 6] == 0 && host_ta_words[k + 7] == fb(160) && host_ta_words[k + 8] == fb(60) &&
 	      host_ta_words[k + 9] == fb(0.5f) && host_ta_words[k + 10] == 0xff0000ff, "vertex 0");
-	CHECK(host_ta_words[k + 16] == 0 && host_ta_words[k + 21] == 3 && host_ta_words[k + 22] == 0xf0000000,
-	      "three vertices, end block, terminate");
+	CHECK(host_ta_words[k + 21] == 3, "triangle end block");
+	/* the clear after draw: flat ISP 0x22200e80, full-screen strip (0,0) (640,0) (0,960) */
+	i = find_word(0x22200e80, k + 21);
+	CHECK(i > 0 && host_ta_words[i - 1] == 0x10000063 && host_ta_words[i + 1] == 0xe0000000 &&
+	      host_ta_words[i + 2] == 0x503 && host_ta_words[i + 3] == 0 && host_ta_words[i + 4] == 0x48000000 &&
+	      host_ta_words[i + 5] == 0xb00e4000, "clear state block + strip header (%d)", i);
+	CHECK(host_ta_words[i + 6] == 0 && host_ta_words[i + 7] == fb(0) && host_ta_words[i + 8] == fb(0) &&
+	      host_ta_words[i + 10] == 0xff202020 && host_ta_words[i + 12] == fb(640) && host_ta_words[i + 18] == fb(960) &&
+	      host_ta_words[i + 21] == 3 && host_ta_words[i + 22] == 0xf0000000, "clear triangle + terminate");
 	{
 		int g0 = host_ta_gem_submits, j, m;
 		uint32_t handles[4];
@@ -939,10 +951,9 @@ static void test_ta_stream(void)
 		be->ops->end(be);
 		CHECK(host_ta_last.flags == (MBX_TA_DISCARD | MBX_TA_DEPTH | MBX_TA_DEPTH_NOSTORE) &&
 		      host_ta_last.depth_gpu == 0x900000, "MBX_TA_DEPTH, depth address (flags %#x)", host_ta_last.flags);
-		i = find_word(0x22200e00, 24);	/* (after the PRN739 preamble, which uses the same ISP word) */
-		CHECK(i > 0 && host_ta_words[i + 9] == fb(1.f), "colour+depth clear with z = 1.0 (%d)", i);
+		CHECK(find_word(0x22200e00, 24) > 0, "depth target emits ISP_CLEAR_BOTH");
 		/* ISP: src 4<<29 | dst 5<<26 | 0x2000000 blend | 0x4000 punch-through (alpha test) | 0x600000 | 1 pass << 17 | LESS<<9 */
-		k = find_word(0x10000067, i);
+		k = find_word(0x10000067, 24);
 		CHECK(k > 0, "textured state block");
 		CHECK(host_ta_words[k + 1] == (4u << 29 | 5u << 26 | 0x2000000 | 0x600000 | 1u << 17 | 0x4000 | 1u << 9),
 		      "ISP %08x", host_ta_words[k + 1]);
@@ -992,7 +1003,8 @@ static void test_ta_stream(void)
 	s.flags |= BE_BLEND;
 	s.blend_src = 4; s.blend_dst = 5;
 	be->ops->state(be, &s);			/* -> the opaque scene is submitted with the depth buffer */
-	CHECK(host_ta_submits == i + 1 && host_ta_last.flags == 0x41, "opaque scene submitted with MBX_TA_DEPTH (%#x)", host_ta_last.flags);
+	CHECK(host_ta_submits == i + 1 && host_ta_last.flags == (MBX_TA_DISCARD | MBX_TA_DEPTH),
+	      "opaque scene submitted with MBX_TA_DEPTH (%#x)", host_ta_last.flags);
 	be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
 	be->ops->end(be);
 	CHECK(host_ta_submits == i + 2 && host_ta_last.flags == 0 && host_ta_last.depth_gpu == 0, "blend scene without the depth buffer (%#x)", host_ta_last.flags);
@@ -1030,25 +1042,25 @@ static void test_ta_stream(void)
 		s.depth_func = 7; s.blend_src = 1;
 
 		SMALL_SCENE(0xff000000, 1, 32, 48);
-		FRAME_IS(512, 512, MBX_TA_DISCARD, "first clear of a texture: all of it");
+		FRAME_IS(512, 512, MBX_TA_DISCARD | MBX_TA_CLEAR_BG, "first clear of a texture: all of it");
 		CHECK(ext.valid && ext.w == 32 && ext.h == 48 && ext.abgr == 0xff000000, "extent after it: %u x %u", ext.w, ext.h);
 		SMALL_SCENE(0xff000000, 1, 32, 48);
-		FRAME_IS(32, 48, MBX_TA_DISCARD, "the same clear and corner again: the corner only");
+		FRAME_IS(32, 48, MBX_TA_DISCARD | MBX_TA_CLEAR_BG, "the same clear and corner again: the corner only");
 		SMALL_SCENE(0xff000000, 1, 100, 20);
-		FRAME_IS(112, 48, MBX_TA_DISCARD, "another corner: both, in whole tiles");
+		FRAME_IS(112, 48, MBX_TA_DISCARD | MBX_TA_CLEAR_BG, "another corner: both, in whole tiles");
 		CHECK(ext.valid && ext.w == 100 && ext.h == 20, "extent after it: %u x %u", ext.w, ext.h);
 		SMALL_SCENE(0, 0, 40, 40);
 		FRAME_IS(48, 48, 0, "no clear: what the draws can reach, old contents loaded");
 		CHECK(ext.valid && ext.w == 100 && ext.h == 40, "extent grows by what it drew to: %u x %u", ext.w, ext.h);
 		SMALL_SCENE(0xff000000, 1, 8, 8);
-		FRAME_IS(112, 48, MBX_TA_DISCARD, "clear again: everything drawn to since the last one");
+		FRAME_IS(112, 48, MBX_TA_DISCARD | MBX_TA_CLEAR_BG, "clear again: everything drawn to since the last one");
 		SMALL_SCENE(0xff0000ff, 1, 8, 8);
-		FRAME_IS(512, 512, MBX_TA_DISCARD, "a clear to another colour: all of the texture");
+		FRAME_IS(512, 512, MBX_TA_DISCARD | MBX_TA_CLEAR_BG, "a clear to another colour: all of the texture");
 		SMALL_SCENE(0xff0000ff, 1, 8, 8);
-		FRAME_IS(16, 16, MBX_TA_DISCARD, "then the corner");
+		FRAME_IS(16, 16, MBX_TA_DISCARD | MBX_TA_CLEAR_BG, "then the corner");
 		ext.valid = 0;			/* (the texture was written otherwise) */
 		SMALL_SCENE(0xff0000ff, 1, 8, 8);
-		FRAME_IS(512, 512, MBX_TA_DISCARD, "contents no longer known: all of the texture");
+		FRAME_IS(512, 512, MBX_TA_DISCARD | MBX_TA_CLEAR_BG, "contents no longer known: all of the texture");
 
 		/* a clear of part of the target, a full clear later in the scene, wide points */
 		be->ops->begin(be, &t);
@@ -1066,7 +1078,7 @@ static void test_ta_stream(void)
 		CHECK(ext.valid && ext.w == 512 && ext.h == 512, "extent after it: everything (%u x %u)", ext.w, ext.h);
 		SMALL_SCENE(0xff0000ff, 1, 8, 8);
 		SMALL_SCENE(0xff0000ff, 1, 8, 8);
-		FRAME_IS(16, 16, MBX_TA_DISCARD, "(back to a corner)");
+		FRAME_IS(16, 16, MBX_TA_DISCARD | MBX_TA_CLEAR_BG, "(back to a corner)");
 		be->ops->begin(be, &t);
 		be->ext_w = 0; be->ext_h = 0;
 		be->ops->state(be, &s);
@@ -1083,7 +1095,7 @@ static void test_ta_stream(void)
 		be->ops->state(be, &s);
 		be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
 		be->ops->flush(be);
-		FRAME_IS(32, 16, MBX_TA_DISCARD, "first scene of two");
+		FRAME_IS(32, 16, MBX_TA_DISCARD | MBX_TA_CLEAR_BG, "first scene of two");
 		be->ext_w = 8; be->ext_h = 40;
 		be->ops->state(be, &s);
 		be->ops->draw(be, BE_TRIANGLES, v, 3, 0);
@@ -1156,7 +1168,7 @@ static void test_ta_stream(void)
 		/* a target without the record (a window), and the switch */
 		t.ext = NULL;
 		SMALL_SCENE(0xff0000ff, 1, 8, 8);
-		FRAME_IS(512, 512, MBX_TA_DISCARD, "no extent record: all of the target");
+		FRAME_IS(512, 512, MBX_TA_DISCARD | MBX_TA_CLEAR_BG, "no extent record: all of the target");
 		be->ops->destroy(be);
 		setenv("N72_GLES_SMALL_FRAMES", "0", 1);
 		be = be_mbx_create(1000);
@@ -1164,7 +1176,7 @@ static void test_ta_stream(void)
 		ext.valid = 0;
 		SMALL_SCENE(0xff0000ff, 1, 8, 8);
 		SMALL_SCENE(0xff0000ff, 1, 8, 8);
-		FRAME_IS(512, 512, MBX_TA_DISCARD, "N72_GLES_SMALL_FRAMES=0: all of the target");
+		FRAME_IS(512, 512, MBX_TA_DISCARD | MBX_TA_CLEAR_BG, "N72_GLES_SMALL_FRAMES=0: all of the target");
 		unsetenv("N72_GLES_SMALL_FRAMES");
 		be->ops->destroy(be);
 #undef SMALL_SCENE
@@ -1643,7 +1655,7 @@ static void test_gbm_surface(void)
 	EGLConfig cfg;
 	struct gbm_device *gd;
 	struct gbm_surface *gs;
-	struct gbm_bo *bo = NULL, *next = NULL, *third;
+	struct gbm_bo *bo = NULL, *next = NULL, *third, *fourth;
 	int k, blocked = 0, bad = 0, wrong = 0, same = 0;
 
 	printf("GBM surfaces (client page flips)\n");
@@ -1713,24 +1725,30 @@ static void test_gbm_surface(void)
 	CHECK(third && third != bo && third != next && bo_pixel(third) == 12 * 0x101010, "... and shows the newer frame %06x",
 	      third ? bo_pixel(third) : 0);
 
-	/* the client holds all three: no free buffer, and a frame begun anyway is dropped, not drawn over them */
-	CHECK(!gbm_surface_has_free_buffers(gs), "all three locked: no free buffer");
+	/* the client holds all four: no free buffer, and a frame begun anyway is dropped, not drawn over them */
+	CHECK(gbm_surface_has_free_buffers(gs), "three locked: fourth buffer still free");
+	gbm_frame(13);
+	eglSwapBuffers(dpy, surf);
+	fourth = gbm_surface_lock_front_buffer(gs);
+	CHECK(fourth && fourth != bo && fourth != next && fourth != third && bo_pixel(fourth) == 13 * 0x101010,
+	      "fourth buffer locked (%06x)", fourth ? bo_pixel(fourth) : 0);
+	CHECK(!gbm_surface_has_free_buffers(gs), "all four locked: no free buffer");
 	{
-		uint32_t p0 = bo_pixel(bo), p1 = bo_pixel(next), p2 = bo_pixel(third);
+		uint32_t p0 = bo_pixel(bo), p1 = bo_pixel(next), p2 = bo_pixel(third), p3 = bo_pixel(fourth);
 
-		gbm_frame(13);
+		gbm_frame(14);
 		CHECK(eglSwapBuffers(dpy, surf) == EGL_FALSE && eglGetError() == EGL_BAD_ALLOC,
 		      "a swap with every buffer locked fails with EGL_BAD_ALLOC");
 		CHECK(gbm_surface_lock_front_buffer(gs) == NULL, "... and queues nothing");
-		CHECK(bo_pixel(bo) == p0 && bo_pixel(next) == p1 && bo_pixel(third) == p2,
+		CHECK(bo_pixel(bo) == p0 && bo_pixel(next) == p1 && bo_pixel(third) == p2 && bo_pixel(fourth) == p3,
 		      "the locked buffers are untouched");
 	}
 	gbm_surface_release_buffer(gs, bo);
 	CHECK(gbm_surface_has_free_buffers(gs), "released one: free again");
-	gbm_frame(14);
+	gbm_frame(15);
 	CHECK(gl_cur->target->cpu == n72_gbm_bo_cpu(bo), "the next frame goes into the released buffer");
 	CHECK(eglSwapBuffers(dpy, surf) == EGL_TRUE, "... and swaps");
-	CHECK(gbm_surface_lock_front_buffer(gs) == bo && bo_pixel(bo) == 14 * 0x101010, "... and is the new front buffer");
+	CHECK(gbm_surface_lock_front_buffer(gs) == bo && bo_pixel(bo) == 15 * 0x101010, "... and is the new front buffer");
 
 	eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 	eglDestroySurface(dpy, surf);

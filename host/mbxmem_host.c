@@ -7,8 +7,8 @@
  */
 #include <stdlib.h>
 #include <string.h>
-#include <linux/apple-mbx.h>
-#include "mbxmem.h"
+#include <drm/apple_mbx_drm.h>
+#include <n72mbxmem.h>
 #include "mbxmem_host.h"
 
 uint32_t *host_ta_words;
@@ -182,12 +182,13 @@ int mbx_ta_submit(int fd, struct mbx_ta_frame *f)
 		host_ta_log_count += f->count;
 	}
 	host_ta_last = *f;
-	host_ta_last.flags &= ~((3u << 8) | MBX_TA_GEM_WORDS);	/* MBX_TA_ASYNC, MBX_TA_FENCE, MBX_TA_GEM_WORDS: counted, not compared */
+	host_ta_last.flags &= ~(MBX_TA_ASYNC | MBX_TA_FENCE | MBX_TA_GEM_WORDS);	/* counted, not compared */
 	host_ta_submits++;
+	f->status = 0;
 	f->ta_us = 100;
-	if (f->flags & (1u << 8)) {
+	if (f->flags & MBX_TA_ASYNC) {
 		host_ta_async++;
-		f->render_us = ++host_seq_sub;	/* seq */
+		f->seq = ++host_seq_sub;
 	} else {
 		f->render_us = 3000;
 	}

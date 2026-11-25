@@ -27,9 +27,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
-#include <linux/apple-mbx.h>
+#include <drm/apple_mbx_drm.h>
 #include "present.h"
-#include "mbxmem.h"
+#include <n72mbxmem.h>
 
 struct kmsp_priv {
 	struct mbx_buf buf[PRESENT_MAX_BUFS];
@@ -101,7 +101,7 @@ static int kmsp_init(struct present *p)
 	struct drm_mode_get_connector conn = { 0 };
 	struct drm_mode_modeinfo modes[4];
 	struct drm_mode_crtc set = { 0 };
-	int i;
+	int i, sync_init = 0;
 
 	if (!f)
 		return -1;
@@ -127,7 +127,7 @@ static int kmsp_init(struct present *p)
 	p->width = f->fb.width;
 	p->height = f->fb.height;
 	size = p->stride * p->height;
-	p->nbuf = PRESENT_MAX_BUFS;
+	p->nbuf = 3;
 	for (i = 0; i < p->nbuf; i++) {
 		if (mbx_alloc(p->fd, size, MBX_ALLOC_CONTIG, &f->buf[i]))
 			goto fail;
@@ -152,12 +152,17 @@ static int kmsp_init(struct present *p)
 				goto fail;
 			}
 			close(dfd);
+			struct drm_gem_close cl = { .handle = ph.handle };
+			int ret;
+
 			fc.width = p->width;
 			fc.height = p->height;
 			fc.pixel_format = 0x34325258;	/* XR24 */
 			fc.handles[0] = ph.handle;
 			fc.pitches[0] = p->stride;
-			if (ioctl(f->kms, DRM_IOCTL_MODE_ADDFB2, &fc))
+			ret = ioctl(f->kms, DRM_IOCTL_MODE_ADDFB2, &fc);
+			ioctl(f->kms, DRM_IOCTL_GEM_CLOSE, &cl);
+			if (ret)
 				goto fail;
 			f->fb_id[i] = fc.fb_id;
 		}
@@ -172,13 +177,22 @@ static int kmsp_init(struct present *p)
 		goto fail;
 	pthread_mutex_init(&f->mx, NULL);
 	pthread_cond_init(&f->cv, NULL);
+	sync_init = 1;
 	f->front = f->latching = f->ready = f->drawing = -1;
 	if (pthread_create(&f->thread, NULL, kmsp_main, p))
 		goto fail;
 	return 0;
 fail:
-	if (f->kms >= 0)
+	if (sync_init) {
+		pthread_mutex_destroy(&f->mx);
+		pthread_cond_destroy(&f->cv);
+	}
+	if (f->kms >= 0) {
+		for (i = 0; i < PRESENT_MAX_BUFS; i++)
+			if (f->fb_id[i])
+				ioctl(f->kms, DRM_IOCTL_MODE_RMFB, &f->fb_id[i]);
 		close(f->kms);
+	}
 	for (i = 0; i < PRESENT_MAX_BUFS; i++)
 		mbx_free(p->fd, &f->buf[i]);
 	free(f);
@@ -242,7 +256,12 @@ static void kmsp_destroy(struct present *p)
 	pthread_cond_broadcast(&f->cv);
 	pthread_mutex_unlock(&f->mx);
 	pthread_join(f->thread, NULL);
+	for (i = 0; i < PRESENT_MAX_BUFS; i++)
+		if (f->fb_id[i])
+			ioctl(f->kms, DRM_IOCTL_MODE_RMFB, &f->fb_id[i]);
 	close(f->kms);			/* DRM restores the console */
+	pthread_mutex_destroy(&f->mx);
+	pthread_cond_destroy(&f->cv);
 	for (i = 0; i < PRESENT_MAX_BUFS; i++)
 		mbx_free(p->fd, &f->buf[i]);
 	free(f);

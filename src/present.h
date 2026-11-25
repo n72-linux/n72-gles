@@ -16,7 +16,7 @@
 #include <stdint.h>
 #include "gl_context.h"
 
-#define PRESENT_MAX_BUFS 3
+#define PRESENT_MAX_BUFS 4
 
 struct present {
 	const struct present_ops *ops;

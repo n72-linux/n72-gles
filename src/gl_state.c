@@ -20,9 +20,14 @@ void gl_set_error(GLenum e)
 
 static int env_int(const char *name, int def)
 {
+#if defined(N72_HOST) || defined(N72_GLES_DEBUG)
 	const char *e = getenv(name);
 
 	return e ? atoi(e) : def;
+#else
+	(void)name;
+	return def;
+#endif
 }
 
 void gl_context_init(struct gl_context *c)
@@ -96,7 +101,7 @@ void gl_context_init(struct gl_context *c)
 	/* options */
 	c->opt_hw_scissor = env_int("N72_GLES_HW_SCISSOR", 2);
 	c->opt_vp_scissor = env_int("N72_GLES_VP_SCISSOR", 2);
-	c->opt_vgp = env_int("N72_GLES_VGP", 0);
+	c->opt_vgp = env_int("N72_GLES_VGP", 1);
 	c->guard_band = (float)env_int("N72_GLES_GUARD_PCT", 25) / 100.f + 1.f;
 	c->vp_w = c->vp_h = 0;		/* set when a surface is made current */
 }
@@ -193,12 +198,13 @@ int gl_begin_frame(struct gl_context *c)
 
 void gl_end_frame(struct gl_context *c, int wait)
 {
-	(void)wait;		/* the TA frame ioctl is synchronous: end() always waits */
-	if (!c->frame_open)
-		return;
-	gl_draw_flush_out(c);
-	c->be->ops->end(c->be);
-	c->frame_open = 0;
+	if (c->frame_open) {
+		gl_draw_flush_out(c);
+		c->be->ops->end(c->be);
+		c->frame_open = 0;
+	}
+	if (wait)
+		gl_gpu_sync(c);
 }
 
 /* Rebuild the backend state from the GL state. */
@@ -224,8 +230,7 @@ void gl_update_bstate(struct gl_context *c)
 	} else {
 		ns.depth_func = 7;
 	}
-	/* GL: with the depth test disabled the depth buffer is not written either
-	 * (MBXGLEngine _SetupControlWords: ALWAYS | no depth write then) */
+	/* GL disables depth writes whenever depth testing is disabled. */
 	if (c->en_depth && c->depth_mask && c->target && c->target->depth_cpu)
 		ns.flags |= BE_DEPTH_WRITE;
 	if (c->en_blend && !(c->blend_src == GL_ONE && c->blend_dst == GL_ZERO)) {
@@ -337,9 +342,9 @@ void gl_update_bstate(struct gl_context *c)
 	}
 }
 
+#ifdef N72_GLES_DEBUG
 /*
- * N72_GLES_STATE_STATS=1: every 20000 draws, the draws and vertices by state
- * (blend factors, alpha test, depth, texture format/size/layout/filter).
+ * N72_GLES_STATE_STATS=1: every 20000 draws, print draw and vertex counts by state.
  */
 static double *gl_state_stats_area;	/* the current draw's class (CPU path: area in pixels) */
 
@@ -397,16 +402,15 @@ void gl_state_stats(struct gl_context *c, int count)
 		gl_state_stats_area = NULL;
 	}
 }
+#endif
 
 /* ------------------------------------------------------------- enables */
 
-static GLboolean *enable_slot(struct gl_context *c, GLenum cap)
+static inline GLboolean *enable_slot(struct gl_context *c, GLenum cap)
 {
 	/*
-	 * Texturing and blending first, what 2D drawing switches around its
-	 * sprites (glEnable/glDisable were 4 % of the driver's time in Galaxy on
-	 * Fire's menu, 2026-11-24); the switch below is a chain of compares over
-	 * sparse enums.
+	 * Texturing and blending first, as 2D drawing frequently toggles them around
+	 * sprites; the switch below handles the remaining sparse capabilities.
 	 */
 	if (cap == GL_TEXTURE_2D)
 		return &c->en_tex[c->active_texture - GL_TEXTURE0];
@@ -435,7 +439,7 @@ static GLboolean *enable_slot(struct gl_context *c, GLenum cap)
 	case GL_SAMPLE_COVERAGE: return &c->en_sample_coverage;
 	case GL_POINT_SPRITE_OES: return &c->en_point_sprite;
 	case GL_COLOR_LOGIC_OP: return &c->en_logic_op;
-	case GL_STENCIL_TEST: return NULL;	/* no stencil buffer: accepted, ignored */
+	case GL_STENCIL_TEST: return &c->en_stencil;	/* no stencil buffer: state tracked, ignored at render */
 	default:
 		if (cap >= GL_LIGHT0 && cap < GL_LIGHT0 + GLES_MAX_LIGHTS)
 			return &c->light_on[cap - GL_LIGHT0];
@@ -468,8 +472,7 @@ static void set_enable(GLenum cap, GLboolean v)
 	}
 	p = enable_slot(c, cap);
 	if (!p) {
-		if (cap != GL_STENCIL_TEST)
-			gl_set_error(GL_INVALID_ENUM);
+		gl_set_error(GL_INVALID_ENUM);
 		return;
 	}
 	if (*p != v) {
@@ -1087,6 +1090,24 @@ GL_API void GL_APIENTRY glGetBooleanv(GLenum pname, GLboolean *params)
 		params[i] = v[i] != 0.f;
 }
 
+static int is_enum_pname(GLenum pname)
+{
+	switch (pname) {
+	case GL_MATRIX_MODE: case GL_CULL_FACE_MODE: case GL_FRONT_FACE: case GL_SHADE_MODEL:
+	case GL_DEPTH_FUNC: case GL_BLEND_SRC: case GL_BLEND_DST: case GL_ALPHA_TEST_FUNC:
+	case GL_LOGIC_OP_MODE: case GL_PERSPECTIVE_CORRECTION_HINT: case GL_POINT_SMOOTH_HINT:
+	case GL_LINE_SMOOTH_HINT: case GL_FOG_HINT: case GL_GENERATE_MIPMAP_HINT:
+	case GL_FOG_MODE: case GL_ACTIVE_TEXTURE: case GL_CLIENT_ACTIVE_TEXTURE:
+	case GL_VERTEX_ARRAY_TYPE: case GL_NORMAL_ARRAY_TYPE: case GL_COLOR_ARRAY_TYPE:
+	case GL_TEXTURE_COORD_ARRAY_TYPE: case GL_POINT_SIZE_ARRAY_TYPE_OES:
+	case GL_COMPRESSED_TEXTURE_FORMATS: case GL_IMPLEMENTATION_COLOR_READ_TYPE_OES:
+	case GL_IMPLEMENTATION_COLOR_READ_FORMAT_OES:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
 GL_API void GL_APIENTRY glGetFixedv(GLenum pname, GLfixed *params)
 {
 	float v[16];
@@ -1094,8 +1115,13 @@ GL_API void GL_APIENTRY glGetFixedv(GLenum pname, GLfixed *params)
 
 	if (!n)
 		GL_ERR(GL_INVALID_ENUM);
-	for (i = 0; i < n; i++)
-		params[i] = (GLfixed)(v[i] * 65536.f);
+	if (is_int && is_enum_pname(pname)) {
+		for (i = 0; i < n; i++)
+			params[i] = (GLfixed)(GLint)v[i];
+	} else {
+		for (i = 0; i < n; i++)
+			params[i] = gl_f2x(v[i]);
+	}
 }
 
 GL_API void GL_APIENTRY glGetPointerv(GLenum pname, void **params)
@@ -1144,17 +1170,22 @@ GL_API void GL_APIENTRY glClipPlanex(GLenum p, const GLfixed *eq)
 }
 GL_API void GL_APIENTRY glGetClipPlanex(GLenum p, GLfixed *eq)
 {
-	float f[4];
+	float f[4] = { 0 };
+	GLenum err = gl_cur->error;
 	int i;
 
 	glGetClipPlanef(p, f);
+	if (gl_cur->error != err)
+		return;
 	for (i = 0; i < 4; i++)
-		eq[i] = (GLfixed)(f[i] * 65536.f);
+		eq[i] = gl_f2x(f[i]);
 }
 
 /* the "no context" context: errors are swallowed, nothing draws */
 void gl_make_none_current(void)
 {
+	if (null_ctx.sh)
+		gl_context_destroy(&null_ctx);
 	gl_context_init(&null_ctx);
 	gl_set_cur(&null_ctx);
 }
