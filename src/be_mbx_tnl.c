@@ -313,6 +313,61 @@ static inline __attribute__((always_inline)) uint32_t *tl_vertex_u(uint32_t *w, 
 	return w;
 }
 
+static inline __attribute__((always_inline)) uint32_t *tl_vtx_a32(uint32_t *w, const struct tl_src *s, int ns, uint32_t e)
+{
+	const tl_u32 *a = (const tl_u32 *)(s[0].ptr + e * s[0].stride);
+	const tl_u32 *b = (const tl_u32 *)(s[1].ptr + e * s[1].stride);
+
+	(void)ns;
+	w[0] = 0;
+	w[1] = a[0]; w[2] = a[1]; w[3] = a[2];
+	w[4] = b[0]; w[5] = b[1];
+	return w + 6;
+}
+
+static inline __attribute__((always_inline)) uint32_t *tl_vtx_a332(uint32_t *w, const struct tl_src *s, int ns, uint32_t e)
+{
+	const tl_u32 *a = (const tl_u32 *)(s[0].ptr + e * s[0].stride);
+	const tl_u32 *b = (const tl_u32 *)(s[1].ptr + e * s[1].stride);
+	const tl_u32 *c = (const tl_u32 *)(s[2].ptr + e * s[2].stride);
+
+	(void)ns;
+	w[0] = 0;
+	w[1] = a[0]; w[2] = a[1]; w[3] = a[2];
+	w[4] = b[0]; w[5] = b[1]; w[6] = b[2];
+	w[7] = c[0]; w[8] = c[1];
+	return w + 9;
+}
+
+static inline __attribute__((always_inline)) uint32_t *tl_vtx_u64(uint32_t *w, const struct tl_src *s, int ns, uint32_t e)
+{
+	const uint8_t *a = s[0].ptr + e * s[0].stride;
+	const uint8_t *b = s[1].ptr + e * s[1].stride;
+
+	(void)ns;
+	w[0] = 0;
+	w[1] = tl_ld32(a);
+	w[2] = tl_ld16(a + 4) | (s[0].fill & 0xffff0000u);
+	w[3] = tl_ld32(b);
+	return w + 4;
+}
+
+static inline __attribute__((always_inline)) uint32_t *tl_vtx_u664(uint32_t *w, const struct tl_src *s, int ns, uint32_t e)
+{
+	const uint8_t *a = s[0].ptr + e * s[0].stride;
+	const uint8_t *b = s[1].ptr + e * s[1].stride;
+	const uint8_t *c = s[2].ptr + e * s[2].stride;
+
+	(void)ns;
+	w[0] = 0;
+	w[1] = tl_ld32(a);
+	w[2] = tl_ld16(a + 4) | (s[0].fill & 0xffff0000u);
+	w[3] = tl_ld32(b);
+	w[4] = tl_ld16(b + 4) | (s[1].fill & 0xffff0000u);
+	w[5] = tl_ld32(c);
+	return w + 6;
+}
+
 /* (out of line where the strip builder calls them from many places) */
 static __attribute__((noinline)) uint32_t *tl_vertex_a_call(uint32_t *w, const struct tl_src *s, int ns, uint32_t e)
 {
@@ -455,9 +510,32 @@ static uint32_t *NAME(uint32_t *w, const struct tl_src *s, int ns, const TYPE *i
 	return w; \
 }
 TL_STRIPS(tl_strips16_a, uint16_t, tl_vertex_a_call)
+TL_STRIPS(tl_strips16_a32, uint16_t, tl_vtx_a32)
+TL_STRIPS(tl_strips16_a332, uint16_t, tl_vtx_a332)
 TL_STRIPS(tl_strips8_a, uint8_t, tl_vertex_a_call)
 TL_STRIPS(tl_strips16_u, uint16_t, tl_vertex_u_call)
+TL_STRIPS(tl_strips16_u64, uint16_t, tl_vtx_u64)
+TL_STRIPS(tl_strips16_u664, uint16_t, tl_vtx_u664)
 TL_STRIPS(tl_strips8_u, uint8_t, tl_vertex_u_call)
+
+static uint32_t *tl_draw_strips16_a(uint32_t *w, const struct tl_src *s, int ns, const uint16_t *idx, int count)
+{
+	if (ns == 2 && s[0].words == 3 && s[1].words == 2)
+		return tl_strips16_a32(w, s, ns, idx, count);
+	if (ns == 3 && s[0].words == 3 && s[1].words == 3 && s[2].words == 2)
+		return tl_strips16_a332(w, s, ns, idx, count);
+	return tl_strips16_a(w, s, ns, idx, count);
+}
+
+static uint32_t *tl_draw_strips16_u(uint32_t *w, const struct tl_src *s, int ns, const uint16_t *idx, int count)
+{
+	if (ns == 2 && s[0].bytes == 6 && s[1].bytes == 4 && s[0].words == 2 && s[1].words == 1)
+		return tl_strips16_u64(w, s, ns, idx, count);
+	if (ns == 3 && s[0].bytes == 6 && s[1].bytes == 6 && s[2].bytes == 4 &&
+	    s[0].words == 2 && s[1].words == 2 && s[2].words == 1)
+		return tl_strips16_u664(w, s, ns, idx, count);
+	return tl_strips16_u(w, s, ns, idx, count);
+}
 
 /*
  * A non-indexed triangle list (sprites and particles come as two triangles
@@ -1312,10 +1390,10 @@ int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 			if (idx16 && n == 6)
 				w = tl_strip_quad16(w, src, nattr, aligned, idx16 + start);
 			else if (aligned)
-				w = idx16 ? tl_strips16_a(w, src, nattr, idx16 + start, n)
+				w = idx16 ? tl_draw_strips16_a(w, src, nattr, idx16 + start, n)
 					  : tl_strips8_a(w, src, nattr, tl->idx8 + start, n);
 			else
-				w = idx16 ? tl_strips16_u(w, src, nattr, idx16 + start, n)
+				w = idx16 ? tl_draw_strips16_u(w, src, nattr, idx16 + start, n)
 					  : tl_strips8_u(w, src, nattr, tl->idx8 + start, n);
 		} else if (aligned && tl->idx16) {
 			for (i = 0; i < n; i++)

@@ -151,12 +151,12 @@ GL_API void GL_APIENTRY glMatrixMode(GLenum mode)
 {
 	if (mode != GL_MODELVIEW && mode != GL_PROJECTION && mode != GL_TEXTURE)
 		GL_ERR(GL_INVALID_ENUM);
-	gl_cur->matrix_mode = mode;
+	gl_cur_int->matrix_mode = mode;
 }
 
 GL_API void GL_APIENTRY glLoadIdentity(void)
 {
-	mat4_identity(cur_matrix(gl_cur));
+	mat4_identity(cur_matrix(gl_cur_int));
 }
 
 GL_API void GL_APIENTRY glLoadMatrixf(const GLfloat *m)
@@ -173,7 +173,7 @@ GL_API void GL_APIENTRY glMultMatrixf(const GLfloat *m)
 
 GL_API void GL_APIENTRY glPushMatrix(void)
 {
-	struct gl_context *c = gl_cur;
+	struct gl_context *c = gl_cur_int;
 
 	switch (c->matrix_mode) {
 	case GL_PROJECTION:
@@ -202,7 +202,7 @@ GL_API void GL_APIENTRY glPushMatrix(void)
 
 GL_API void GL_APIENTRY glPopMatrix(void)
 {
-	struct gl_context *c = gl_cur;
+	struct gl_context *c = gl_cur_int;
 
 	switch (c->matrix_mode) {
 	case GL_PROJECTION:
@@ -231,7 +231,7 @@ GL_API void GL_APIENTRY glPopMatrix(void)
 
 GL_API void GL_APIENTRY glTranslatef(GLfloat x, GLfloat y, GLfloat z)
 {
-	float *m = cur_matrix(gl_cur);
+	float *m = cur_matrix(gl_cur_int);
 
 	m[12] += m[0] * x + m[4] * y + m[8] * z;
 	m[13] += m[1] * x + m[5] * y + m[9] * z;
@@ -241,7 +241,7 @@ GL_API void GL_APIENTRY glTranslatef(GLfloat x, GLfloat y, GLfloat z)
 
 GL_API void GL_APIENTRY glScalef(GLfloat x, GLfloat y, GLfloat z)
 {
-	float *m = cur_matrix(gl_cur);
+	float *m = cur_matrix(gl_cur_int);
 	int i;
 
 	for (i = 0; i < 4; i++) {
@@ -270,7 +270,7 @@ GL_API void GL_APIENTRY glRotatef(GLfloat angle, GLfloat x, GLfloat y, GLfloat z
 	 * stays (36 multiplications instead of the general product's 64).
 	 */
 	{
-		float *m = cur_matrix(gl_cur);
+		float *m = cur_matrix(gl_cur_int);
 		float c0[4], c1[4], c2[4];
 		int j;
 
