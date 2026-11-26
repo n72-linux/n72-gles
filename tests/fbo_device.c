@@ -338,6 +338,95 @@ int main(void)
 		ortho(W, H);
 	}
 
+	/* glDrawTexiOES */
+	{
+		GLuint t0;
+		static unsigned char a[8 * 8 * 4];
+		GLint crop[4] = { 0, 0, 8, 8 };
+
+		for (i = 0; i < 64; i++) {
+			a[i * 4 + 0] = 200; a[i * 4 + 1] = 80; a[i * 4 + 2] = 40; a[i * 4 + 3] = 255;
+		}
+		glGenTextures(1, &t0);
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, t0);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, a);
+		glTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_CROP_RECT_OES, crop);
+		glClearColor(0, 0, 0, 1);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glEnable(GL_TEXTURE_2D);
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+		glDrawTexiOES(20, 0, 0, 16, 16);
+		check(near(pixel(28, 8), 200, 80, 40), "glDrawTexiOES matches tex0", pixel(28, 8));
+		glDisable(GL_TEXTURE_2D);
+		glDeleteTextures(1, &t0);
+	}
+
+	/* Paletted texture GL_PALETTE4_RGBA8_OES */
+	{
+		GLuint pt;
+		unsigned char pdata[16 * 4 + 8 * 8 / 2];
+
+		memset(pdata, 0, sizeof(pdata));
+		/* index 3 = (40, 160, 220, 255) */
+		pdata[3 * 4 + 0] = 40; pdata[3 * 4 + 1] = 160; pdata[3 * 4 + 2] = 220; pdata[3 * 4 + 3] = 255;
+		memset(pdata + 16 * 4, 0x33, 8 * 8 / 2);
+		glGenTextures(1, &pt);
+		glBindTexture(GL_TEXTURE_2D, pt);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_PALETTE4_RGBA8_OES, 8, 8, 0, sizeof(pdata), pdata);
+		glClearColor(0, 0, 0, 1);
+		glClear(GL_COLOR_BUFFER_BIT);
+		tex_quad(0, 0, 64, 64);
+		check(near(pixel(32, 32), 40, 160, 220), "GL_PALETTE4_RGBA8_OES unpacked & sampled", pixel(32, 32));
+		glDeleteTextures(1, &pt);
+	}
+
+	/* Two-sided lighting */
+	{
+		static const GLfloat ldir[] = { 0, 0, 1, 0 };
+		static const GLfloat ldiff[] = { 1, 1, 1, 1 };
+		static const GLfloat lamb[] = { 0, 0, 0, 1 };
+		static const GLfloat mamb[] = { 0, 0, 0, 1 };
+		static const GLfloat mdiff[] = { 0.8f, 0.4f, 0.2f, 1 };
+		static const GLfloat bqv[] = { 0, 0, 0, 0, 64, 0, 64, 64, 0, 64, 0, 0 };	/* clockwise -> back-facing */
+		unsigned px_off, px_on;
+
+		glClearColor(0, 0, 0, 1);
+		glEnable(GL_LIGHTING);
+		glEnable(GL_LIGHT0);
+		glLightModelfv(GL_LIGHT_MODEL_AMBIENT, lamb);
+		glLightfv(GL_LIGHT0, GL_POSITION, ldir);
+		glLightfv(GL_LIGHT0, GL_DIFFUSE, ldiff);
+		glLightfv(GL_LIGHT0, GL_AMBIENT, lamb);
+		glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT, mamb);
+		glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE, mdiff);
+		glNormal3f(0, 0, 1);
+		glEnableClientState(GL_VERTEX_ARRAY);
+		glVertexPointer(3, GL_FLOAT, 0, bqv);
+
+		glLightModelf(GL_LIGHT_MODEL_TWO_SIDE, 0.f);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+		px_off = pixel(32, 32);
+
+		glLightModelf(GL_LIGHT_MODEL_TWO_SIDE, 1.f);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+		px_on = pixel(32, 32);
+
+		glDisableClientState(GL_VERTEX_ARRAY);
+		glLightModelf(GL_LIGHT_MODEL_TWO_SIDE, 0.f);
+		glDisable(GL_LIGHT0);
+		glDisable(GL_LIGHTING);
+		check(near(px_off, 204, 102, 51), "two-sided off: back face +Z normal still faces light", px_off);
+		/* With two-sided lighting on and clockwise winding, normal is flipped to (0,0,-1), away from +Z light */
+		check(near(px_on, 0, 0, 0), "two-sided on: flipped back-face normal faces away -> dark", px_on);
+	}
+
 	glDeleteFramebuffersOES(1, &fb);
 	glDeleteRenderbuffersOES(2, rb);
 	glDeleteTextures(1, &tex);

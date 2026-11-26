@@ -26,7 +26,7 @@
 #include "gl_context.h"
 
 enum {
-	R_DRAWN, R_PRIM, R_FOG, R_CLIP_PLANE, R_SCISSOR, R_FLAT, R_VIEWPORT, R_POS_TYPE, R_TEX_PROJ, R_TEX_TYPE,
+	R_DRAWN, R_PRIM, R_FOG, R_CLIP_PLANE, R_SCISSOR, R_FLAT, R_TWO_SIDE, R_VIEWPORT, R_POS_TYPE, R_TEX_PROJ, R_TEX_TYPE,
 	R_COL_TYPE, R_NRM_TYPE, R_LOCAL_LIGHT, R_SHININESS, R_BACKEND, R_COUNT
 };
 #ifdef N72_GLES_DEBUG
@@ -36,7 +36,7 @@ enum {
  */
 static const char *const reason_name[R_COUNT] = {
 	"hardware T&L", "points or lines", "fog", "user clip plane", "scissor (without hardware scissor)",
-	"flat shading", "viewport smaller than the target", "position array type", "projective texture coordinates",
+	"flat shading", "two-sided lighting", "viewport smaller than the target", "position array type", "projective texture coordinates",
 	"texture coordinate array type", "colour array type", "normal array type", "positional or spot light",
 	"specular with shininess 0", "backend (no room in the scene, blend mode)",
 };
@@ -275,6 +275,8 @@ int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 		CPU(R_SCISSOR);
 	if (c->shade_model != GL_SMOOTH && (lit || ca->enabled))
 		CPU(R_FLAT);
+	if (lit && c->light_two_side)
+		CPU(R_TWO_SIDE);
 	/* the hardware clips to the target, GL to the viewport (viewport scissor mask handles smaller viewports) */
 	if (!gl_vp_scissor(c) && (c->vp_x > 0 || c->vp_y > 0 || c->vp_x + c->vp_w < (int)c->target->width ||
 				   c->vp_y + c->vp_h < (int)c->target->height))

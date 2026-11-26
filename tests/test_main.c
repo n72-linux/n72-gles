@@ -3204,7 +3204,7 @@ static void test_pvrtc(void)
 	static const GLfloat tri[6] = { -1, -1, 1, -1, 0, 1 };
 	static const GLfloat uv[6] = { 0, 0, 1, 0, 0.5f, 1 };
 	uint8_t buf[2048];
-	GLint nfmt = -1, fmts[8] = { 0 };
+	GLint nfmt = -1, fmts[16] = { 0 };
 	GLuint tex, fb;
 	const char *ext;
 	unsigned i;
@@ -3216,7 +3216,7 @@ static void test_pvrtc(void)
 	CHECK(ext && strstr(ext, "GL_IMG_texture_compression_pvrtc") != NULL, "GL_EXTENSIONS lists IMG_texture_compression_pvrtc");
 	glGetIntegerv(GL_NUM_COMPRESSED_TEXTURE_FORMATS, &nfmt);
 	glGetIntegerv(GL_COMPRESSED_TEXTURE_FORMATS, fmts);
-	CHECK(nfmt == 4 && fmts[0] == GL_COMPRESSED_RGB_PVRTC_4BPPV1_IMG &&
+	CHECK(nfmt == 14 && fmts[0] == GL_COMPRESSED_RGB_PVRTC_4BPPV1_IMG &&
 	      fmts[1] == GL_COMPRESSED_RGB_PVRTC_2BPPV1_IMG &&
 	      fmts[2] == GL_COMPRESSED_RGBA_PVRTC_4BPPV1_IMG &&
 	      fmts[3] == GL_COMPRESSED_RGBA_PVRTC_2BPPV1_IMG,
@@ -3990,6 +3990,160 @@ static void test_dst_alpha(void)
 	teardown();
 }
 
+static void test_paletted(void)
+{
+	GLuint tex;
+	/* 2x2 PALETTE4_R5_G6_B5 + level -1 (1x1): 16 palette entries (32 bytes) + 2 bytes L0 + 1 byte L1 */
+	uint8_t p4[32 + 2 + 1];
+	/* 4x4 PALETTE8_RGBA8: 256*4=1024 palette + 16 pixels */
+	static uint8_t p8[1024 + 16];
+	uint16_t *pal16 = (uint16_t *)p4;
+	uint8_t px[4];
+
+	printf("paletted textures\n");
+	setup(0);
+	ortho_pixels();
+	glGenTextures(1, &tex);
+	glBindTexture(GL_TEXTURE_2D, tex);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+	memset(p4, 0, sizeof(p4));
+	pal16[0] = (uint16_t)(31u << 11);		/* red */
+	pal16[1] = (uint16_t)(63u << 5);		/* green */
+	pal16[2] = (uint16_t)31u;			/* blue */
+	pal16[3] = 0xffffu;				/* white */
+	p4[32] = 0x01;	/* px(0,0)=0 red, px(1,0)=1 green */
+	p4[33] = 0x23;	/* px(0,1)=2 blue, px(1,1)=3 white */
+	p4[34] = 0x30;	/* mip L1: px=3 white */
+	glCompressedTexImage2D(GL_TEXTURE_2D, -1, GL_PALETTE4_R5_G6_B5_OES, 2, 2, 0, sizeof(p4), p4);
+	CHECK(glGetError() == GL_NO_ERROR, "PALETTE4_R5_G6_B5 negative level uploaded");
+	glEnable(GL_TEXTURE_2D);
+	glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+	{
+		GLfloat v[] = { 0, 0, 16, 0, 16, 16, 0, 16 };
+		GLfloat tc[] = { 0, 0, 1, 0, 1, 1, 0, 1 };
+
+		glEnableClientState(GL_VERTEX_ARRAY);
+		glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+		glVertexPointer(2, GL_FLOAT, 0, v);
+		glTexCoordPointer(2, GL_FLOAT, 0, tc);
+		glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+		glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+		glDisableClientState(GL_VERTEX_ARRAY);
+	}
+	glReadPixels(2, 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+	CHECK(px[0] > 240 && px[1] == 0 && px[2] == 0, "PALETTE4 top-left red");
+	glReadPixels(12, 12, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+	CHECK(px[0] > 240 && px[1] > 240 && px[2] > 240, "PALETTE4 bottom-right white");
+
+	/* CompressedTexSubImage2D rejects paletted formats */
+	glCompressedTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 2, GL_PALETTE4_R5_G6_B5_OES, 2, p4);
+	CHECK(glGetError() == GL_INVALID_OPERATION, "glCompressedTexSubImage2D rejects paletted format");
+
+	memset(p8, 0, sizeof(p8));
+	p8[7 * 4 + 0] = 40; p8[7 * 4 + 1] = 180; p8[7 * 4 + 2] = 220; p8[7 * 4 + 3] = 255;
+	memset(p8 + 1024, 7, 16);
+	glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_PALETTE8_RGBA8_OES, 4, 4, 0, sizeof(p8), p8);
+	{
+		GLfloat v[] = { 20, 20, 36, 20, 36, 36, 20, 36 };
+		GLfloat tc[] = { 0, 0, 1, 0, 1, 1, 0, 1 };
+
+		glEnableClientState(GL_VERTEX_ARRAY);
+		glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+		glVertexPointer(2, GL_FLOAT, 0, v);
+		glTexCoordPointer(2, GL_FLOAT, 0, tc);
+		glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+		glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+		glDisableClientState(GL_VERTEX_ARRAY);
+	}
+	glReadPixels(28, 28, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+	CHECK(px[0] == 40 && px[1] == 180 && px[2] == 220, "PALETTE8_RGBA8 color matches (%d %d %d)", px[0], px[1], px[2]);
+	glDeleteTextures(1, &tex);
+	teardown();
+}
+
+static void test_draw_tex(void)
+{
+	GLuint tex;
+	uint8_t img[4 * 4 * 4];
+	GLint crop[4] = { 1, 1, 2, 2 };
+	GLint qcrop[4] = { 0 };
+	GLint coords[5] = { 10, 10, 0, 20, 20 };
+
+	printf("glDrawTexOES\n");
+	setup(0);
+	CHECK(eglGetProcAddress("glDrawTexfOES") != NULL, "eglGetProcAddress finds glDrawTexfOES");
+	memset(img, 0, sizeof(img));
+	for (int y = 1; y < 3; y++)
+		for (int x = 1; x < 3; x++) {
+			uint8_t *p = &img[(y * 4 + x) * 4];
+			p[0] = 200; p[1] = 100; p[2] = 50; p[3] = 255;
+		}
+	glGenTextures(1, &tex);
+	glBindTexture(GL_TEXTURE_2D, tex);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, img);
+	glTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_CROP_RECT_OES, crop);
+	glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_CROP_RECT_OES, qcrop);
+	CHECK(memcmp(crop, qcrop, sizeof(crop)) == 0, "crop rect query matches");
+
+	glClearColor(0, 0, 0, 1);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glEnable(GL_TEXTURE_2D);
+	glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+	glDrawTexivOES(coords);
+	CHECK(near_rgb(pixel(20, 20), 200, 100, 50, 2), "glDrawTexivOES center matches crop texel (%08x)", pixel(20, 20));
+	CHECK(near_rgb(pixel(2, 2), 0, 0, 0, 2), "outside DrawTex remains black");
+	glDeleteTextures(1, &tex);
+	teardown();
+}
+
+static void test_two_sided_lighting(void)
+{
+	static const GLfloat pos_pos[] = { 0, 0, 1, 0 }, pos_neg[] = { 0, 0, -1, 0 };
+	static const GLfloat dif[] = { 1, 1, 1, 1 }, zamb[] = { 0, 0, 0, 1 };
+	static const GLfloat mat[] = { 1, 0, 0, 1 };
+	static const GLfloat tri_ccw[] = { 10, 10, 0,  30, 10, 0,  20, 30, 0 };
+	static const GLfloat tri_cw[]  = { 35, 10, 0,  45, 30, 0,  55, 10, 0 };
+	static const GLfloat nrm[] = { 0, 0, 1,  0, 0, 1,  0, 0, 1 };
+
+	printf("two-sided lighting\n");
+	setup(0);
+	ortho_pixels();
+	glEnable(GL_LIGHTING);
+	glEnable(GL_LIGHT0);
+	glLightModelfv(GL_LIGHT_MODEL_AMBIENT, zamb);
+	glLightfv(GL_LIGHT0, GL_AMBIENT, zamb);
+	glLightfv(GL_LIGHT0, GL_DIFFUSE, dif);
+	glLightModelf(GL_LIGHT_MODEL_TWO_SIDE, 1.f);
+	glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT, zamb);
+	glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE, mat);
+
+	glLightfv(GL_LIGHT0, GL_POSITION, pos_pos);
+	glEnableClientState(GL_VERTEX_ARRAY);
+	glEnableClientState(GL_NORMAL_ARRAY);
+	glNormalPointer(GL_FLOAT, 0, nrm);
+	glVertexPointer(3, GL_FLOAT, 0, tri_ccw);
+	glDrawArrays(GL_TRIANGLES, 0, 3);
+	glVertexPointer(3, GL_FLOAT, 0, tri_cw);
+	glDrawArrays(GL_TRIANGLES, 0, 3);
+	CHECK(near_rgb(pixel(20, 18), 255, 0, 0, 5), "front CCW lit by +Z light (%08x)", pixel(20, 18));
+	CHECK(near_rgb(pixel(45, 18), 0, 0, 0, 5), "back CW unlit by +Z light with TWO_SIDE (%08x)", pixel(45, 18));
+
+	glLightfv(GL_LIGHT0, GL_POSITION, pos_neg);
+	glVertexPointer(3, GL_FLOAT, 0, tri_ccw);
+	glDrawArrays(GL_TRIANGLES, 0, 3);
+	glVertexPointer(3, GL_FLOAT, 0, tri_cw);
+	glDrawArrays(GL_TRIANGLES, 0, 3);
+	CHECK(near_rgb(pixel(20, 18), 0, 0, 0, 5), "front CCW unlit by -Z light (%08x)", pixel(20, 18));
+	CHECK(near_rgb(pixel(45, 18), 255, 0, 0, 5), "back CW lit by -Z light with TWO_SIDE (%08x)", pixel(45, 18));
+	glDisableClientState(GL_NORMAL_ARRAY);
+	glDisableClientState(GL_VERTEX_ARRAY);
+	teardown();
+}
+
 int main(void)
 {
 	test_pixmap();
@@ -4022,6 +4176,9 @@ int main(void)
 	test_pvrtc();
 	test_stencil();
 	test_dst_alpha();
+	test_paletted();
+	test_draw_tex();
+	test_two_sided_lighting();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures != 0;
 }

@@ -1089,6 +1089,8 @@ EGLAPI __eglMustCastToProperFunctionPointerType EGLAPIENTRY eglGetProcAddress(co
 		FN(glGenRenderbuffersOES), FN(glDeleteRenderbuffersOES), FN(glBindRenderbufferOES),
 		FN(glIsRenderbufferOES), FN(glRenderbufferStorageOES), FN(glGetRenderbufferParameterivOES),
 		FN(glGenerateMipmapOES), FN(glDiscardFramebufferEXT), FN(glRenderbufferWindowBackedN72),
+		FN(glDrawTexsOES), FN(glDrawTexiOES), FN(glDrawTexxOES), FN(glDrawTexfOES),
+		FN(glDrawTexsvOES), FN(glDrawTexivOES), FN(glDrawTexxvOES), FN(glDrawTexfvOES),
 #undef FN
 	};
 	unsigned int i;

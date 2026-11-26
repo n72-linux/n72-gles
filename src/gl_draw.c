@@ -265,6 +265,12 @@ static void transform_range(struct draw_env *e, int lo, int hi)
 			} else if (c->en_rescale) {
 				en[0] *= c->mv_scale; en[1] *= c->mv_scale; en[2] *= c->mv_scale;
 			}
+			if (c->light_two_side) {
+				float neg_en[3] = { -en[0], -en[1], -en[2] }, blc[4];
+
+				gl_light_vertex(c, eye, neg_en, col, blc);
+				o->br = blc[0]; o->bg = blc[1]; o->bb = blc[2]; o->ba = blc[3];
+			}
 			gl_light_vertex(c, eye, en, col, lc);
 			memcpy(col, lc, 16);
 		}
@@ -300,6 +306,11 @@ static void transform_range(struct draw_env *e, int lo, int hi)
 			o->r = o->r * f + c->fog_color[0] * g;
 			o->g = o->g * f + c->fog_color[1] * g;
 			o->b = o->b * f + c->fog_color[2] * g;
+			if (lit && c->light_two_side) {
+				o->br = o->br * f + c->fog_color[0] * g;
+				o->bg = o->bg * f + c->fog_color[1] * g;
+				o->bb = o->bb * f + c->fog_color[2] * g;
+			}
 		}
 		/* (the user clip plane is plane 6 in clip space, see setup_planes) */
 		o->oc = outcode(e, o);
@@ -337,6 +348,14 @@ static inline void to_window(const struct gl_context *c, const struct xvert *v, 
 	o->v = v->v;
 }
 
+static inline void to_window_back(const struct gl_context *c, const struct xvert *v, struct be_vertex *o,
+				  uint32_t flat_abgr, int flat)
+{
+	to_window(c, v, o, flat_abgr, flat);
+	if (!flat)
+		o->abgr = pack_abgr(v->br, v->bg, v->bb, v->ba);
+}
+
 static inline void fog_vertex(const struct gl_context *c, const struct be_vertex *w, float f,
 			      struct be_vertex *o)
 {
@@ -361,6 +380,10 @@ static void lerp_vert(struct xvert *o, const struct xvert *a, const struct xvert
 	o->g = a->g + (b->g - a->g) * t;
 	o->b = a->b + (b->b - a->b) * t;
 	o->a = a->a + (b->a - a->a) * t;
+	o->br = a->br + (b->br - a->br) * t;
+	o->bg = a->bg + (b->bg - a->bg) * t;
+	o->bb = a->bb + (b->bb - a->bb) * t;
+	o->ba = a->ba + (b->ba - a->ba) * t;
 	o->u = a->u + (b->u - a->u) * t;
 	o->v = a->v + (b->v - a->v) * t;
 	o->fog = a->fog + (b->fog - a->fog) * t;
@@ -451,20 +474,23 @@ static inline float tri_area(const struct be_vertex *a, const struct be_vertex *
  * tri_area is computed in the target's y-down space; flipping y negates it,
  * so area < 0 here means counter-clockwise in GL window space (y up).
  */
+static inline int is_front_face(const struct draw_env *e, float area)
+{
+	int ccw_gl = area < 0.f;
+
+	return e->front_ccw ? ccw_gl : !ccw_gl;
+}
+
 static inline int cull_test(const struct draw_env *e, float area)
 {
-	int ccw_gl;
+	int is_front;
 
 	if (!e->cull)
 		return 0;
 	if (e->cull == GL_FRONT_AND_BACK)
 		return 1;
-	ccw_gl = area < 0.f;
-	{
-		int is_front = e->front_ccw ? ccw_gl : !ccw_gl;
-
-		return e->cull == GL_BACK ? !is_front : is_front;
-	}
+	is_front = is_front_face(e, area);
+	return e->cull == GL_BACK ? !is_front : is_front;
 }
 
 static void emit_tri(struct draw_env *e, const struct be_vertex *a, const struct be_vertex *b,
@@ -490,6 +516,7 @@ static void process_tri(struct draw_env *e, const struct xvert *v0, const struct
 	struct gl_context *c = e->c;
 	uint32_t oc_and = v0->oc & v1->oc & v2->oc, oc_or = v0->oc | v1->oc | v2->oc;
 	int flat = e->flat || e->const_col;
+	int two_side = c->en_lighting && c->light_two_side;
 	uint32_t flat_abgr = e->const_col ? e->const_abgr : e->flat ? pack_abgr(v2->r, v2->g, v2->b, v2->a) : 0;
 	struct be_vertex w[MAX_POLY];
 	float fog[MAX_POLY];
@@ -506,6 +533,13 @@ static void process_tri(struct draw_env *e, const struct xvert *v0, const struct
 		area = tri_area(&w[0], &w[1], &w[2]);
 		if (cull_test(e, area))
 			return;
+		if (two_side && !is_front_face(e, area)) {
+			uint32_t back_flat = e->flat ? pack_abgr(v2->br, v2->bg, v2->bb, v2->ba) : flat_abgr;
+
+			to_window_back(c, v0, &w[0], back_flat, flat);
+			to_window_back(c, v1, &w[1], back_flat, flat);
+			to_window_back(c, v2, &w[2], back_flat, flat);
+		}
 		fog[0] = v0->fog; fog[1] = v1->fog; fog[2] = v2->fog;
 		emit_tri(e, &w[0], &w[1], &w[2], fog);
 		return;
@@ -534,6 +568,12 @@ static void process_tri(struct draw_env *e, const struct xvert *v0, const struct
 			area += tri_area(&w[0], &w[i], &w[i + 1]);
 		if (cull_test(e, area))
 			return;
+		if (two_side && !is_front_face(e, area)) {
+			uint32_t back_flat = e->flat ? pack_abgr(v2->br, v2->bg, v2->bb, v2->ba) : flat_abgr;
+
+			for (i = 0; i < n; i++)
+				to_window_back(c, &poly[i], &w[i], back_flat, flat);
+		}
 		for (i = 1; i + 1 < n; i++) {
 			float f3[3] = { fog[0], fog[i], fog[i + 1] };
 
@@ -1556,4 +1596,125 @@ GL_API void GL_APIENTRY glDrawArrays(GLenum mode, GLint first, GLsizei count)
 GL_API void GL_APIENTRY glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices)
 {
 	draw(gl_cur_int, mode, 0, count, 1, indices, type);
+}
+
+/* GL_OES_draw_texture */
+static void draw_tex(GLfloat x, GLfloat y, GLfloat z, GLfloat w, GLfloat h)
+{
+	struct gl_context *c = gl_cur_int;
+	float gx0 = x, gx1 = x + w;
+	float gy0 = y, gy1 = y + h;
+	float u0 = 0.f, u1 = 0.f, v0 = 0.f, v1 = 0.f, zw, th;
+	uint32_t abgr;
+	struct be_vertex q[4];
+	int exact = 0;
+
+	if (w <= 0.f || h <= 0.f)
+		GL_ERR(GL_INVALID_VALUE);
+	if (!c->target)
+		return;
+	if (!c->frame_open && gl_begin_frame(c))
+		return;
+	if (c->en_tex[0] && (!c->bound[0] || c->bound[0]->dirty))
+		gl_tex_unit0_prepare(c);
+	if (c->state_dirty) {
+		if (c->state_dirty == 1 && c->en_blend == c->bstate_en_blend && c->en_tex[0] == c->bstate_en_tex0)
+			c->state_dirty = 0;
+		else
+			gl_update_bstate(c);
+	}
+	if (c->scissor_empty)
+		return;
+	if (c->bstate_sent_be != c->be || c->bstate_sent_gen != c->bstate_gen || c->bstate_sent_epoch != c->be->state_epoch) {
+		c->be->ops->state(c->be, &c->bstate);
+		c->bstate_sent_be = c->be;
+		c->bstate_sent_gen = c->bstate_gen;
+		c->bstate_sent_epoch = c->be->state_epoch;
+	}
+	if ((c->bstate.flags & BE_TEXTURE) && c->bstate.tex && c->bstate.tex->w > 0 && c->bstate.tex->h > 0) {
+		const struct gl_texture *tex = c->bstate.tex;
+
+		u0 = (float)tex->crop_rect[0] / (float)tex->w * tex->u_scale;
+		u1 = (float)(tex->crop_rect[0] + tex->crop_rect[2]) / (float)tex->w * tex->u_scale;
+		v0 = (float)tex->crop_rect[1] / (float)tex->h * tex->v_scale;
+		v1 = (float)(tex->crop_rect[1] + tex->crop_rect[3]) / (float)tex->h * tex->v_scale;
+	}
+	/* clip against target bounds [0, width] x [0, height] (and scissor when CPU-clipped) */
+	{
+		float cx0 = 0.f, cy0 = 0.f, cx1 = (float)c->target->width, cy1 = (float)c->target->height;
+		float dw = gx1 - gx0, dh = gy1 - gy0, du = u1 - u0, dv = v1 - v0;
+
+		if (c->en_scissor && !gl_hw_scissor(c)) {
+			if ((float)c->sc_x > cx0) cx0 = (float)c->sc_x;
+			if ((float)c->sc_y > cy0) cy0 = (float)c->sc_y;
+			if ((float)(c->sc_x + c->sc_w) < cx1) cx1 = (float)(c->sc_x + c->sc_w);
+			if ((float)(c->sc_y + c->sc_h) < cy1) cy1 = (float)(c->sc_y + c->sc_h);
+		}
+		if (cx1 <= cx0 || cy1 <= cy0 || gx1 <= cx0 || gx0 >= cx1 || gy1 <= cy0 || gy0 >= cy1)
+			return;
+		if (gx0 < cx0) { float r = (cx0 - gx0) / dw; u0 += du * r; gx0 = cx0; }
+		if (gx1 > cx1) { float r = (gx1 - cx1) / dw; u1 -= du * r; gx1 = cx1; }
+		if (gy0 < cy0) { float r = (cy0 - gy0) / dh; v0 += dv * r; gy0 = cy0; }
+		if (gy1 > cy1) { float r = (gy1 - cy1) / dh; v1 -= dv * r; gy1 = cy1; }
+	}
+	zw = c->depth_near + clampf(z, 0.f, 1.f) * (c->depth_far - c->depth_near);
+	zw = clampf(zw, 0.f, 1.f);
+	abgr = pack_abgr(c->color[0], c->color[1], c->color[2], c->color[3]);
+	th = (float)c->target->height;
+	if (c->target->y_up) {
+		q[0] = (struct be_vertex){ gx0, gy0, zw, abgr, u0, v0 };
+		q[1] = (struct be_vertex){ gx1, gy0, zw, abgr, u1, v0 };
+		q[2] = (struct be_vertex){ gx0, gy1, zw, abgr, u0, v1 };
+		q[3] = (struct be_vertex){ gx1, gy1, zw, abgr, u1, v1 };
+	} else {
+		/* y down: GL bottom gy0 is target y = th - gy0, GL top gy1 is target y = th - gy1 */
+		q[0] = (struct be_vertex){ gx0, th - gy1, zw, abgr, u0, v1 };
+		q[1] = (struct be_vertex){ gx1, th - gy1, zw, abgr, u1, v1 };
+		q[2] = (struct be_vertex){ gx0, th - gy0, zw, abgr, u0, v0 };
+		q[3] = (struct be_vertex){ gx1, th - gy0, zw, abgr, u1, v0 };
+	}
+	if ((c->bstate.flags & BE_TEXTURE) && c->bstate.tex && c->bstate.tex->levels == 1 &&
+	    (c->bstate.tex->min_filter == GL_LINEAR || c->bstate.tex->mag_filter == GL_LINEAR))
+		exact = sp_exact_nearest(q, c->bstate.tex);
+	gl_draw_flush_out(c);
+	if (c->be->ops->draw_quad) {
+		c->be->ops->draw_quad(c->be, q, exact);
+	} else {
+		struct be_vertex tri[6] = { q[0], q[1], q[2], q[2], q[1], q[3] };
+
+		c->be->ops->draw(c->be, BE_TRIANGLES, tri, 6, 0.f);
+	}
+}
+
+GL_API void GL_APIENTRY glDrawTexsOES(GLshort x, GLshort y, GLshort z, GLshort width, GLshort height)
+{
+	draw_tex((GLfloat)x, (GLfloat)y, (GLfloat)z, (GLfloat)width, (GLfloat)height);
+}
+GL_API void GL_APIENTRY glDrawTexiOES(GLint x, GLint y, GLint z, GLint width, GLint height)
+{
+	draw_tex((GLfloat)x, (GLfloat)y, (GLfloat)z, (GLfloat)width, (GLfloat)height);
+}
+GL_API void GL_APIENTRY glDrawTexxOES(GLfixed x, GLfixed y, GLfixed z, GLfixed width, GLfixed height)
+{
+	draw_tex(X_TO_F(x), X_TO_F(y), X_TO_F(z), X_TO_F(width), X_TO_F(height));
+}
+GL_API void GL_APIENTRY glDrawTexfOES(GLfloat x, GLfloat y, GLfloat z, GLfloat width, GLfloat height)
+{
+	draw_tex(x, y, z, width, height);
+}
+GL_API void GL_APIENTRY glDrawTexsvOES(const GLshort *coords)
+{
+	draw_tex((GLfloat)coords[0], (GLfloat)coords[1], (GLfloat)coords[2], (GLfloat)coords[3], (GLfloat)coords[4]);
+}
+GL_API void GL_APIENTRY glDrawTexivOES(const GLint *coords)
+{
+	draw_tex((GLfloat)coords[0], (GLfloat)coords[1], (GLfloat)coords[2], (GLfloat)coords[3], (GLfloat)coords[4]);
+}
+GL_API void GL_APIENTRY glDrawTexxvOES(const GLfixed *coords)
+{
+	draw_tex(X_TO_F(coords[0]), X_TO_F(coords[1]), X_TO_F(coords[2]), X_TO_F(coords[3]), X_TO_F(coords[4]));
+}
+GL_API void GL_APIENTRY glDrawTexfvOES(const GLfloat *coords)
+{
+	draw_tex(coords[0], coords[1], coords[2], coords[3], coords[4]);
 }

@@ -267,6 +267,7 @@ struct gl_texture {
 	GLenum gl_format;		/* as uploaded */
 	GLenum min_filter, mag_filter, wrap_s, wrap_t;
 	GLboolean generate_mipmap;
+	GLint crop_rect[4];		/* GL_OES_draw_texture */
 	int complete;
 	/* storage */
 	void *store;			/* pixels, backend layout */
@@ -508,6 +509,7 @@ struct gl_context {
 struct xvert {
 	float x, y, z, w;	/* clip coordinates */
 	float r, g, b, a;	/* lit / array colour */
+	float br, bg, bb, ba;	/* back-face lit colour (GL_LIGHT_MODEL_TWO_SIDE) */
 	float u, v;		/* unit 0 texcoords after the texture matrix */
 	float fog;		/* fog factor f (1 = no fog) */
 	uint32_t oc;		/* outcode: bits 0-5 strict planes, bit 8+ guard band */

@@ -966,6 +966,71 @@ static int pvrtc_format_of(GLenum ifmt, enum be_texfmt *out, int *texclass, GLen
 	}
 }
 
+static int paletted_format_of(GLenum ifmt, enum be_texfmt *be_fmt, int *texclass, GLenum *gl_format,
+			      GLenum *entry_fmt, GLenum *entry_type, int *idx_bits, int *entry_bytes)
+{
+	int b8 = 0;
+
+	switch (ifmt) {
+	case GL_PALETTE8_RGB8_OES: b8 = 1;		/* fall through */
+	case GL_PALETTE4_RGB8_OES:
+		*be_fmt = BE_TEX_ARGB8888; *texclass = BE_TEXCLASS_RGB; *gl_format = GL_RGB;
+		*entry_fmt = GL_RGB; *entry_type = GL_UNSIGNED_BYTE; *entry_bytes = 3; break;
+	case GL_PALETTE8_RGBA8_OES: b8 = 1;		/* fall through */
+	case GL_PALETTE4_RGBA8_OES:
+		*be_fmt = BE_TEX_ARGB8888; *texclass = BE_TEXCLASS_RGBA; *gl_format = GL_RGBA;
+		*entry_fmt = GL_RGBA; *entry_type = GL_UNSIGNED_BYTE; *entry_bytes = 4; break;
+	case GL_PALETTE8_R5_G6_B5_OES: b8 = 1;		/* fall through */
+	case GL_PALETTE4_R5_G6_B5_OES:
+		*be_fmt = BE_TEX_RGB565; *texclass = BE_TEXCLASS_RGB; *gl_format = GL_RGB;
+		*entry_fmt = GL_RGB; *entry_type = GL_UNSIGNED_SHORT_5_6_5; *entry_bytes = 2; break;
+	case GL_PALETTE8_RGBA4_OES: b8 = 1;		/* fall through */
+	case GL_PALETTE4_RGBA4_OES:
+		*be_fmt = BE_TEX_ARGB4444; *texclass = BE_TEXCLASS_RGBA; *gl_format = GL_RGBA;
+		*entry_fmt = GL_RGBA; *entry_type = GL_UNSIGNED_SHORT_4_4_4_4; *entry_bytes = 2; break;
+	case GL_PALETTE8_RGB5_A1_OES: b8 = 1;		/* fall through */
+	case GL_PALETTE4_RGB5_A1_OES:
+		*be_fmt = BE_TEX_ARGB1555; *texclass = BE_TEXCLASS_RGBA; *gl_format = GL_RGBA;
+		*entry_fmt = GL_RGBA; *entry_type = GL_UNSIGNED_SHORT_5_5_5_1; *entry_bytes = 2; break;
+	default:
+		return -1;
+	}
+	*idx_bits = b8 ? 8 : 4;
+	return 0;
+}
+
+static void unpack_paletted(struct gl_context *c, struct gl_texture *t, int level,
+			    const uint32_t *pal, int idx_bits, const uint8_t *src,
+			    int w, int h)
+{
+	const struct be_ops *ops = c->be->ops;
+	int bpp = pixfmt_bpp(t->fmt);
+	uint8_t *base = (uint8_t *)t->store + t->level_off[level];
+	int lw = t->w >> level ? t->w >> level : 1;
+	int lh = t->h >> level ? t->h >> level : 1;
+	int repx = (t->sw >> level) / lw, repy = (t->sh >> level) / lh;
+	int x, y, i, j;
+
+	if (repx < 1) repx = 1;
+	if (repy < 1) repy = 1;
+	for (y = 0; y < h; y++) {
+		for (x = 0; x < w; x++) {
+			uint32_t k = (uint32_t)y * (uint32_t)w + (uint32_t)x;
+			uint8_t idx = idx_bits == 4
+				      ? ((k & 1u) ? (src[k >> 1] & 0xfu) : (src[k >> 1] >> 4))
+				      : src[k];
+			uint32_t px = pal[idx];
+
+			for (j = 0; j < repy; j++)
+				for (i = 0; i < repx; i++) {
+					uint32_t off = ops->tex_index(t, level, x + i * lw, y + j * lh);
+
+					pixfmt_write(t->fmt, base + (size_t)off * bpp, px);
+				}
+		}
+	}
+}
+
 GL_API void GL_APIENTRY glCompressedTexImage2D(GLenum target, GLint level, GLenum ifmt, GLsizei w,
 					       GLsizei h, GLint border, GLsizei size, const void *data)
 {
@@ -973,11 +1038,105 @@ GL_API void GL_APIENTRY glCompressedTexImage2D(GLenum target, GLint level, GLenu
 	struct gl_texture *t = unit_tex(c, c->active_texture - GL_TEXTURE0);
 	enum be_texfmt fmt;
 	int texclass, realloced = 0;
-	GLenum gl_format;
+	GLenum gl_format, entry_fmt, entry_type;
+	int idx_bits, entry_bytes;
 	uint32_t expected;
 
 	if (target != GL_TEXTURE_2D)
 		GL_ERR(GL_INVALID_ENUM);
+	if (paletted_format_of(ifmt, &fmt, &texclass, &gl_format, &entry_fmt, &entry_type, &idx_bits, &entry_bytes) == 0) {
+		int nlevels, maxlevels, sw, sh, l;
+		uint32_t pal_entries = idx_bits == 4 ? 16u : 256u;
+		uint32_t pal_bytes = pal_entries * (uint32_t)entry_bytes;
+		uint32_t total = pal_bytes;
+		uint32_t pal[256];
+		const uint8_t *p = data;
+
+		if (level > 0 || border != 0 || w < 0 || h < 0 || w > GLES_MAX_TEX_SIZE ||
+		    h > GLES_MAX_TEX_SIZE || size < 0)
+			GL_ERR(GL_INVALID_VALUE);
+		nlevels = 1 - level;
+		if (nlevels > 11)
+			GL_ERR(GL_INVALID_VALUE);
+		if (w == 0 || h == 0) {
+			tex_before_modify(c, t);
+			tex_release_store(c, t);
+			t->w = t->h = 0;
+			return;
+		}
+		if (nlevels > 1 && ((w & (w - 1)) || (h & (h - 1))))
+			GL_ERR(GL_INVALID_VALUE);
+		for (l = 0; l < nlevels; l++) {
+			uint32_t lw = (uint32_t)(w >> l ? w >> l : 1);
+			uint32_t lh = (uint32_t)(h >> l ? h >> l : 1);
+
+			total += idx_bits == 4 ? (lw * lh + 1u) / 2u : lw * lh;
+		}
+		if ((uint32_t)size < total)
+			GL_ERR(GL_INVALID_VALUE);
+		if (!c->be)
+			return;
+		sw = pow2_at_least(w < 8 ? 8 : w);
+		sh = pow2_at_least(h < 8 ? 8 : h);
+		tex_before_modify(c, t);
+		if (t->store && (t->w != w || t->h != h || t->fmt != fmt || t->rt))
+			tex_release_store(c, t);
+		maxlevels = (log2i(sw) > log2i(sh) ? log2i(sw) : log2i(sh)) + 1;
+		if (!t->store) {
+			realloced = 1;
+			t->w = w; t->h = h;
+			t->sw = sw; t->sh = sh;
+			t->lw = log2i(sw); t->lh = log2i(sh);
+			t->u_scale = (float)w / sw;
+			t->v_scale = (float)h / sh;
+			t->fmt = fmt;
+			t->gl_format = gl_format;
+			t->levels = (nlevels > 1 || t->generate_mipmap) && sw == w && sh == h ? maxlevels : 1;
+			if (c->be->ops->tex_alloc(c->be, t))
+				GL_ERR(GL_OUT_OF_MEMORY);
+		} else if (nlevels > 1 && t->levels == 1 && tex_grow_mips(c, t)) {
+			GL_ERR(GL_OUT_OF_MEMORY);
+		}
+		t->texclass = texclass;
+		t->gl_format = gl_format;
+		t->has_alpha = texclass == BE_TEXCLASS_RGBA;
+		t->mip_mask = 0;
+		if (p) {
+			uint32_t i;
+
+			for (i = 0; i < pal_entries; i++)
+				pal[i] = read_gl_pixel(entry_fmt, entry_type, p + i * (uint32_t)entry_bytes);
+			p += pal_bytes;
+			for (l = 0; l < nlevels; l++) {
+				int lw = w >> l ? w >> l : 1, lh = h >> l ? h >> l : 1;
+				uint32_t lb = idx_bits == 4 ? ((uint32_t)lw * (uint32_t)lh + 1u) / 2u
+							    : (uint32_t)lw * (uint32_t)lh;
+
+				if (l < t->levels) {
+					unpack_paletted(c, t, l, pal, idx_bits, p, lw, lh);
+					t->mip_mask |= (uint16_t)(1u << l);
+				}
+				p += lb;
+			}
+			if (nlevels == 1 && t->generate_mipmap && t->levels > 1) {
+				for (l = 0; l + 1 < t->levels; l++) {
+					gen_mip_level(c, t, l);
+					t->mip_mask |= (uint16_t)(1u << (l + 1));
+				}
+			}
+		} else {
+			for (l = 0; l < nlevels && l < t->levels; l++)
+				t->mip_mask |= (uint16_t)(1u << l);
+		}
+		t->dirty = 1;
+		t->ext.valid = 0;
+		t->gen++;
+		tex_check_complete(t);
+		c->state_dirty |= 2;
+		if (realloced)
+			gl_fbo_texture_respecified(c, t);
+		return;
+	}
 	if (pvrtc_format_of(ifmt, &fmt, &texclass, &gl_format))
 		GL_ERR(GL_INVALID_ENUM);
 	if (level < 0 || level > 10 || border != 0 || w < 0 || h < 0 || w > GLES_MAX_TEX_SIZE ||
@@ -1065,6 +1224,8 @@ GL_API void GL_APIENTRY glCompressedTexSubImage2D(GLenum target, GLint level, GL
 
 	if (target != GL_TEXTURE_2D)
 		GL_ERR(GL_INVALID_ENUM);
+	if (paletted_format_of(fmt, &be_fmt, &texclass, &gl_format, &gl_format, &gl_format, &lw, &lh) == 0)
+		GL_ERR(GL_INVALID_OPERATION);
 	if (pvrtc_format_of(fmt, &be_fmt, &texclass, &gl_format))
 		GL_ERR(GL_INVALID_ENUM);
 	if (!t->store || level < 0 || level >= 11 || t->fmt != be_fmt || t->texclass != texclass)
@@ -1403,11 +1564,28 @@ GL_API void GL_APIENTRY glTexParameteri(GLenum target, GLenum pname, GLint v)
 
 GL_API void GL_APIENTRY glTexParameterfv(GLenum target, GLenum pname, const GLfloat *v)
 {
+	struct gl_context *c = gl_cur;
+	struct gl_texture *t = unit_tex(c, c->active_texture - GL_TEXTURE0);
+
+	if (target == GL_TEXTURE_2D && pname == GL_TEXTURE_CROP_RECT_OES) {
+		int i;
+
+		for (i = 0; i < 4; i++)
+			t->crop_rect[i] = (GLint)(v[i] < 0.f ? v[i] - 0.5f : v[i] + 0.5f);
+		return;
+	}
 	glTexParameteri(target, pname, (GLint)v[0]);
 }
 
 GL_API void GL_APIENTRY glTexParameteriv(GLenum target, GLenum pname, const GLint *v)
 {
+	struct gl_context *c = gl_cur;
+	struct gl_texture *t = unit_tex(c, c->active_texture - GL_TEXTURE0);
+
+	if (target == GL_TEXTURE_2D && pname == GL_TEXTURE_CROP_RECT_OES) {
+		memcpy(t->crop_rect, v, sizeof(t->crop_rect));
+		return;
+	}
 	glTexParameteri(target, pname, v[0]);
 }
 
@@ -1418,15 +1596,30 @@ GL_API void GL_APIENTRY glTexParameterx(GLenum target, GLenum pname, GLfixed v)
 
 GL_API void GL_APIENTRY glTexParameterxv(GLenum target, GLenum pname, const GLfixed *v)
 {
+	struct gl_context *c = gl_cur;
+	struct gl_texture *t = unit_tex(c, c->active_texture - GL_TEXTURE0);
+
+	if (target == GL_TEXTURE_2D && pname == GL_TEXTURE_CROP_RECT_OES) {
+		int i;
+
+		for (i = 0; i < 4; i++)
+			t->crop_rect[i] = v[i] >> 16;
+		return;
+	}
 	glTexParameterx(target, pname, v[0]);
 }
 
 GL_API void GL_APIENTRY glGetTexParameterfv(GLenum target, GLenum pname, GLfloat *v)
 {
-	GLint i = 0;
+	GLint iv[4] = { 0 };
+	GLenum err = gl_cur->error;
+	int i, n = pname == GL_TEXTURE_CROP_RECT_OES ? 4 : 1;
 
-	glGetTexParameteriv(target, pname, &i);
-	v[0] = (GLfloat)i;
+	glGetTexParameteriv(target, pname, iv);
+	if (gl_cur->error != err)
+		return;
+	for (i = 0; i < n; i++)
+		v[i] = (GLfloat)iv[i];
 }
 
 GL_API void GL_APIENTRY glGetTexParameteriv(GLenum target, GLenum pname, GLint *v)
@@ -1442,6 +1635,7 @@ GL_API void GL_APIENTRY glGetTexParameteriv(GLenum target, GLenum pname, GLint *
 	case GL_TEXTURE_WRAP_S: *v = t->wrap_s; break;
 	case GL_TEXTURE_WRAP_T: *v = t->wrap_t; break;
 	case GL_GENERATE_MIPMAP: *v = t->generate_mipmap; break;
+	case GL_TEXTURE_CROP_RECT_OES: memcpy(v, t->crop_rect, sizeof(t->crop_rect)); break;
 	default: GL_ERR(GL_INVALID_ENUM);
 	}
 }
@@ -1449,12 +1643,18 @@ GL_API void GL_APIENTRY glGetTexParameteriv(GLenum target, GLenum pname, GLint *
 GL_API void GL_APIENTRY glGetTexParameterxv(GLenum target, GLenum pname, GLfixed *v)
 {
 	GLenum err = gl_cur->error;
-	GLint i = 0;
+	GLint iv[4] = { 0 };
+	int i;
 
-	glGetTexParameteriv(target, pname, &i);
+	glGetTexParameteriv(target, pname, iv);
 	if (gl_cur->error != err)
 		return;
-	v[0] = pname == GL_GENERATE_MIPMAP ? (i ? 0x10000 : 0) : (GLfixed)i;
+	if (pname == GL_TEXTURE_CROP_RECT_OES) {
+		for (i = 0; i < 4; i++)
+			v[i] = iv[i] * 65536;
+	} else {
+		v[0] = pname == GL_GENERATE_MIPMAP ? (iv[0] ? 0x10000 : 0) : (GLfixed)iv[0];
+	}
 }
 
 /* --------------------------------------------------------------- env */
