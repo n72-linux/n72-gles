@@ -964,20 +964,22 @@ EGLAPI EGLContext EGLAPIENTRY eglCreateContext(EGLDisplay d, EGLConfig config, E
 			return EGL_NO_CONTEXT;
 		}
 	}
-	if (share != EGL_NO_CONTEXT) {
-		struct egl_context *s = ctx_of(share);
-
-		if (!s || s->dpy != dp) {
-			egl_error = EGL_BAD_CONTEXT;
-			return EGL_NO_CONTEXT;
-		}
-	}
 	c = calloc(1, sizeof(*c));
 	if (!c) {
 		egl_error = EGL_BAD_ALLOC;
 		return EGL_NO_CONTEXT;
 	}
 	pthread_mutex_lock(&egl_lock);
+	if (share != EGL_NO_CONTEXT) {
+		struct egl_context *s = ctx_of(share);
+
+		if (!s || s->dpy != dp) {
+			pthread_mutex_unlock(&egl_lock);
+			free(c);
+			egl_error = EGL_BAD_CONTEXT;
+			return EGL_NO_CONTEXT;
+		}
+	}
 	c->magic = N72_EGL_MAGIC_CTX;
 	c->dpy = dp;
 	c->cfg = cfg;
@@ -1049,6 +1051,8 @@ static EGLBoolean make_current_locked(struct egl_display *dp, EGLSurface draw, E
 		 * another thread. Switching this thread's surface to another context
 		 * is fine (the old one is released below); SDL apps with two
 		 * contexts on one window do it every frame (touchHLE). */
+		if (c->draw && c != cur_ctx)
+			return fail(EGL_BAD_ACCESS);
 		if (s->ctx && s->ctx != c && s->ctx != cur_ctx)
 			return fail(EGL_BAD_ACCESS);
 	} else if (draw != EGL_NO_SURFACE || read != EGL_NO_SURFACE) {

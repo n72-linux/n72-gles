@@ -4444,7 +4444,11 @@ static void *mt_worker(void *arg)
 	int iter;
 
 	m->ok = 0;
-	if (!s || !c || !eglMakeCurrent(dpy, s, s, c))
+	if (!s || !c)
+		return NULL;
+	if (eglMakeCurrent(dpy, s, s, m->shared) || eglGetError() != EGL_BAD_ACCESS)
+		return NULL;
+	if (!eglMakeCurrent(dpy, s, s, c))
 		return NULL;
 	glViewport(0, 0, 16, 16);
 	glMatrixMode(GL_PROJECTION);
