@@ -46,7 +46,10 @@ struct be_vertex {
 
 /* Primitive kinds a backend draws (after CPU clipping). */
 enum be_prim {
-	BE_TRIANGLES,		/* 3 vertices each (lines and points become triangles on the CPU) */
+	BE_TRIANGLES,
+	BE_LINES,
+	BE_LINE_STRIP,
+	BE_POINTS,
 };
 
 /* Flags in be_state.flags */
@@ -186,6 +189,11 @@ struct be_tl_light {
 #define BE_TL_TEX_PLAIN		(1u << 7)	/* identity tex matrix and 1:1 storage scale (skip tex_rows) */
 #define BE_TL_TEX1		(1u << 8)	/* texture coordinates for unit 1 */
 #define BE_TL_TEX1_PLAIN	(1u << 9)	/* identity tex1 matrix and 1:1 storage scale */
+#define BE_TL_CLIP0		(1u << 10)	/* user clip plane 0 in object space */
+#define BE_TL_FOG_LINEAR	(1u << 11)
+#define BE_TL_FOG_EXP		(1u << 12)
+#define BE_TL_FOG_EXP2		(1u << 13)
+#define BE_TL_FOG_MASK		(7u << 11)
 
 struct be_tl {
 	uint32_t flags;
@@ -195,6 +203,11 @@ struct be_tl {
 	float color[4];			/* unlit without a colour array */
 	float tex_rows[8];		/* u = row 0 . (s t r q), v = row 1 . (s t r q); storage scale included */
 	float tex1_rows[8];		/* unit 1 texture coordinate transform rows */
+	float clip_plane0[4];		/* user clip plane 0 in object space */
+	float mv_z[4];			/* modelview row 2 for eye_z = mv_z . (x y z 1) */
+	float fog_params[4];		/* [0]=end/(end-start), [1]=-1/(end-start), [2]=dens*log2e, [3]=dens*sqrt(log2e) */
+	uint32_t fog_color;		/* fog colour, ABGR with top byte 0x80 */
+	float prim_size;		/* line width or point size in target pixels */
 	float base[4];			/* lit: colour before the lights, alpha (colour material: scene + light ambient, 1) */
 	float emission[4];		/* colour material: added to colour * base; w = 0 */
 	float shininess;

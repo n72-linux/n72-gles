@@ -2122,7 +2122,7 @@ struct ta_scene {
 	int nv;			/* vertices of triangles, three each */
 	int vgp_prims, pass_prims, vgp_verts, prog_loads, const_loads, vp_blocks, max_exec;
 	int bad, two_consts, parse_error, scenes;
-	uint32_t last_fmt, last_enables, last_hdr;
+	uint32_t last_fmt, last_enables, last_hdr, last_isp;
 };
 
 /* hardware float -> 8 bit conversion: 8.8 truncation, then * 255 / 256 rounded */
@@ -2137,7 +2137,7 @@ static void ta_walk(struct ta_scene *s)
 {
 	static struct vgp_emu emu;
 	const uint32_t *w = host_ta_log;	/* every scene of the frame */
-	uint32_t n = host_ta_log_count, i = 0, fmt = 0;
+	uint32_t n = host_ta_log_count, i = 0, fmt = 0, cur_isp = 0, fog_abgr = 0;
 	float vp[6] = { 0 };
 
 	memset(s, 0, sizeof(*s));
@@ -2160,6 +2160,11 @@ static void ta_walk(struct ta_scene *s)
 			for (b = 0; b < 9; b++) {
 				if (!(h >> b & 1))
 					continue;
+				if (b == 0) {
+					cur_isp = w[i];
+					if (cur_isp != 0x14202e80u)
+						s->last_isp = cur_isp;
+				}
 				if (b == 5)
 					fmt = w[i];
 				if (b == 7) {
@@ -2180,19 +2185,21 @@ static void ta_walk(struct ta_scene *s)
 			i += used;
 		} else if (top == 4 || top == 5 || top == 7 || top == 6 || top == 0xe) {
 			uint32_t en, type = top;
-			int vgp;
+			int vgp, fog_pkt = cur_isp == 0x14202e80u;
 
 			i++;
 			if (type == 6 || type == 0xe)
 				i++;	/* width / size */
 			en = w[i++];
 			vgp = en >> 28 == 0xf;
-			s->last_enables = en;
-			s->last_hdr = h;
-			if (vgp)
-				s->vgp_prims++;
-			else
-				s->pass_prims++;
+			if (!fog_pkt) {
+				s->last_enables = en;
+				s->last_hdr = h;
+				if (vgp)
+					s->vgp_prims++;
+				else
+					s->pass_prims++;
+			}
 			for (;;) {	/* primitives until the block ends */
 				static struct ta_vert pv[16384];
 				int np = 0, k;
@@ -2204,8 +2211,15 @@ static void ta_walk(struct ta_scene *s)
 					memset(in, 0, sizeof(in));
 					i++;
 					i += vgp_emu_fetch(fmt, &w[i], in);
+					if (fog_pkt) {
+						fog_abgr = (uint32_t)(in[2][2] * 255.f + .5f) << 16 |
+							   (uint32_t)(in[2][1] * 255.f + .5f) << 8 |
+							   (uint32_t)(in[2][0] * 255.f + .5f);
+						continue;
+					}
 					if (vgp) {
 						float iw;
+						uint32_t rr, gg, bb, aa;
 
 						vgp_emu_vertex(&emu, en & 0xffff, in, out);
 						if (emu.nexec > s->max_exec)
@@ -2214,8 +2228,19 @@ static void ta_walk(struct ta_scene *s)
 						o->x = vp[0] + vp[1] * out[0][0] * iw;
 						o->y = vp[2] + vp[3] * out[0][1] * iw;
 						o->z = vp[4] + vp[5] * out[0][2] * iw;
-						o->abgr = hw_col8(out[1][3]) << 24 | hw_col8(out[1][0]) << 16 |
-							  hw_col8(out[1][1]) << 8 | hw_col8(out[1][2]);
+						rr = hw_col8(out[1][2]);
+						gg = hw_col8(out[1][1]);
+						bb = hw_col8(out[1][0]);
+						aa = hw_col8(out[1][3]);
+						if (cur_isp & 0x01800000u) {
+							float ff = out[2][3] < 0.f ? 0.f : out[2][3] > 1.f ? 1.f : out[2][3];
+							float g = 1.f - ff;
+
+							rr = (uint32_t)(rr * ff + (float)(fog_abgr & 0xff) * g + 0.5f);
+							gg = (uint32_t)(gg * ff + (float)(fog_abgr >> 8 & 0xff) * g + 0.5f);
+							bb = (uint32_t)(bb * ff + (float)(fog_abgr >> 16 & 0xff) * g + 0.5f);
+						}
+						o->abgr = aa << 24 | bb << 16 | gg << 8 | rr;
 						o->u = out[3][0]; o->v = out[3][1];
 						s->vgp_verts++;
 					} else {
@@ -2230,19 +2255,21 @@ static void ta_walk(struct ta_scene *s)
 /* (not the scene preamble's dummy triangle at x = -2 nor the full-target clear, which reaches x = 2 W) */
 #define EMIT(a, b, c) do { if (s->nv + 3 <= 65536 && (vgp || (pv[a].x > -1.5f && pv[b].x < 1.5f * W))) { \
 		s->v[s->nv++] = pv[a]; s->v[s->nv++] = pv[b]; s->v[s->nv++] = pv[c]; } } while (0)
-				if (type == 7)
-					for (k = 0; k + 2 < np; k += 3)
-						EMIT(k, k + 1, k + 2);
-				else if (type == 4)
-					for (k = 0; k + 2 < np; k++) {
-						if (k & 1)
-							EMIT(k + 1, k, k + 2);
-						else
+				if (!fog_pkt) {
+					if (type == 7)
+						for (k = 0; k + 2 < np; k += 3)
 							EMIT(k, k + 1, k + 2);
-					}
-				else if (type == 5)
-					for (k = 1; k + 1 < np; k++)
-						EMIT(0, k, k + 1);
+					else if (type == 4)
+						for (k = 0; k + 2 < np; k++) {
+							if (k & 1)
+								EMIT(k + 1, k, k + 2);
+							else
+								EMIT(k, k + 1, k + 2);
+						}
+					else if (type == 5)
+						for (k = 1; k + 1 < np; k++)
+							EMIT(0, k, k + 1);
+				}
 #undef EMIT
 				if (w[i] == 2) {
 					i++;
@@ -2812,9 +2839,9 @@ static void test_vgp(void)
 		{ "colour material, normalize, specular", sc_lit_colormat_normalize, 1, 28, 0x533 },
 		{ "colour material from the current colour, rescale", sc_lit_colormat_current_rescale, 1, 14, 0x33 },
 		{ "several draws", sc_two_draws, 1, 7, 0x3 },
-		{ "fog", sc_fog, -1, 0, 0 },
+		{ "fog", sc_fog, 1, 12, 0x503 },
 		{ "positional light", sc_point_light, 0, 0, 0 },
-		{ "lines", sc_lines, 0, 0, 0 },
+		{ "lines", sc_lines, -2, 7, 0x3 },
 		{ "flat shading with a colour array", sc_flat, 0, 0, 0 },
 		{ "viewport smaller than the target", sc_small_viewport, 0, 0, 0 },
 	};
@@ -2827,10 +2854,22 @@ static void test_vgp(void)
 	setenv("N72_GLES_GUARD_PCT", "400", 1);
 	for (i = 0; i < sizeof(scenes) / sizeof(scenes[0]); i++) {
 		vgp_scene_name = scenes[i].name;
-		if (scenes[i].vgp < 0) {	/* mixed: the first draw on the VGP, the fogged one on the CPU */
-			vgp_compare(scenes[i].fn, &vs, 1);
-			CHECK(vs.vgp_prims == 1 && vs.pass_prims >= 3, "%s: only the plain draw on the VGP (%d, %d passthrough)",
-			      vgp_scene_name, vs.vgp_prims, vs.pass_prims);
+		if (scenes[i].vgp == -2) {	/* native line/point VGP primitive */
+			setenv("N72_GLES_VGP", "1", 1);
+			setup(1);
+			glClearColor(0, 0, 0, 1);
+			glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+			host_ta_log_count = 0;
+			scenes[i].fn();
+			glFinish();
+			ta_walk(&vs);
+			glDisableClientState(GL_VERTEX_ARRAY);
+			teardown();
+			setenv("N72_GLES_VGP", "0", 1);
+			CHECK(!vs.parse_error && vs.vgp_prims == 1 && vs.last_hdr == 0x68020000u &&
+			      vs.vgp_verts == 8 && vs.max_exec == scenes[i].ins && vs.last_fmt == scenes[i].fmt,
+			      "%s: hardware line strip on VGP (hdr %#x, verts %d, ins %d, fmt %#x)",
+			      vgp_scene_name, vs.last_hdr, vs.vgp_verts, vs.max_exec, vs.last_fmt);
 			continue;
 		}
 		vgp_compare(scenes[i].fn, &vs, scenes[i].vgp);
@@ -2841,8 +2880,8 @@ static void test_vgp(void)
 		CHECK(vs.last_fmt == scenes[i].fmt, "%s: input format %#x (expected %#x)", vgp_scene_name, vs.last_fmt,
 		      scenes[i].fmt);
 		/* (a scene's second kind of draw runs the next section) */
-		CHECK(vs.last_enables == (scenes[i].fn == sc_two_draws ? 0xf0030008 : 0xf0020004), "%s: enables word %08x",
-		      vgp_scene_name, vs.last_enables);
+		CHECK(vs.last_enables == ((scenes[i].fn == sc_two_draws || scenes[i].fn == sc_fog) ? 0xf0030008 : 0xf0020004),
+		      "%s: enables word %08x", vgp_scene_name, vs.last_enables);
 		CHECK(vs.vp_blocks == 1, "%s: the window transform is sent once (%d)", vgp_scene_name, vs.vp_blocks);
 	}
 	/* N72_GLES_VP_SCISSOR=1: a viewport smaller than the target stays on the VGP, behind a scissor mask */
@@ -3182,10 +3221,12 @@ static void test_state_resend(void)
 			if ((host_ta_log[i] & ~0x184u) == 0x10000063u)
 				blocks++;
 		CHECK(blocks == 2, "glTexParameteri on bound texture emits a new state block (got %u)", blocks);
-		/* T&L -> CPU (GL_LINES) -> T&L with identical GL state must re-emit each path's format */
+		/* T&L -> CPU (point sprite) -> T&L with identical GL state must re-emit each path's format */
 		host_ta_log_count = 0;
 		glDrawArrays(GL_TRIANGLES, 0, 3);
-		glDrawArrays(GL_LINES, 0, 2);
+		glEnable(GL_POINT_SPRITE_OES);
+		glDrawArrays(GL_POINTS, 0, 1);
+		glDisable(GL_POINT_SPRITE_OES);
 		glDrawArrays(GL_TRIANGLES, 0, 3);
 		glFinish();
 		blocks = 0;
@@ -4300,6 +4341,45 @@ int main(void)
 	test_sprites();
 	test_state_resend();
 	test_pvrtc();
+	/* VGP user clip plane, linear/exp2 fog, and native points */
+	{
+		static struct ta_scene vps;
+		static const GLfloat tri[9] = { -0.5f, -0.5f, 0.f,  0.5f, -0.5f, 0.f,  0.f, 0.5f, 0.f };
+		static const GLfloat pl[4] = { 1.f, 0.f, 0.f, 0.f };
+		static const GLfloat fc[4] = { 0.25f, 0.5f, 0.75f, 1.f };
+
+		setenv("N72_HOST_MBX", "1", 1);
+		setenv("N72_GLES_VGP", "1", 1);
+		setup(1);
+		vgp_camera();
+		glVertexPointer(3, GL_FLOAT, 0, tri);
+		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+		host_ta_log_count = 0;
+		glEnable(GL_CLIP_PLANE0);
+		glClipPlanef(GL_CLIP_PLANE0, pl);
+		glEnable(GL_FOG);
+		glFogf(GL_FOG_MODE, GL_LINEAR);
+		glFogf(GL_FOG_START, 1.f);
+		glFogf(GL_FOG_END, 5.f);
+		glFogfv(GL_FOG_COLOR, fc);
+		glDrawArrays(GL_TRIANGLES, 0, 3);
+		glDisable(GL_CLIP_PLANE0);
+		glDisable(GL_FOG);
+		glPointSize(5.f);
+		glDrawArrays(GL_POINTS, 0, 3);
+		glFinish();
+		ta_walk(&vps);
+		glDisableClientState(GL_VERTEX_ARRAY);
+		teardown();
+		unsetenv("N72_GLES_VGP");
+		unsetenv("N72_HOST_MBX");
+		CHECK(!vps.parse_error && vps.vgp_prims == 2 && vps.bad == 0 && vps.two_consts == 0,
+		      "VGP clip plane + linear fog + points valid (err %d prims %d bad %d)",
+		      vps.parse_error, vps.vgp_prims, vps.bad);
+		CHECK(vps.last_hdr == 0xe8020000u && find_word(0xe8020000u, 0) >= 0,
+		      "VGP native points header 0xe8020000 emitted (%#x)", vps.last_hdr);
+	}
+
 	test_stencil();
 	test_dst_alpha();
 	test_paletted();

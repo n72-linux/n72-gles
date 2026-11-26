@@ -30,11 +30,42 @@ static void tl_ins(struct tl_prog *p, int op, int dst, int mask, vgp_src a, vgp_
 /* What selects the program: the flags, the light count and which inputs exist. */
 static uint32_t tl_prog_key(const struct be_tl *tl, int tex_plain, int tex1_plain)
 {
+	uint32_t fog = tl->flags & BE_TL_FOG_MASK;
+	uint32_t fbits_key = fog == BE_TL_FOG_LINEAR ? 1u : fog == BE_TL_FOG_EXP ? 2u : fog == BE_TL_FOG_EXP2 ? 3u : 0u;
+
 	return 0x80000000u |
 	       (tl->flags & (BE_TL_LIT | BE_TL_COLOR_MATERIAL | BE_TL_NORMALIZE | BE_TL_SPECULAR | BE_TL_TEX)) |
+	       (tl->flags & BE_TL_CLIP0 ? 1u << 5 : 0) |
+	       (fbits_key << 6) |
 	       (tl->flags & BE_TL_TEX1 ? 1u << 10 : 0) |
 	       (tl->col.ptr ? 1u << 8 : 0) | (tex_plain ? 1u << 9 : 0) |
 	       (tex1_plain ? 1u << 11 : 0) | (uint32_t)tl->nlights << 12;
+}
+
+static void tl_emit_fog(struct tl_prog *p, const struct be_tl *tl)
+{
+	uint32_t fmode = tl->flags & BE_TL_FOG_MASK;
+	const vgp_src pos = VGP_V(0), r8 = VGP_SWZ(VGP_R(8), VGP_WWWW);
+	const vgp_src k_zero = VGP_SWZ(VGP_C(TL_C_K), VGP_XXXX), k_one = VGP_SWZ(VGP_C(TL_C_K), VGP_WWWW);
+
+	if (!fmode)
+		return;
+	tl_ins(p, VGP_DP4, VGP_TMP(8), VGP_MW, pos, VGP_C(TL_C_MV_Z), 0);
+	tl_ins(p, VGP_MAX, VGP_TMP(8), VGP_MW, r8, VGP_NEG(r8), 0);
+	if (fmode == BE_TL_FOG_LINEAR) {
+		tl_ins(p, VGP_MAD, VGP_TMP(8), VGP_MW, r8, VGP_SWZ(VGP_C(TL_C_FOG), VGP_YYYY), VGP_SWZ(VGP_C(TL_C_FOG), VGP_XXXX));
+		tl_ins(p, VGP_MAX, VGP_TMP(8), VGP_MW, r8, k_zero, 0);
+		tl_ins(p, VGP_MIN, VGP_OD1, VGP_MW, r8, k_one, 0);
+	} else if (fmode == BE_TL_FOG_EXP) {
+		tl_ins(p, VGP_MUL, VGP_TMP(8), VGP_MW, r8, VGP_NEG(VGP_SWZ(VGP_C(TL_C_FOG), VGP_ZZZZ)), 0);
+		tl_ins(p, VGP_EXP, VGP_TMP(8), VGP_MW, r8, 0, 0);
+		tl_ins(p, VGP_MIN, VGP_OD1, VGP_MW, r8, k_one, 0);
+	} else {
+		tl_ins(p, VGP_MUL, VGP_TMP(8), VGP_MW, r8, VGP_SWZ(VGP_C(TL_C_FOG), VGP_WWWW), 0);
+		tl_ins(p, VGP_MUL, VGP_TMP(8), VGP_MW, r8, VGP_NEG(r8), 0);
+		tl_ins(p, VGP_EXP, VGP_TMP(8), VGP_MW, r8, 0, 0);
+		tl_ins(p, VGP_MIN, VGP_OD1, VGP_MW, r8, k_one, 0);
+	}
 }
 
 /*
@@ -66,6 +97,8 @@ static __attribute__((noinline)) void tl_build(struct tl_prog *p, const struct b
 		tl_ins(p, VGP_DP4, VGP_OPOS, 1 << i, pos, VGP_C(TL_C_MVP + i), 0);
 	tl_ins(p, VGP_DP4, VGP_OCLIP, VGP_MX, pos, VGP_C(TL_C_NEAR), 0);
 	tl_ins(p, VGP_DP4, VGP_OCLIP, VGP_MY, pos, VGP_C(TL_C_FAR), 0);
+	if (tl->flags & BE_TL_CLIP0)
+		tl_ins(p, VGP_DP4, VGP_OCLIP, VGP_MZ, pos, VGP_C(TL_C_CLIP0), 0);
 	if (tl->flags & BE_TL_TEX) {
 		if (tex_plain) {
 			tl_ins(p, VGP_MOV, VGP_OT0, VGP_MALL, tc, 0, 0);
@@ -87,6 +120,7 @@ static __attribute__((noinline)) void tl_build(struct tl_prog *p, const struct b
 			tl_ins(p, VGP_MUL, VGP_OD0, VGP_MALL, VGP_SWZ(col, VGP_ZYXW), k_adj, 0);
 		else
 			tl_ins(p, VGP_MOV, VGP_OD0, VGP_MALL, VGP_C(TL_C_COLOR), 0, 0);
+		tl_emit_fog(p, tl);
 		return;
 	}
 	if (tl->flags & BE_TL_NORMALIZE)
@@ -128,6 +162,7 @@ static __attribute__((noinline)) void tl_build(struct tl_prog *p, const struct b
 			tl_ins(p, VGP_MAD, VGP_TMP(2), VGP_MALL, VGP_SWZ(t7, VGP_ZZZZ), VGP_C(l + 3), acc);
 	}
 	tl_ins(p, VGP_MUL, VGP_OD0, VGP_MALL, VGP_SWZ(acc, VGP_ZYXW), k_adj, 0);
+	tl_emit_fog(p, tl);
 }
 
 /* Constant registers first .. first + n - 1, sent only if the vertex processor does not hold them already. */
@@ -193,23 +228,62 @@ static void tl_send_mvp(struct mbx_backend *m, const float *mm)
 	m->tl_const_ok[TL_C_MVP] = 1;
 }
 
+static void mbx_emit_fog_color(struct mbx_backend *m, uint32_t col)
+{
+	struct be_target *t = m->b.target;
+	float w = (float)(t && t->width ? t->width : 320);
+	int h = (int)(t && t->height ? t->height : 480), y, first = 1;
+	uint32_t nstrips = (uint32_t)(h + 15) / 16u;
+
+	if (nstrips < 1)
+		nstrips = 1;
+	mbx_end_block(m);
+	if (mbx_reserve(m, 8u + nstrips * 21u))
+		return;
+	put(m, 0x10000063u);
+	put(m, 0x14202e80u);
+	put(m, TSP_PLAIN);
+	put(m, FMT_XYZC);
+	put(m, 0);
+	put(m, HDR_STRIP);
+	put(m, VGP_ENABLES);
+	for (y = 0; y < h; y += 16) {
+		float y0 = (float)y, y1 = (float)(y + 1);
+
+		if (!first)
+			put(m, 2);
+		first = 0;
+		put(m, 0); put(m, fbits(0.f)); put(m, fbits(y0)); put(m, 0); put(m, col);
+		put(m, 0); put(m, fbits(w));   put(m, fbits(y0)); put(m, 0); put(m, col);
+		put(m, 0); put(m, fbits(0.f)); put(m, fbits(y1)); put(m, 0); put(m, col);
+		put(m, 0); put(m, fbits(w));   put(m, fbits(y1)); put(m, 0); put(m, col);
+	}
+	put(m, 3);
+	m->fog_color_sent = 1;
+	m->last_fog_color = col;
+	m->have_state = 0;
+	m->last_ntex = 0;
+	m->b.state_epoch++;
+}
+
 /* state block with our input format (and the window transform when it changed) */
-static void tl_state(struct mbx_backend *m, uint32_t fmt, const float *vp)
+static void tl_state(struct mbx_backend *m, uint32_t fmt, const float *vp, int fog_on)
 {
 	int ntex = m->cur_ntex;
+	uint32_t isp = m->cur_isp | (fog_on ? 0x01800000u : 0u);
 	int send_vp = !m->tl_vp_ok ||
 		      fbits(m->tl_vp[0]) != fbits(vp[0]) || fbits(m->tl_vp[1]) != fbits(vp[1]) ||
 		      fbits(m->tl_vp[2]) != fbits(vp[2]) || fbits(m->tl_vp[3]) != fbits(vp[3]) ||
 		      fbits(m->tl_vp[4]) != fbits(vp[4]) || fbits(m->tl_vp[5]) != fbits(vp[5]);
 	int i;
 
-	if (!send_vp && m->have_state && m->cur_isp == m->last_isp && m->cur_tsp == m->last_tsp && fmt == m->last_fmt &&
+	if (!send_vp && m->have_state && isp == m->last_isp && m->cur_tsp == m->last_tsp && fmt == m->last_fmt &&
 	    ntex == m->last_ntex &&
 	    (ntex < 1 || (m->cur_tex[0] == m->last_tex[0] && m->cur_tex[1] == m->last_tex[1] && m->cur_tex[2] == m->last_tex[2])) &&
 	    (ntex < 2 || (m->cur_tex[3] == m->last_tex[3] && m->cur_tex[4] == m->last_tex[4] && m->cur_tex[5] == m->last_tex[5])))
 		return;
 	put(m, 0x10000063 | (ntex >= 1 ? 0x4u : 0) | (ntex >= 2 ? 0x8u : 0) | (send_vp ? 0x180u : 0));
-	put(m, m->cur_isp);
+	put(m, isp);
 	put(m, m->cur_tsp);
 	for (i = 0; i < ntex * 3; i++) {
 		put(m, m->cur_tex[i]);
@@ -226,7 +300,7 @@ static void tl_state(struct mbx_backend *m, uint32_t fmt, const float *vp)
 		put(m, 0x3727c5ac);	/* 1e-5f epsilon */
 		m->tl_vp_ok = 1;
 	}
-	m->last_isp = m->cur_isp;
+	m->last_isp = isp;
 	m->last_tsp = m->cur_tsp;
 	m->last_fmt = fmt;
 	m->have_state = 1;
@@ -887,7 +961,7 @@ static __attribute__((noinline)) void tl_setup_lit_consts(struct mbx_backend *m,
 static int tl_setup(struct mbx_backend *m, const struct be_tl *tl, uint32_t key,
 		    int tex_plain, int tex1_plain, uint32_t fmt)
 {
-	int i;
+	int i, fog_on = (tl->flags & BE_TL_FOG_MASK) != 0;
 
 	for (i = 0; i < m->tl_slots_used; i++)
 		if (m->tl_slot[i].key == key)
@@ -897,14 +971,22 @@ static int tl_setup(struct mbx_backend *m, const struct be_tl *tl, uint32_t key,
 		if (i < 0)
 			return -1;
 	}
+	if (fog_on && (!m->fog_color_sent || m->last_fog_color != tl->fog_color))
+		mbx_emit_fog_color(m, tl->fog_color);
 	m->tl_cur_slot = TL_SLOT + i;
-	tl_state(m, fmt, tl->vp);
+	tl_state(m, fmt, tl->vp, fog_on);
 
 	tl_send_mvp(m, tl->mvp);
 	if ((tl->flags & BE_TL_TEX) && !tex_plain)
 		tl_consts(m, TL_C_TEX, tl->tex_rows, 2);
 	if ((tl->flags & BE_TL_TEX1) && !tex1_plain)
 		tl_consts(m, TL_C_TEX1, tl->tex1_rows, 2);
+	if (tl->flags & BE_TL_CLIP0)
+		tl_consts(m, TL_C_CLIP0, tl->clip_plane0, 1);
+	if (fog_on) {
+		tl_consts(m, TL_C_MV_Z, tl->mv_z, 1);
+		tl_consts(m, TL_C_FOG, tl->fog_params, 1);
+	}
 	if (!m->tl_const_ok[TL_C_K]) {
 		uint32_t *w = &m->words[m->nwords];
 
@@ -1308,8 +1390,10 @@ int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 	struct tl_src src[5];
 	int lit = (tl->flags & BE_TL_LIT) != 0, textured = (tl->flags & BE_TL_TEX) != 0;
 	int textured1 = (tl->flags & BE_TL_TEX1) != 0;
+	int is_tri = tl->mode == GL_TRIANGLES || tl->mode == GL_TRIANGLE_STRIP || tl->mode == GL_TRIANGLE_FAN;
+	int min_verts = tl->mode == GL_POINTS ? 1 : is_tri ? 3 : 2;
 	int tex_plain, tex1_plain, nattr = 0, vw = 1, i, count = tl->count, strips, quads = 0, aligned = 1, start, step, chunk, drawn = 0;
-	uint32_t fmt, key, hdr, room, *w;
+	uint32_t fmt, key, hdr, room, *w, clip_en = (tl->flags & BE_TL_CLIP0) ? 1u : 0u;
 	const uint16_t *idx16 = tl->idx16;
 	int win0_n = -1;
 
@@ -1322,7 +1406,9 @@ int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 		return -1;
 	if (tl->mode == GL_TRIANGLES && count != 6)
 		count -= count % 3;
-	if (count < 3)
+	else if (tl->mode == GL_LINES)
+		count &= ~1;
+	if (count < min_verts)
 		return 0;
 	fmt = tl->pos.type;
 #define ADD_ATTR(a) do { \
@@ -1409,20 +1495,37 @@ int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 	if (tl->mode == GL_TRIANGLES)
 		chunk = (uint32_t)count * (3 * (uint32_t)vw + 1) <= 3 * room && count >= 6 ? count
 			: (int)(room / (3 * (uint32_t)vw + 1)) * 3;
+	else if (tl->mode == GL_POINTS)
+		chunk = (uint32_t)count * (uint32_t)vw <= room ? count : (int)(room / (uint32_t)vw);
+	else if (tl->mode == GL_LINES)
+		chunk = (uint32_t)count * (2 * (uint32_t)vw + 1) <= 2 * room ? count
+			: (int)(room / (2 * (uint32_t)vw + 1)) * 2;
+	else if (tl->mode == GL_LINE_STRIP || tl->mode == GL_LINE_LOOP)
+		chunk = ((uint32_t)count + 1) * (uint32_t)vw <= room ? count + (tl->mode == GL_LINE_LOOP)
+			: (int)(room / (uint32_t)vw);
 	else
 		chunk = ((uint32_t)count + 1) * (uint32_t)vw <= room && count >= 6 ? (count + 1) & ~1
 			: (int)(room / (uint32_t)vw) & ~1;
-	if (chunk < 6 || (tl->mode == GL_TRIANGLE_FAN && count > chunk))
+	if (chunk < min_verts || (tl->mode == GL_TRIANGLE_FAN && count > chunk) ||
+	    (tl->mode == GL_LINE_LOOP && count + 1 > chunk))
 		return -1;
 	hdr = (m->last_hdr & 0x0803ffffu) |
-	      (tl->flags & BE_TL_CULL_CCW ? 0x40000u : 0) | (tl->flags & BE_TL_CULL_CW ? 0x80000u : 0);
+	      (is_tri && (tl->flags & BE_TL_CULL_CCW) ? 0x40000u : 0) |
+	      (is_tri && (tl->flags & BE_TL_CULL_CW) ? 0x80000u : 0);
 	hdr |= strips || tl->mode == GL_TRIANGLE_STRIP ? 0x40000000u : tl->mode == GL_TRIANGLES ? 0x70000000u : 0x50000000u;
 
-	for (start = 0; start + 2 < count; start += step) {
+	for (start = 0; start + min_verts - 1 < count; start += step) {
 		int n = count - start < chunk ? count - start : chunk;
-		uint32_t need = TL_SETUP_WORDS + (uint32_t)n * (uint32_t)vw + (strips ? (n == 6 ? 2u : (uint32_t)n / 3) : 0) + 16;
+		uint32_t extra = strips ? (n == 6 ? 2u : (uint32_t)n / 3) :
+				 tl->mode == GL_LINES ? (uint32_t)n / 2 : tl->mode == GL_LINE_LOOP ? (uint32_t)vw : 0;
+		uint32_t need = TL_SETUP_WORDS + (uint32_t)n * (uint32_t)vw + extra + 16;
 
-		step = tl->mode == GL_TRIANGLE_STRIP && start + n < count ? n - 2 : n;
+		if (tl->mode == GL_TRIANGLE_STRIP && start + n < count)
+			step = n - 2;
+		else if (tl->mode == GL_LINE_STRIP && start + n < count)
+			step = n - 1;
+		else
+			step = n;
 		mbx_end_block(m);
 		if (mbx_reserve(m, need)) {
 			/* the scene is full: render what it holds and go on in a new one */
@@ -1438,8 +1541,18 @@ int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 			return drawn ? 0 : -1;
 		m->drew = 1;
 		bb_draw(m);
-		put(m, hdr);
-		put(m, vgp_enables(1u << m->tl_cur_slot, 0));
+		if (!is_tri)
+			bb_all(m);
+		if (tl->mode == GL_POINTS) {
+			put(m, HDR_POINTS | (m->last_hdr & 0x1ffffu));
+			put(m, fbits(tl->prim_size * 0.5f));
+		} else if (!is_tri) {
+			put(m, HDR_LINE_STRIP | (m->last_hdr & 0x1ffffu));
+			put(m, fbits(tl->prim_size * 0.5f));
+		} else {
+			put(m, hdr);
+		}
+		put(m, vgp_enables(1u << m->tl_cur_slot, clip_en));
 		w = &m->words[m->nwords];
 		if (quads) {
 			uint32_t *w0 = w;
@@ -1459,16 +1572,35 @@ int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 			else
 				w = idx16 ? tl_draw_strips16_u(w, src, nattr, idx16 + start, n)
 					  : tl_strips8_u(w, src, nattr, tl->idx8 + start, n);
+		} else if (tl->mode == GL_LINES) {
+			for (i = 0; i < n; i += 2) {
+				uint32_t e0 = tl->idx16 ? tl->idx16[start + i] :
+					      tl->idx8 ? tl->idx8[start + i] : (uint32_t)(tl->first + start + i);
+				uint32_t e1 = tl->idx16 ? tl->idx16[start + i + 1] :
+					      tl->idx8 ? tl->idx8[start + i + 1] : (uint32_t)(tl->first + start + i + 1);
+
+				if (i > 0)
+					*w++ = 2;
+				w = aligned ? tl_vertex_a(w, src, nattr, e0) : tl_vertex_u_call(w, src, nattr, e0);
+				w = aligned ? tl_vertex_a(w, src, nattr, e1) : tl_vertex_u_call(w, src, nattr, e1);
+			}
 		} else if (aligned && tl->idx16) {
 			for (i = 0; i < n; i++)
 				w = tl_vertex_a(w, src, nattr, tl->idx16[start + i]);
+			if (tl->mode == GL_LINE_LOOP)
+				w = tl_vertex_a(w, src, nattr, tl->idx16[0]);
 		} else if (aligned && !tl->idx8) {
 			for (i = 0; i < n; i++)
 				w = tl_vertex_a(w, src, nattr, (uint32_t)(tl->first + start + i));
+			if (tl->mode == GL_LINE_LOOP)
+				w = tl_vertex_a(w, src, nattr, (uint32_t)tl->first);
 		} else {
 			for (i = 0; i < n; i++)
 				w = tl_vertex_u_call(w, src, nattr, tl->idx16 ? tl->idx16[start + i] :
 						     tl->idx8 ? tl->idx8[start + i] : (uint32_t)(tl->first + start + i));
+			if (tl->mode == GL_LINE_LOOP)
+				w = tl_vertex_u_call(w, src, nattr, tl->idx16 ? tl->idx16[0] :
+						     tl->idx8 ? tl->idx8[0] : (uint32_t)tl->first);
 		}
 		*w++ = 3;
 		m->nwords = (uint32_t)(w - m->words);
@@ -1476,6 +1608,7 @@ int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 		m->block_strip = 0;
 		drawn = 1;
 	}
-	b->stat_tris += tl->mode == GL_TRIANGLES ? (count == 6 ? 2 : count / 3) : count - 2;
+	if (is_tri)
+		b->stat_tris += tl->mode == GL_TRIANGLES ? (count == 6 ? 2 : count / 3) : count - 2;
 	return 0;
 }

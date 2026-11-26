@@ -159,6 +159,7 @@ static void preamble(struct mbx_backend *m)
 	m->scene_depth = 0;
 	m->have_state = 0;
 	m->last_ntex = 0;
+	m->fog_color_sent = 0;
 	m->b.state_epoch++;
 	m->block_tris = 0;
 	m->block_strip = 0;
@@ -830,13 +831,24 @@ static void mbx_draw(struct backend *b, enum be_prim prim, const struct be_verte
 
 	if (!b->frame_open)
 		return;
-	if (prim == BE_TRIANGLES && mbx_reserve(m, (uint32_t)n * vw + n / 3 * 4 + 32))
-		goto full;
+	if (prim == BE_TRIANGLES) {
+		if (mbx_reserve(m, (uint32_t)n * vw + n / 3 * 4 + 32))
+			goto full;
+	} else {
+		uint32_t extra = prim == BE_LINES ? (uint32_t)n / 2 : 0;
+
+		if ((prim == BE_POINTS && n < 1) || ((prim == BE_LINES || prim == BE_LINE_STRIP) && n < 2))
+			return;
+		if (mbx_reserve(m, (uint32_t)n * vw + extra + 32))
+			goto full;
+	}
 	emit_state(m, m->cur_isp, m->cur_tsp, m->cur_ntex ? m->cur_tex : NULL, m->cur_ntex, fmt);
 	m->drew = 1;
 	bb_draw(m);
+	if (prim != BE_TRIANGLES)
+		bb_all(m);
 #ifdef N72_GLES_DEBUG
-	if (m->opt_state_stats) {
+	if (m->opt_state_stats && prim == BE_TRIANGLES) {
 		/* screen area of this draw, for the state statistics */
 		double area = 0;
 
@@ -894,6 +906,37 @@ static void mbx_draw(struct backend *b, enum be_prim prim, const struct be_verte
 				mbx_end_block(m);
 		}
 		b->stat_tris += n / 3;
+		break;
+	case BE_LINES:
+		mbx_end_block(m);
+		put(m, HDR_LINE_STRIP | (m->last_hdr & 0x1ffffu));
+		put(m, fbits(size * 0.5f));
+		put(m, VGP_ENABLES);
+		for (i = 0; i + 1 < n; i += 2) {
+			if (i > 0)
+				put(m, 2);
+			put_vertex(m, &v[i], fmt);
+			put_vertex(m, &v[i + 1], fmt);
+		}
+		put(m, 3);
+		break;
+	case BE_LINE_STRIP:
+		mbx_end_block(m);
+		put(m, HDR_LINE_STRIP | (m->last_hdr & 0x1ffffu));
+		put(m, fbits(size * 0.5f));
+		put(m, VGP_ENABLES);
+		for (i = 0; i < n; i++)
+			put_vertex(m, &v[i], fmt);
+		put(m, 3);
+		break;
+	case BE_POINTS:
+		mbx_end_block(m);
+		put(m, HDR_POINTS | (m->last_hdr & 0x1ffffu));
+		put(m, fbits(size * 0.5f));
+		put(m, VGP_ENABLES);
+		for (i = 0; i < n; i++)
+			put_vertex(m, &v[i], fmt);
+		put(m, 3);
 		break;
 	}
 	return;
@@ -1076,6 +1119,7 @@ static void mbx_clear(struct backend *b, uint32_t mask, uint32_t abgr, float dep
 	put(m, 3);
 	m->have_state = 0;
 	m->last_ntex = 0;
+	m->fog_color_sent = 0;
 	m->b.state_epoch++;
 }
 

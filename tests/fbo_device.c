@@ -395,6 +395,131 @@ int main(void)
 		glDeleteTextures(1, &dt);
 	}
 
+	/* Hardware fog (LINEAR untextured + textured, EXP, EXP2) on VGP */
+	{
+		static const GLfloat fc[4] = { 0.f, 0.f, 1.f, 1.f };
+		GLuint ft;
+		unsigned char wt[8 * 8 * 4];
+		unsigned px_lin, px_tex, px_exp, px_exp2;
+
+		memset(wt, 255, sizeof(wt));
+		glGenTextures(1, &ft);
+		glBindTexture(GL_TEXTURE_2D, ft);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, wt);
+
+		glMatrixMode(GL_PROJECTION);
+		glLoadIdentity();
+		glOrthof(0, W, 0, H, 0, 20);	/* z_eye = -5 -> z_ndc = -0.5 */
+		glMatrixMode(GL_MODELVIEW);
+		glLoadIdentity();
+		glEnable(GL_FOG);
+		glFogfv(GL_FOG_COLOR, fc);
+
+		glFogf(GL_FOG_MODE, GL_LINEAR);
+		glFogf(GL_FOG_START, 0.f);
+		glFogf(GL_FOG_END, 10.f);
+		glClearColor(0, 0, 0, 1);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glColor4f(1, 0, 0, 1);
+		quad(0, 0, 64, 64, -5.f);
+		px_lin = pixel(32, 32);
+		check(abs((int)(px_lin & 0xff) - 128) <= 8 && (px_lin >> 8 & 0xff) <= 4 &&
+		      abs((int)(px_lin >> 16 & 0xff) - 128) <= 8,
+		      "HW VGP fog GL_LINEAR untextured z=-5 -> ~purple", px_lin);
+
+		glClear(GL_COLOR_BUFFER_BIT);
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+		glEnable(GL_TEXTURE_2D);
+		{
+			static const GLfloat v[] = { 0, 0, -5, 64, 0, -5, 64, 64, -5, 0, 64, -5 };
+			static const GLfloat tc[] = { 0, 0, 1, 0, 1, 1, 0, 1 };
+			glEnableClientState(GL_VERTEX_ARRAY);
+			glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+			glVertexPointer(3, GL_FLOAT, 0, v);
+			glTexCoordPointer(2, GL_FLOAT, 0, tc);
+			glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+			glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+			glDisableClientState(GL_VERTEX_ARRAY);
+		}
+		glDisable(GL_TEXTURE_2D);
+		px_tex = pixel(32, 32);
+		check(abs((int)(px_tex & 0xff) - 128) <= 8 && (px_tex >> 8 & 0xff) <= 4 &&
+		      abs((int)(px_tex >> 16 & 0xff) - 128) <= 8,
+		      "HW VGP fog GL_LINEAR textured z=-5 -> ~purple", px_tex);
+
+		glFogf(GL_FOG_MODE, GL_EXP);
+		glFogf(GL_FOG_DENSITY, 0.2f);	/* exp(-0.2*5) = exp(-1) ~= 0.368 -> ~94 red, ~161 blue */
+		glClear(GL_COLOR_BUFFER_BIT);
+		quad(0, 0, 64, 64, -5.f);
+		px_exp = pixel(32, 32);
+		check(abs((int)(px_exp & 0xff) - 94) <= 12 && abs((int)(px_exp >> 16 & 0xff) - 161) <= 12,
+		      "HW VGP fog GL_EXP z=-5 -> exp(-1) blend", px_exp);
+
+		glFogf(GL_FOG_MODE, GL_EXP2);
+		glFogf(GL_FOG_DENSITY, 0.2f);	/* exp(-1) ~= 0.368 */
+		glClear(GL_COLOR_BUFFER_BIT);
+		quad(0, 0, 64, 64, -5.f);
+		px_exp2 = pixel(32, 32);
+		check(abs((int)(px_exp2 & 0xff) - 94) <= 12 && abs((int)(px_exp2 >> 16 & 0xff) - 161) <= 12,
+		      "HW VGP fog GL_EXP2 z=-5 -> exp(-1) blend", px_exp2);
+
+		glDisable(GL_FOG);
+		glDeleteTextures(1, &ft);
+		ortho(W, H);
+	}
+
+	/* VGP user clip plane GL_CLIP_PLANE0 */
+	{
+		GLfloat plane[4] = { 1.f, 0.f, 0.f, -32.f };
+
+		glClearColor(0, 0, 0, 1);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glClipPlanef(GL_CLIP_PLANE0, plane);
+		glEnable(GL_CLIP_PLANE0);
+		glColor4f(0, 1, 0, 1);
+		quad(0, 0, 64, 64, 0);
+		glDisable(GL_CLIP_PLANE0);
+		check(near(pixel(16, 32), 0, 0, 0), "VGP GL_CLIP_PLANE0 clips x<32", pixel(16, 32));
+		check(near(pixel(48, 32), 0, 255, 0), "VGP GL_CLIP_PLANE0 keeps x>32", pixel(48, 32));
+	}
+
+	/* Native hardware lines & points */
+	{
+		static const GLfloat lv[] = { 8, 16, 56, 16, 8, 48, 56, 48 };
+		static const GLfloat lsv[] = { 8, 24, 32, 24, 56, 40 };
+		static const GLfloat pv[] = { 16, 32, 48, 32 };
+
+		glClearColor(0, 0, 0, 1);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glLineWidth(4.0f);
+		glColor4f(1, 0, 0, 1);
+		glEnableClientState(GL_VERTEX_ARRAY);
+		glVertexPointer(2, GL_FLOAT, 0, lv);
+		glDrawArrays(GL_LINES, 0, 4);
+		check(near(pixel(32, 16), 255, 0, 0), "HW GL_LINES seg 0 red", pixel(32, 16));
+		check(near(pixel(32, 48), 255, 0, 0), "HW GL_LINES seg 1 red", pixel(32, 48));
+		check(near(pixel(32, 32), 0, 0, 0), "HW GL_LINES gap black", pixel(32, 32));
+
+		glClear(GL_COLOR_BUFFER_BIT);
+		glColor4f(0, 1, 0, 1);
+		glVertexPointer(2, GL_FLOAT, 0, lsv);
+		glDrawArrays(GL_LINE_STRIP, 0, 3);
+		check(near(pixel(20, 24), 0, 255, 0), "HW GL_LINE_STRIP seg 0 green", pixel(20, 24));
+		check(near(pixel(44, 32), 0, 255, 0), "HW GL_LINE_STRIP seg 1 green", pixel(44, 32));
+
+		glClear(GL_COLOR_BUFFER_BIT);
+		glPointSize(8.0f);
+		glColor4f(0, 0, 1, 1);
+		glVertexPointer(2, GL_FLOAT, 0, pv);
+		glDrawArrays(GL_POINTS, 0, 2);
+		glDisableClientState(GL_VERTEX_ARRAY);
+		check(near(pixel(16, 32), 0, 0, 255), "HW GL_POINTS[0] blue", pixel(16, 32));
+		check(near(pixel(48, 32), 0, 0, 255), "HW GL_POINTS[1] blue", pixel(48, 32));
+		check(near(pixel(8, 8), 0, 0, 0), "HW point outside black", pixel(8, 8));
+	}
+
 	/* Destination alpha (EGL_ALPHA_SIZE = 8) */
 	{
 		EGLint aa[] = { EGL_RED_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_NONE };

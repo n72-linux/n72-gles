@@ -19,6 +19,8 @@
 
 #define HDR_STRIP	0x48000000u
 #define HDR_LIST	0x78020000u
+#define HDR_LINE_STRIP	0x68020000u
+#define HDR_POINTS	0xe8020000u
 #define VGP_ENABLES	0xb00e4000u
 #define FMT_XYZ		0x3u
 #define FMT_XYZC	0x503u
@@ -52,6 +54,9 @@
 #define TL_C_SHIN	0x0e		/* x = shininess */
 #define TL_C_K		0x0f		/* (0, 256/255, 0, 1) */
 #define TL_C_TEX1	0x10		/* 2 rows: stage 1 u, v */
+#define TL_C_CLIP0	0x12		/* user clip plane 0 (object space) */
+#define TL_C_MV_Z	0x13		/* modelview row 2 for fog distance */
+#define TL_C_FOG	0x14		/* fog parameters */
 #define TL_C_LIGHT	0x30		/* 4 per light: direction, half vector, diffuse, specular */
 #define TL_WIN		96		/* vertices per non-indexed quad window */
 
@@ -98,6 +103,8 @@ struct mbx_backend {
 	uint32_t last_isp, last_tsp, last_fmt, last_tex[6], last_hdr;
 	int last_ntex;
 	int have_state;
+	int fog_color_sent;
+	uint32_t last_fog_color;
 	struct be_state cur_state;	/* as set by the front end (re-applied after a mid-draw flush) */
 	uint32_t cur_isp, cur_tsp, cur_fmt, cur_tex[6];	/* its words (emitted lazily by mbx_draw / draw_tl) */
 	int cur_ntex;

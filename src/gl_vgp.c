@@ -263,15 +263,20 @@ int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 	const struct gl_array *ca = &c->va_color, *na = &c->va_normal;
 	int textured = (c->bstate.flags & BE_TEXTURE) != 0, textured1 = (c->bstate.flags & BE_TEXTURE1) != 0;
 	int lit = c->en_lighting;
+	int is_point = mode == GL_POINTS;
+	int is_line = mode == GL_LINES || mode == GL_LINE_STRIP || mode == GL_LINE_LOOP;
+	int is_tri = mode == GL_TRIANGLES || mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN;
+	const float *mv = c->mv[c->mv_sp];
 
 	if (!c->opt_vgp || !c->be->ops->draw_tl || !c->target)
 		return 0;
-	if (mode != GL_TRIANGLES && mode != GL_TRIANGLE_STRIP && mode != GL_TRIANGLE_FAN)
+	if (!is_tri && !is_line && !is_point)
 		CPU(R_PRIM);
-	if (c->en_fog)
+	if (is_point && (c->en_point_sprite || c->va_pointsize.enabled ||
+			 c->point_att[0] != 1.f || c->point_att[1] != 0.f || c->point_att[2] != 0.f))
+		CPU(R_PRIM);
+	if (c->en_fog && (mv[3] != 0.f || mv[7] != 0.f || mv[11] != 0.f || mv[15] != 1.f))
 		CPU(R_FOG);
-	if (c->en_clip[0])
-		CPU(R_CLIP_PLANE);
 	if (gl_scissor_clips(c) && !gl_hw_scissor(c))
 		CPU(R_SCISSOR);
 	if (c->shade_model != GL_SMOOTH && (lit || ca->enabled))
@@ -282,7 +287,7 @@ int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 	if (!gl_vp_scissor(c) && (c->vp_x > 0 || c->vp_y > 0 || c->vp_x + c->vp_w < (int)c->target->width ||
 				   c->vp_y + c->vp_h < (int)c->target->height))
 		CPU(R_VIEWPORT);
-	if (c->en_cull && c->cull_face == GL_FRONT_AND_BACK)
+	if (is_tri && c->en_cull && c->cull_face == GL_FRONT_AND_BACK)
 		return 1;	/* nothing to draw */
 
 	tl->flags = 0;
@@ -294,8 +299,44 @@ int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 	tl->vp[0] = c->vp_ox; tl->vp[1] = c->vp_sx; tl->vp[2] = c->vp_oy; tl->vp[3] = c->vp_sy;
 	tl->vp[4] = c->vp_oz; tl->vp[5] = c->vp_sz;
 	tl->mode = mode; tl->first = first; tl->count = count; tl->idx8 = idx8; tl->idx16 = idx16;
+	if (is_point)
+		tl->prim_size = clampf(c->point_size, c->point_size_min > 1.f ? c->point_size_min : 1.f,
+				       c->point_size_max);
+	else if (is_line)
+		tl->prim_size = c->line_width;
+	else
+		tl->prim_size = 0.f;
 
-	if (c->en_cull) {
+	if (c->en_clip[0]) {
+		int j;
+
+		for (j = 0; j < 4; j++)
+			tl->clip_plane0[j] = c->clip_plane[0][0] * mv[j * 4 + 0] +
+					     c->clip_plane[0][1] * mv[j * 4 + 1] +
+					     c->clip_plane[0][2] * mv[j * 4 + 2] +
+					     c->clip_plane[0][3] * mv[j * 4 + 3];
+		tl->flags |= BE_TL_CLIP0;
+	}
+	if (c->en_fog) {
+		tl->mv_z[0] = mv[2]; tl->mv_z[1] = mv[6]; tl->mv_z[2] = mv[10]; tl->mv_z[3] = mv[14];
+		if (c->fog_end != c->fog_start) {
+			float inv = 1.f / (c->fog_end - c->fog_start);
+
+			tl->fog_params[0] = c->fog_end * inv;
+			tl->fog_params[1] = -inv;
+		} else {
+			tl->fog_params[0] = 1.f;
+			tl->fog_params[1] = 0.f;
+		}
+		tl->fog_params[2] = c->fog_density * 1.4426950408889634f;
+		tl->fog_params[3] = c->fog_density * 1.2011224087864498f;
+		tl->fog_color = (pack_abgr(c->fog_color[0], c->fog_color[1], c->fog_color[2], 1.f) & 0x00ffffffu) |
+				0x80000000u;
+		tl->flags |= c->fog_mode == GL_LINEAR ? BE_TL_FOG_LINEAR :
+			     c->fog_mode == GL_EXP2 ? BE_TL_FOG_EXP2 : BE_TL_FOG_EXP;
+	}
+
+	if (is_tri && c->en_cull) {
 		/* as gl_update_bstate: GL front = CCW in GL window space = CW in a y-down target */
 		int y_up = c->target->y_up;
 		int front_is_cw = (c->front_face == GL_CCW) != y_up;
