@@ -1329,9 +1329,12 @@ int gl_tex_make_rt(struct gl_context *c, struct gl_texture *t)
 /* Read the current target (after finishing the frame) into 0xAABBGGRR rows, y up. */
 static int read_target(struct gl_context *c, int x, int y, int w, int h, uint32_t *out)
 {
-	struct be_target *t = c->target;
-	int i, j;
+	struct be_target *t;
+	int i, j, sx, sy, lw, lh;
 
+	gl_fbo_validate(c);
+	t = c->bound_read_fb ? (c->bound_read_fb->status == GL_FRAMEBUFFER_COMPLETE_OES ?
+				&c->bound_read_fb->target : NULL) : c->win_target;
 	if (!t || !t->cpu)
 		return -1;
 	if (c->frame_open) {
@@ -1340,20 +1343,50 @@ static int read_target(struct gl_context *c, int x, int y, int w, int h, uint32_
 	}
 	if (c->be->ops->target_cpu_read)
 		c->be->ops->target_cpu_read(c->be, t);
+	sx = target_sx(t);
+	sy = target_sy(t);
+	lw = (int)t->width / sx;
+	lh = (int)t->height / sy;
 	for (j = 0; j < h; j++) {
-		int ty = t->y_up ? y + j : (int)t->height - 1 - (y + j);
-		const uint32_t *row;
+		int ty = t->y_up ? y + j : lh - 1 - (y + j);
 
-		if (ty < 0 || ty >= (int)t->height) {
+		if (ty < 0 || ty >= lh) {
 			memset(out + (size_t)j * w, 0, (size_t)w * 4);
 			continue;
 		}
-		row = (const uint32_t *)((const uint8_t *)t->cpu + (size_t)ty * t->stride);
-		for (i = 0; i < w; i++) {
-			int tx = x + i;
-			uint32_t v = tx >= 0 && tx < (int)t->width ? row[tx] : 0;
+		if (sx == 1 && sy == 1) {
+			const uint32_t *row = (const uint32_t *)((const uint8_t *)t->cpu + (size_t)ty * t->stride);
 
-			out[(size_t)j * w + i] = (v & 0xff00ff00u) | (v & 0xff) << 16 | (v >> 16 & 0xff);
+			for (i = 0; i < w; i++) {
+				int tx = x + i;
+				uint32_t v = tx >= 0 && tx < lw ? row[tx] : 0;
+
+				out[(size_t)j * w + i] = (v & 0xff00ff00u) | (v & 0xff) << 16 | (v >> 16 & 0xff);
+			}
+		} else {
+			for (i = 0; i < w; i++) {
+				int tx = x + i, kx, ky;
+				uint32_t sr = 0, sg = 0, sb = 0, sa = 0, n = 0;
+
+				if (tx < 0 || tx >= lw) {
+					out[(size_t)j * w + i] = 0;
+					continue;
+				}
+				for (ky = 0; ky < sy; ky++) {
+					const uint32_t *row = (const uint32_t *)((const uint8_t *)t->cpu +
+							       (size_t)(ty * sy + ky) * t->stride);
+
+					for (kx = 0; kx < sx; kx++) {
+						uint32_t v = row[tx * sx + kx];
+
+						sb += v & 0xffu; sg += (v >> 8) & 0xffu;
+						sr += (v >> 16) & 0xffu; sa += (v >> 24) & 0xffu;
+						n++;
+					}
+				}
+				out[(size_t)j * w + i] = ((sa / n) << 24) | ((sb / n) << 16) |
+							 ((sg / n) << 8) | (sr / n);
+			}
 		}
 	}
 	return 0;

@@ -301,17 +301,17 @@ int main(void)
 		glDeleteTextures(1, &mt);
 	}
 
-	/* multitexturing + GL_COMBINE ADD & DOT3_RGB on hardware */
+	/* multitexturing + GL_COMBINE DOT3_RGBA + glDrawTexOES + 4x MSAA resolve on hardware */
 	{
-		GLuint t0, t1, dt;
-		static unsigned char a[8 * 8 * 4], b[8 * 8 * 4], nm[8 * 8 * 4];
+		GLuint t0, t1, fb_ms, crb_ms, fb_res, crb_res;
+		static unsigned char a[8 * 8 * 4], b[8 * 8 * 4];
 		static const GLfloat v[] = { 0, 0, 16, 0, 16, 16, 0, 16 };
 		static const GLfloat tc[] = { 0, 0, 1, 0, 1, 1, 0, 1 };
+		GLint crop[4] = { 0, 0, 8, 8 };
 
 		for (i = 0; i < 64; i++) {
 			a[i * 4 + 0] = 200; a[i * 4 + 1] = 80;  a[i * 4 + 2] = 40;  a[i * 4 + 3] = 255;
 			b[i * 4 + 0] = 20;  b[i * 4 + 1] = 100; b[i * 4 + 2] = 120; b[i * 4 + 3] = 255;
-			nm[i * 4 + 0] = 128; nm[i * 4 + 1] = 128; nm[i * 4 + 2] = 255; nm[i * 4 + 3] = 255;
 		}
 		glGenTextures(1, &t0);
 		glGenTextures(1, &t1);
@@ -320,6 +320,7 @@ int main(void)
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, a);
+		glTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_CROP_RECT_OES, crop);
 
 		glActiveTexture(GL_TEXTURE1);
 		glBindTexture(GL_TEXTURE_2D, t1);
@@ -356,9 +357,73 @@ int main(void)
 		glClientActiveTexture(GL_TEXTURE0);
 		glDisableClientState(GL_TEXTURE_COORD_ARRAY);
 		glDisableClientState(GL_VERTEX_ARRAY);
+
+		glActiveTexture(GL_TEXTURE0);
+		glDrawTexiOES(20, 0, 0, 16, 16);
+		check(near(pixel(28, 8), 200, 80, 40), "glDrawTexiOES matches tex0", pixel(28, 8));
+		glDisable(GL_TEXTURE_2D);
+
+		/* 4x MSAA FBO + HW bilinear resolve (solid + subpixel edge) + 2x MSAA */
+		glGenFramebuffersOES(1, &fb_ms);
+		glGenFramebuffersOES(1, &fb_res);
+		glGenRenderbuffersOES(1, &crb_ms);
+		glGenRenderbuffersOES(1, &crb_res);
+		glBindRenderbufferOES(GL_RENDERBUFFER_OES, crb_ms);
+		glRenderbufferStorageMultisampleAPPLE(GL_RENDERBUFFER_OES, 4, GL_RGBA8_OES, 16, 16);
+		glBindFramebufferOES(GL_FRAMEBUFFER_OES, fb_ms);
+		glFramebufferRenderbufferOES(GL_FRAMEBUFFER_OES, GL_COLOR_ATTACHMENT0_OES, GL_RENDERBUFFER_OES, crb_ms);
+		glBindRenderbufferOES(GL_RENDERBUFFER_OES, crb_res);
+		glRenderbufferStorageOES(GL_RENDERBUFFER_OES, GL_RGBA8_OES, 16, 16);
+		glBindFramebufferOES(GL_FRAMEBUFFER_OES, fb_res);
+		glFramebufferRenderbufferOES(GL_FRAMEBUFFER_OES, GL_COLOR_ATTACHMENT0_OES, GL_RENDERBUFFER_OES, crb_res);
+
+		glBindFramebufferOES(GL_FRAMEBUFFER_OES, fb_ms);
+		ortho(16, 16);
+		glClearColor(0, 0, 0, 1);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glColor4f(1, 0, 0, 1);
+		quad(0, 0, 8.5f, 16, 0);
+		glBindFramebufferOES(GL_READ_FRAMEBUFFER_APPLE, fb_ms);
+		glBindFramebufferOES(GL_DRAW_FRAMEBUFFER_APPLE, fb_res);
+		glResolveMultisampleFramebufferAPPLE();
+		glBindFramebufferOES(GL_FRAMEBUFFER_OES, fb_res);
+		{
+			unsigned ep = pixel(8, 8);
+			check(near(pixel(4, 8), 255, 0, 0), "HW 4x MSAA solid fill", pixel(4, 8));
+			check((ep & 0xff) > 90 && (ep & 0xff) < 170, "HW 4x MSAA subpixel edge AA (~128)", ep);
+		}
+
+		glBindRenderbufferOES(GL_RENDERBUFFER_OES, crb_ms);
+		glRenderbufferStorageMultisampleAPPLE(GL_RENDERBUFFER_OES, 2, GL_RGBA8_OES, 16, 16);
+		glBindFramebufferOES(GL_FRAMEBUFFER_OES, fb_ms);
+		glFramebufferRenderbufferOES(GL_FRAMEBUFFER_OES, GL_COLOR_ATTACHMENT0_OES, GL_RENDERBUFFER_OES, crb_ms);
+		ortho(16, 16);
+		glClearColor(0, 1, 0, 1);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glBindFramebufferOES(GL_READ_FRAMEBUFFER_APPLE, fb_ms);
+		glBindFramebufferOES(GL_DRAW_FRAMEBUFFER_APPLE, fb_res);
+		glResolveMultisampleFramebufferAPPLE();
+		glBindFramebufferOES(GL_FRAMEBUFFER_OES, fb_res);
+		check(near(pixel(8, 8), 0, 255, 0), "HW 2x MSAA resolve", pixel(8, 8));
+
+		glBindFramebufferOES(GL_FRAMEBUFFER_OES, 0);
+		ortho(W, H);
+		glDeleteFramebuffersOES(1, &fb_ms);
+		glDeleteFramebuffersOES(1, &fb_res);
+		glDeleteRenderbuffersOES(1, &crb_ms);
+		glDeleteRenderbuffersOES(1, &crb_res);
 		glDeleteTextures(1, &t0);
 		glDeleteTextures(1, &t1);
+	}
 
+	/* DOT3_RGB combine on hardware */
+	{
+		GLuint dt;
+		unsigned char nm[8 * 8 * 4];
+
+		for (i = 0; i < 64; i++) {
+			nm[i * 4 + 0] = 128; nm[i * 4 + 1] = 128; nm[i * 4 + 2] = 255; nm[i * 4 + 3] = 255;
+		}
 		glGenTextures(1, &dt);
 		glActiveTexture(GL_TEXTURE0);
 		glBindTexture(GL_TEXTURE_2D, dt);
@@ -374,10 +439,11 @@ int main(void)
 		glTexEnvi(GL_TEXTURE_ENV, GL_SRC1_RGB, GL_PRIMARY_COLOR);
 		glColor4f(0.5f, 0.5f, 1.0f, 1.0f);
 		{
-			static const GLfloat dv[] = { 0, 0, 32, 0, 32, 32, 0, 32 };
+			static const GLfloat v[] = { 0, 0, 32, 0, 32, 32, 0, 32 };
+			static const GLfloat tc[] = { 0, 0, 1, 0, 1, 1, 0, 1 };
 			glEnableClientState(GL_VERTEX_ARRAY);
 			glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-			glVertexPointer(2, GL_FLOAT, 0, dv);
+			glVertexPointer(2, GL_FLOAT, 0, v);
 			glTexCoordPointer(2, GL_FLOAT, 0, tc);
 			glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
 			check(near(pixel(16, 16), 255, 255, 255), "HW DOT3_RGB (0,0,1) dot (0,0,1) -> ~255", pixel(16, 16));
@@ -555,32 +621,6 @@ int main(void)
 			check(0, "EGL_ALPHA_SIZE=8 config/context", 0);
 		}
 		ortho(W, H);
-	}
-
-	/* glDrawTexiOES */
-	{
-		GLuint t0;
-		static unsigned char a[8 * 8 * 4];
-		GLint crop[4] = { 0, 0, 8, 8 };
-
-		for (i = 0; i < 64; i++) {
-			a[i * 4 + 0] = 200; a[i * 4 + 1] = 80; a[i * 4 + 2] = 40; a[i * 4 + 3] = 255;
-		}
-		glGenTextures(1, &t0);
-		glActiveTexture(GL_TEXTURE0);
-		glBindTexture(GL_TEXTURE_2D, t0);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, a);
-		glTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_CROP_RECT_OES, crop);
-		glClearColor(0, 0, 0, 1);
-		glClear(GL_COLOR_BUFFER_BIT);
-		glEnable(GL_TEXTURE_2D);
-		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
-		glDrawTexiOES(20, 0, 0, 16, 16);
-		check(near(pixel(28, 8), 200, 80, 40), "glDrawTexiOES matches tex0", pixel(28, 8));
-		glDisable(GL_TEXTURE_2D);
-		glDeleteTextures(1, &t0);
 	}
 
 	/* Paletted texture GL_PALETTE4_RGBA8_OES */

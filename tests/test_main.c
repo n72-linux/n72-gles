@@ -4311,6 +4311,120 @@ static void test_multitex_combine(void)
 	unsetenv("N72_HOST_MBX");
 }
 
+static void test_msaa(void)
+{
+	GLuint fb_ms, crb_ms, fb_res, crb_res;
+	GLint s = -1, ms = -1;
+	EGLint attr[] = { EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RED_SIZE, 8, EGL_SAMPLES, 4, EGL_NONE };
+	EGLint pbat[] = { EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE };
+	EGLConfig cfg;
+	EGLContext c;
+	EGLSurface surf_ms;
+	EGLint nc = 0;
+	uint8_t px[4];
+
+	printf("hardware MSAA (APPLE_framebuffer_multisample & EGL_SAMPLES)\n");
+	setup(0);
+	glGetIntegerv(GL_MAX_SAMPLES_APPLE, &ms);
+	CHECK(ms == 4, "GL_MAX_SAMPLES_APPLE == 4 (got %d)", ms);
+	glGenFramebuffersOES(1, &fb_ms);
+	glGenFramebuffersOES(1, &fb_res);
+	glGenRenderbuffersOES(1, &crb_ms);
+	glGenRenderbuffersOES(1, &crb_res);
+
+	glBindRenderbufferOES(GL_RENDERBUFFER_OES, crb_ms);
+	glRenderbufferStorageMultisampleAPPLE(GL_RENDERBUFFER_OES, 4, GL_RGBA8_OES, 16, 16);
+	glGetRenderbufferParameterivOES(GL_RENDERBUFFER_OES, GL_RENDERBUFFER_SAMPLES_APPLE, &s);
+	CHECK(s == 4, "renderbuffer samples == 4 (got %d)", s);
+	glBindFramebufferOES(GL_FRAMEBUFFER_OES, fb_ms);
+	glFramebufferRenderbufferOES(GL_FRAMEBUFFER_OES, GL_COLOR_ATTACHMENT0_OES, GL_RENDERBUFFER_OES, crb_ms);
+	CHECK(glCheckFramebufferStatusOES(GL_FRAMEBUFFER_OES) == GL_FRAMEBUFFER_COMPLETE_OES, "4x MSAA FBO complete");
+
+	glViewport(0, 0, 16, 16);
+	glMatrixMode(GL_PROJECTION);
+	glLoadIdentity();
+	glOrthof(0, 16, 0, 16, -1, 1);
+	glMatrixMode(GL_MODELVIEW);
+	glLoadIdentity();
+	glClearColor(0, 0, 0, 1);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glColor4f(1, 0, 0, 1);
+	/* 0.5-px tall bar covering bottom half of row y=8: 2 of 4 subpixels covered -> ~128 red */
+	draw_quad(0.f, 8.f, 16.f, 8.5f, 0);
+
+	glBindRenderbufferOES(GL_RENDERBUFFER_OES, crb_res);
+	glRenderbufferStorageOES(GL_RENDERBUFFER_OES, GL_RGBA8_OES, 16, 16);
+	glBindFramebufferOES(GL_FRAMEBUFFER_OES, fb_res);
+	glFramebufferRenderbufferOES(GL_FRAMEBUFFER_OES, GL_COLOR_ATTACHMENT0_OES, GL_RENDERBUFFER_OES, crb_res);
+	glBindFramebufferOES(GL_READ_FRAMEBUFFER_APPLE, fb_ms);
+	glBindFramebufferOES(GL_DRAW_FRAMEBUFFER_APPLE, fb_res);
+	glResolveMultisampleFramebufferAPPLE();
+	glBindFramebufferOES(GL_FRAMEBUFFER_OES, fb_res);
+	glReadPixels(8, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+	CHECK(px[0] > 90 && px[0] < 170, "resolved subpixel edge is anti-aliased (~128, got %d)", px[0]);
+
+	glBindFramebufferOES(GL_FRAMEBUFFER_OES, 0);
+	glDeleteFramebuffersOES(1, &fb_ms);
+	glDeleteFramebuffersOES(1, &fb_res);
+	glDeleteRenderbuffersOES(1, &crb_ms);
+	glDeleteRenderbuffersOES(1, &crb_res);
+
+	CHECK(eglChooseConfig(dpy, attr, &cfg, 1, &nc) && nc >= 1, "EGL_SAMPLES=4 config found");
+	surf_ms = eglCreatePbufferSurface(dpy, cfg, pbat);
+	c = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, NULL);
+	eglMakeCurrent(dpy, surf_ms, surf_ms, c);
+	glGetIntegerv(GL_SAMPLES, &s);
+	CHECK(s == 4, "MSAA surface reports GL_SAMPLES == 4 (got %d)", s);
+	glClearColor(0, 1, 0, 1);
+	glClear(GL_COLOR_BUFFER_BIT);
+	eglSwapBuffers(dpy, surf_ms);
+	eglMakeCurrent(dpy, surf, surf, ctx);
+	eglDestroySurface(dpy, surf_ms);
+	eglDestroyContext(dpy, c);
+	teardown();
+}
+
+static void test_egl_preserved(void)
+{
+	EGLint attr[] = { EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RED_SIZE, 8, EGL_NONE }, n = 0;
+	struct n72_native_window nw = { .width = (uint32_t)W, .height = (uint32_t)H };
+	EGLConfig cfg;
+	EGLSurface win;
+	EGLContext c;
+	EGLint st = 0, sb = 0;
+
+	printf("EGL_BUFFER_PRESERVED\n");
+	setup(0);
+	eglChooseConfig(dpy, attr, &cfg, 1, &n);
+	eglGetConfigAttrib(dpy, cfg, EGL_SURFACE_TYPE, &st);
+	CHECK((st & EGL_SWAP_BEHAVIOR_PRESERVED_BIT) != 0, "EGL_SURFACE_TYPE includes EGL_SWAP_BEHAVIOR_PRESERVED_BIT");
+	win = eglCreateWindowSurface(dpy, cfg, &nw, NULL);
+	c = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, NULL);
+	eglMakeCurrent(dpy, win, win, c);
+	eglQuerySurface(dpy, win, EGL_SWAP_BEHAVIOR, &sb);
+	CHECK(sb == EGL_BUFFER_DESTROYED, "default EGL_SWAP_BEHAVIOR is EGL_BUFFER_DESTROYED");
+	CHECK(eglSurfaceAttrib(dpy, win, EGL_SWAP_BEHAVIOR, EGL_BUFFER_PRESERVED), "eglSurfaceAttrib EGL_BUFFER_PRESERVED ok");
+	eglQuerySurface(dpy, win, EGL_SWAP_BEHAVIOR, &sb);
+	CHECK(sb == EGL_BUFFER_PRESERVED, "EGL_SWAP_BEHAVIOR now EGL_BUFFER_PRESERVED");
+
+	ortho_pixels();
+	glClearColor(0, 0, 0, 1);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glColor4f(1, 0, 0, 1);
+	draw_quad(0, 0, W / 2.f, (float)H, 0);
+	eglSwapBuffers(dpy, win);
+
+	glColor4f(0, 1, 0, 1);
+	draw_quad(W / 2.f, 0, (float)W, (float)H, 0);
+	CHECK(near_rgb(pixel(8, 8), 255, 0, 0, 1), "left half preserved across swap (%08x)", pixel(8, 8));
+	CHECK(near_rgb(pixel(W - 8, 8), 0, 255, 0, 1), "right half drawn on new backbuffer (%08x)", pixel(W - 8, 8));
+
+	eglMakeCurrent(dpy, surf, surf, ctx);
+	eglDestroySurface(dpy, win);
+	eglDestroyContext(dpy, c);
+	teardown();
+}
+
 int main(void)
 {
 	test_pixmap();
@@ -4386,6 +4500,8 @@ int main(void)
 	test_draw_tex();
 	test_two_sided_lighting();
 	test_multitex_combine();
+	test_msaa();
+	test_egl_preserved();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures != 0;
 }

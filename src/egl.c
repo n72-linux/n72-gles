@@ -25,22 +25,31 @@
 #define N72_EGL_MAGIC_SURF	0x4e377073
 
 struct egl_config {
-	EGLint id, depth_size, alpha_size, visual;
+	EGLint id, depth_size, alpha_size, samples, visual;
 };
 
 #define FOURCC_XR24	0x34325258
 #define FOURCC_AR24	0x34325241
-#define NCONFIGS	4
+#define NCONFIGS	12
 
 /*
  * ARGB8888 configs expose EGL_ALPHA_SIZE = 8 (destination alpha in the
  * 32-bit colour buffer); XRGB8888 configs report EGL_ALPHA_SIZE = 0.
+ * Configs 5..12 provide 2x and 4x hardware supersampled MSAA.
  */
 static const struct egl_config configs[NCONFIGS] = {
-	{ 1, 24, 0, FOURCC_XR24 },	/* XRGB8888 + depth */
-	{ 2,  0, 0, FOURCC_XR24 },	/* XRGB8888 */
-	{ 3, 24, 8, FOURCC_AR24 },	/* ARGB8888 + depth */
-	{ 4,  0, 8, FOURCC_AR24 },	/* ARGB8888 */
+	{  1, 24, 0, 0, FOURCC_XR24 },	/* XRGB8888 + depth */
+	{  2,  0, 0, 0, FOURCC_XR24 },	/* XRGB8888 */
+	{  3, 24, 8, 0, FOURCC_AR24 },	/* ARGB8888 + depth */
+	{  4,  0, 8, 0, FOURCC_AR24 },	/* ARGB8888 */
+	{  5, 24, 0, 2, FOURCC_XR24 },	/* XRGB8888 + depth + 2x MSAA */
+	{  6,  0, 0, 2, FOURCC_XR24 },	/* XRGB8888 + 2x MSAA */
+	{  7, 24, 8, 2, FOURCC_AR24 },	/* ARGB8888 + depth + 2x MSAA */
+	{  8,  0, 8, 2, FOURCC_AR24 },	/* ARGB8888 + 2x MSAA */
+	{  9, 24, 0, 4, FOURCC_XR24 },	/* XRGB8888 + depth + 4x MSAA */
+	{ 10,  0, 0, 4, FOURCC_XR24 },	/* XRGB8888 + 4x MSAA */
+	{ 11, 24, 8, 4, FOURCC_AR24 },	/* ARGB8888 + depth + 4x MSAA */
+	{ 12,  0, 8, 4, FOURCC_AR24 },	/* ARGB8888 + 4x MSAA */
 };
 
 struct egl_display {
@@ -59,11 +68,15 @@ struct egl_surface {
 	int is_window;
 	int is_pixmap;			/* external target: nothing of the target is ours */
 	uint32_t width, height;
-	struct be_target target;	/* what the context renders into (window: the acquired buffer) */
+	struct be_target target;	/* display / single-sample target */
+	struct be_target msaa_target;	/* 2x/4x supersample backing target when cfg->samples > 0 */
 	struct present present;
 	int cur_buf;
 	int need_buffer;		/* swapped; the next frame's buffer is taken when it begins (late_acquire) */
 	int swap_interval;
+	int swap_behavior;		/* EGL_BUFFER_DESTROYED or EGL_BUFFER_PRESERVED */
+	int have_preserved;
+	struct be_target preserved_buf;
 	int bound;
 	struct egl_context *ctx;	/* current context drawing to it */
 };
@@ -284,12 +297,15 @@ static EGLint config_attr(const struct egl_config *c, EGLint attr, EGLint *v)
 	case EGL_CONFIG_ID: *v = c->id; break;
 	case EGL_CONFIG_CAVEAT: *v = EGL_NONE; break;
 	case EGL_COLOR_BUFFER_TYPE: *v = EGL_RGB_BUFFER; break;
-	case EGL_SURFACE_TYPE: *v = EGL_WINDOW_BIT | EGL_PBUFFER_BIT | EGL_PIXMAP_BIT; break;
+	case EGL_SURFACE_TYPE:
+		*v = EGL_WINDOW_BIT | EGL_PBUFFER_BIT | EGL_PIXMAP_BIT | EGL_SWAP_BEHAVIOR_PRESERVED_BIT;
+		break;
 	case EGL_RENDERABLE_TYPE: case EGL_CONFORMANT: *v = EGL_OPENGL_ES_BIT; break;
 	case EGL_NATIVE_RENDERABLE: *v = EGL_TRUE; break;
 	case EGL_NATIVE_VISUAL_ID: *v = c->visual; break;
 	case EGL_NATIVE_VISUAL_TYPE: *v = EGL_NONE; break;
-	case EGL_SAMPLES: case EGL_SAMPLE_BUFFERS: *v = 0; break;
+	case EGL_SAMPLES: *v = c->samples; break;
+	case EGL_SAMPLE_BUFFERS: *v = c->samples > 0 ? 1 : 0; break;
 	case EGL_LEVEL: *v = 0; break;
 	case EGL_MAX_PBUFFER_WIDTH: case EGL_MAX_PBUFFER_HEIGHT: *v = 1024; break;
 	case EGL_MAX_PBUFFER_PIXELS: *v = 1024 * 1024; break;
@@ -337,8 +353,8 @@ EGLAPI EGLBoolean EGLAPIENTRY eglChooseConfig(EGLDisplay d, const EGLint *attrib
 {
 	EGLint want_depth = 0, want_stencil = 0, want_alpha = 0, want_id = 0, surf = EGL_WINDOW_BIT;
 	EGLint want_r = 0, want_g = 0, want_b = 0, want_buf = 0;
-	EGLint rtype = EGL_OPENGL_ES_BIT, samples = 0, want_visual = EGL_DONT_CARE, i, n = 0;
-	int order[NCONFIGS] = { 1, 3, 0, 2 };	/* smaller depth first (EGL sort rule) */
+	EGLint rtype = EGL_OPENGL_ES_BIT, want_samples = 0, want_sb = 0, want_visual = EGL_DONT_CARE, i, n = 0;
+	int order[NCONFIGS] = { 1, 3, 0, 2, 5, 7, 4, 6, 9, 11, 8, 10 };	/* 0x first, smaller depth first (EGL sort rule) */
 
 	if (!dpy_of(d, 1))
 		return EGL_FALSE;
@@ -355,7 +371,8 @@ EGLAPI EGLBoolean EGLAPIENTRY eglChooseConfig(EGLDisplay d, const EGLint *attrib
 		case EGL_NATIVE_VISUAL_ID: want_visual = v; break;
 		case EGL_SURFACE_TYPE: surf = v; break;
 		case EGL_RENDERABLE_TYPE: rtype = v; break;
-		case EGL_SAMPLES: case EGL_SAMPLE_BUFFERS: samples = v; break;
+		case EGL_SAMPLES: want_samples = v; break;
+		case EGL_SAMPLE_BUFFERS: want_sb = v; break;
 		case EGL_RED_SIZE: want_r = v; break;
 		case EGL_GREEN_SIZE: want_g = v; break;
 		case EGL_BLUE_SIZE: want_b = v; break;
@@ -375,8 +392,9 @@ EGLAPI EGLBoolean EGLAPIENTRY eglChooseConfig(EGLDisplay d, const EGLint *attrib
 			return fail(EGL_BAD_ATTRIBUTE);
 	}
 	if (want_r > 8 || want_g > 8 || want_b > 8 || want_buf > 32 ||
-	    want_stencil > 0 || want_alpha > 8 || samples > 0 || (rtype & ~EGL_OPENGL_ES_BIT) ||
-	    (surf & ~(EGL_WINDOW_BIT | EGL_PBUFFER_BIT | EGL_PIXMAP_BIT))) {
+	    want_stencil > 0 || want_alpha > 8 || want_sb > 1 || want_samples > 4 ||
+	    (rtype & ~EGL_OPENGL_ES_BIT) ||
+	    (surf & ~(EGL_WINDOW_BIT | EGL_PBUFFER_BIT | EGL_PIXMAP_BIT | EGL_SWAP_BEHAVIOR_PRESERVED_BIT))) {
 		*num = 0;
 		return EGL_TRUE;
 	}
@@ -388,6 +406,10 @@ EGLAPI EGLBoolean EGLAPIENTRY eglChooseConfig(EGLDisplay d, const EGLint *attrib
 		if (want_alpha > 0 && configs[k].alpha_size < want_alpha)
 			continue;
 		if (want_buf > 0 && 24 + configs[k].alpha_size < want_buf)
+			continue;
+		if (want_sb > 0 && configs[k].samples == 0)
+			continue;
+		if (want_samples > 0 && configs[k].samples < want_samples)
 			continue;
 		if (want_id && configs[k].id != want_id)
 			continue;
@@ -413,7 +435,54 @@ static struct egl_surface *surface_new(struct egl_display *dp, const struct egl_
 	s->dpy = dp;
 	s->cfg = cfg;
 	s->swap_interval = 1;
+	s->swap_behavior = EGL_BUFFER_DESTROYED;
 	return s;
+}
+
+static void surface_copy_preserved(const struct be_target *src, struct be_target *dst)
+{
+	uint32_t j, rowbytes;
+
+	if (!src->cpu || !dst->cpu)
+		return;
+	rowbytes = dst->width * 4u;
+	if (src->stride == dst->stride && src->stride == rowbytes) {
+		memcpy(dst->cpu, src->cpu, (size_t)rowbytes * dst->height);
+	} else {
+		for (j = 0; j < dst->height; j++)
+			memcpy((uint8_t *)dst->cpu + (size_t)j * dst->stride,
+			       (const uint8_t *)src->cpu + (size_t)j * src->stride, rowbytes);
+	}
+	dst->undefined = 0;
+}
+
+static int surface_msaa_alloc(struct egl_display *dp, struct egl_surface *s)
+{
+	int sx, sy;
+
+	if (s->cfg->samples <= 0 || !s->width || !s->height)
+		return 0;
+	sx = 2;
+	sy = s->cfg->samples >= 3 ? 2 : 1;
+	if (egl_plat_target_alloc(&dp->plat, &s->msaa_target, s->width * (uint32_t)sx, s->height * (uint32_t)sy))
+		return -1;
+	s->msaa_target.samples = s->cfg->samples;
+	s->msaa_target.scale_x = sx;
+	s->msaa_target.scale_y = sy;
+	s->msaa_target.no_alpha = s->cfg->alpha_size == 0;
+	s->msaa_target.undefined = 1;
+	if (s->cfg->depth_size && egl_plat_depth_alloc(&dp->plat, &s->msaa_target)) {
+		egl_plat_target_free(&dp->plat, &s->msaa_target);
+		return -1;
+	}
+	return 0;
+}
+
+static struct be_target *surface_active_target(struct egl_surface *s)
+{
+	if (s->cfg->samples > 0 && s->msaa_target.cpu)
+		return &s->msaa_target;
+	return s->target.cpu ? &s->target : NULL;
 }
 
 static void surface_set_buffer(struct egl_surface *s, int idx)
@@ -430,7 +499,12 @@ static void surface_set_buffer(struct egl_surface *s, int idx)
 	 * buffer holds an older frame nobody may rely on, so its first scene
 	 * skips the background load.
 	 */
-	s->target.undefined = 1;
+	if (s->have_preserved) {
+		surface_copy_preserved(&s->preserved_buf, &s->target);
+		s->have_preserved = 0;
+	} else {
+		s->target.undefined = 1;
+	}
 }
 
 /*
@@ -497,7 +571,7 @@ static EGLSurface gbm_window_surface(struct egl_display *dp, const struct egl_co
 	surface_set_buffer(s, s->present.ops->acquire(&s->present));	/* all three are free: cannot fail */
 	if (s->present.ops->late_acquire)
 		s->target.prepare = surface_prepare;
-	if (cfg->depth_size && egl_plat_depth_alloc(&dp->plat, &s->target)) {
+	if (cfg->samples > 0 ? surface_msaa_alloc(dp, s) : (cfg->depth_size && egl_plat_depth_alloc(&dp->plat, &s->target))) {
 		s->present.ops->destroy(&s->present);
 		free(s);
 		egl_error = EGL_BAD_ALLOC;
@@ -561,7 +635,7 @@ EGLAPI EGLSurface EGLAPIENTRY eglCreateWindowSurface(EGLDisplay d, EGLConfig con
 	s->target.height = h;
 	s->target.no_alpha = cfg->alpha_size == 0;
 	surface_set_buffer(s, s->present.ops->acquire(&s->present));
-	if (cfg->depth_size && egl_plat_depth_alloc(&dp->plat, &s->target)) {
+	if (cfg->samples > 0 ? surface_msaa_alloc(dp, s) : (cfg->depth_size && egl_plat_depth_alloc(&dp->plat, &s->target))) {
 		s->present.ops->destroy(&s->present);
 		goto fail;
 	}
@@ -612,7 +686,7 @@ EGLAPI EGLSurface EGLAPIENTRY eglCreatePbufferSurface(EGLDisplay d, EGLConfig co
 			return EGL_NO_SURFACE;
 		}
 		s->target.no_alpha = cfg->alpha_size == 0;
-		if (cfg->depth_size && egl_plat_depth_alloc(&dp->plat, &s->target)) {
+		if (cfg->samples > 0 ? surface_msaa_alloc(dp, s) : (cfg->depth_size && egl_plat_depth_alloc(&dp->plat, &s->target))) {
 			egl_plat_target_free(&dp->plat, &s->target);
 			free(s);
 			egl_error = EGL_BAD_ALLOC;
@@ -732,6 +806,10 @@ EGLAPI EGLBoolean EGLAPIENTRY eglDestroySurface(EGLDisplay d, EGLSurface surface
 		if (cur_ctx == s->ctx)
 			eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 	}
+	if (s->msaa_target.depth_cpu)
+		egl_plat_depth_free(&dp->plat, &s->msaa_target);
+	if (s->msaa_target.cpu)
+		egl_plat_target_free(&dp->plat, &s->msaa_target);
 	if (s->is_window) {
 		s->present.ops->finish(&s->present);
 		s->present.ops->destroy(&s->present);
@@ -760,7 +838,7 @@ EGLAPI EGLBoolean EGLAPIENTRY eglQuerySurface(EGLDisplay d, EGLSurface surface, 
 	case EGL_TEXTURE_TARGET: *v = EGL_NO_TEXTURE; break;
 	case EGL_MIPMAP_TEXTURE: case EGL_MIPMAP_LEVEL: *v = 0; break;
 	case EGL_RENDER_BUFFER: *v = s->is_window ? EGL_BACK_BUFFER : EGL_SINGLE_BUFFER; break;
-	case EGL_SWAP_BEHAVIOR: *v = EGL_BUFFER_DESTROYED; break;
+	case EGL_SWAP_BEHAVIOR: *v = s->swap_behavior; break;
 	case EGL_MULTISAMPLE_RESOLVE: *v = EGL_MULTISAMPLE_RESOLVE_DEFAULT; break;
 	case EGL_HORIZONTAL_RESOLUTION: case EGL_VERTICAL_RESOLUTION: *v = EGL_UNKNOWN; break;
 	case EGL_PIXEL_ASPECT_RATIO: *v = EGL_DISPLAY_SCALING; break;
@@ -771,12 +849,21 @@ EGLAPI EGLBoolean EGLAPIENTRY eglQuerySurface(EGLDisplay d, EGLSurface surface, 
 	return EGL_TRUE;
 }
 
-EGLAPI EGLBoolean EGLAPIENTRY eglSurfaceAttrib(EGLDisplay d, EGLSurface s, EGLint a, EGLint v)
+EGLAPI EGLBoolean EGLAPIENTRY eglSurfaceAttrib(EGLDisplay d, EGLSurface surface, EGLint a, EGLint v)
 {
-	(void)a; (void)v;
-	if (!dpy_of(d, 1) || !surf_of(s))
+	struct egl_surface *s;
+
+	if (!dpy_of(d, 1) || !(s = surf_of(surface)))
 		return EGL_FALSE;
-	return EGL_TRUE;
+	if (a == EGL_SWAP_BEHAVIOR) {
+		if (v != EGL_BUFFER_PRESERVED && v != EGL_BUFFER_DESTROYED)
+			return fail(EGL_BAD_PARAMETER);
+		s->swap_behavior = v;
+		return EGL_TRUE;
+	}
+	if (a == EGL_MULTISAMPLE_RESOLVE || a == EGL_MIPMAP_LEVEL)
+		return EGL_TRUE;
+	return fail(EGL_BAD_ATTRIBUTE);
 }
 
 EGLAPI EGLBoolean EGLAPIENTRY eglBindTexImage(EGLDisplay d, EGLSurface s, EGLint b)
@@ -955,7 +1042,7 @@ EGLAPI EGLBoolean EGLAPIENTRY eglMakeCurrent(EGLDisplay d, EGLSurface draw, EGLS
 	if (c) {
 		c->draw = s;
 		s->ctx = c;
-		gl_set_window_target(&c->gl, s->target.cpu ? &s->target : NULL);
+		gl_set_window_target(&c->gl, surface_active_target(s));
 		gl_set_cur(&c->gl);
 		if (!c->ever_current) {
 			c->ever_current = 1;
@@ -1022,14 +1109,25 @@ EGLAPI EGLBoolean EGLAPIENTRY eglSwapBuffers(EGLDisplay d, EGLSurface surface)
 		return fail(EGL_BAD_SURFACE);
 	gl_end_frame(&s->ctx->gl, 0);
 	if (s->is_window) {
+		int preserved = s->swap_behavior == EGL_BUFFER_PRESERVED;
+
+		/* swapped again without drawing: a (stale) buffer is presented all the same, as Mesa does */
+		if (s->need_buffer && surface_prepare(&s->target))
+			return fail(EGL_BAD_ALLOC);	/* the client holds every buffer */
+		if (s->cfg->samples > 0 && s->msaa_target.cpu && s->ctx->gl.be && s->ctx->gl.be->ops->resolve_msaa) {
+			s->ctx->gl.be->ops->resolve_msaa(s->ctx->gl.be, &s->msaa_target, &s->target);
+			s->msaa_target.undefined = preserved ? 0 : 1;
+		}
 		/* the display must not scan out a frame still rendering (a fenced one waits in the kernel) */
 		if (s->ctx->gl.be && s->ctx->gl.be->ops->sync_scanout)
 			s->ctx->gl.be->ops->sync_scanout(s->ctx->gl.be, s->target.gpu);
 		else
 			gl_gpu_sync(&s->ctx->gl);
-		/* swapped again without drawing: a (stale) buffer is presented all the same, as Mesa does */
-		if (s->need_buffer && surface_prepare(&s->target))
-			return fail(EGL_BAD_ALLOC);	/* the client holds every buffer */
+		if (preserved && s->cfg->samples == 0) {
+			gl_gpu_sync(&s->ctx->gl);
+			s->preserved_buf = s->target;
+			s->have_preserved = 1;
+		}
 		s->present.ops->present(&s->present, s->cur_buf, s->swap_interval);
 		if (s->present.ops->late_acquire) {
 			s->need_buffer = 1;	/* taken when the next frame begins (surface_prepare) */
@@ -1037,6 +1135,9 @@ EGLAPI EGLBoolean EGLAPIENTRY eglSwapBuffers(EGLDisplay d, EGLSurface surface)
 			surface_set_buffer(s, s->present.ops->acquire(&s->present));
 			gl_window_gen += 2;	/* window-backed renderbuffers follow the new buffer */
 		}
+	} else if (s->cfg->samples > 0 && s->msaa_target.cpu && s->ctx->gl.be && s->ctx->gl.be->ops->resolve_msaa) {
+		s->ctx->gl.be->ops->resolve_msaa(s->ctx->gl.be, &s->msaa_target, &s->target);
+		s->msaa_target.undefined = (s->swap_behavior != EGL_BUFFER_PRESERVED);
 	}
 	return EGL_TRUE;
 }
@@ -1089,6 +1190,7 @@ EGLAPI __eglMustCastToProperFunctionPointerType EGLAPIENTRY eglGetProcAddress(co
 		FN(glGenRenderbuffersOES), FN(glDeleteRenderbuffersOES), FN(glBindRenderbufferOES),
 		FN(glIsRenderbufferOES), FN(glRenderbufferStorageOES), FN(glGetRenderbufferParameterivOES),
 		FN(glGenerateMipmapOES), FN(glDiscardFramebufferEXT), FN(glRenderbufferWindowBackedN72),
+		FN(glRenderbufferStorageMultisampleAPPLE), FN(glResolveMultisampleFramebufferAPPLE),
 		FN(glDrawTexsOES), FN(glDrawTexiOES), FN(glDrawTexxOES), FN(glDrawTexfOES),
 		FN(glDrawTexsvOES), FN(glDrawTexivOES), FN(glDrawTexxvOES), FN(glDrawTexfvOES),
 #undef FN

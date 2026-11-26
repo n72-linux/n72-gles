@@ -178,16 +178,17 @@ void gl_context_destroy(struct gl_context *c)
 /* window transform: GL window y up -> target y down (y up for framebuffer objects) */
 void gl_viewport_update(struct gl_context *c)
 {
-	float H = c->target ? (float)c->target->height : (float)c->vp_h;
+	int sx = target_sx(c->target), sy = target_sy(c->target);
+	float H = c->target ? (float)c->target->height : (float)(c->vp_h * sy);
 
-	c->vp_sx = c->vp_w * 0.5f;
-	c->vp_ox = c->vp_x + c->vp_w * 0.5f;
+	c->vp_sx = c->vp_w * sx * 0.5f;
+	c->vp_ox = c->vp_x * sx + c->vp_w * sx * 0.5f;
 	if (c->target && c->target->y_up) {
-		c->vp_sy = c->vp_h * 0.5f;
-		c->vp_oy = c->vp_y + c->vp_h * 0.5f;
+		c->vp_sy = c->vp_h * sy * 0.5f;
+		c->vp_oy = c->vp_y * sy + c->vp_h * sy * 0.5f;
 	} else {
-		c->vp_sy = -c->vp_h * 0.5f;
-		c->vp_oy = H - (c->vp_y + c->vp_h * 0.5f);
+		c->vp_sy = -c->vp_h * sy * 0.5f;
+		c->vp_oy = H - (c->vp_y * sy + c->vp_h * sy * 0.5f);
 	}
 	c->vp_sz = (c->depth_far - c->depth_near) * 0.5f;
 	c->vp_oz = (c->depth_far + c->depth_near) * 0.5f;
@@ -406,13 +407,14 @@ void gl_update_bstate(struct gl_context *c)
 	}
 	if (c->target && c->be) {
 		/* where draws can land (be->ext_w/h): the viewport, and the scissor box inside it */
+		int sx = target_sx(c->target), sy = target_sy(c->target);
 		int tw = (int)c->target->width, th = (int)c->target->height;
-		int x1 = c->vp_x + c->vp_w, gy0 = c->vp_y, gy1 = c->vp_y + c->vp_h, y1;
+		int x1 = (c->vp_x + c->vp_w) * sx, gy0 = c->vp_y * sy, gy1 = (c->vp_y + c->vp_h) * sy, y1;
 
 		if (c->en_scissor) {
-			if (c->sc_x + c->sc_w < x1) x1 = c->sc_x + c->sc_w;
-			if (c->sc_y > gy0) gy0 = c->sc_y;
-			if (c->sc_y + c->sc_h < gy1) gy1 = c->sc_y + c->sc_h;
+			if ((c->sc_x + c->sc_w) * sx < x1) x1 = (c->sc_x + c->sc_w) * sx;
+			if (c->sc_y * sy > gy0) gy0 = c->sc_y * sy;
+			if ((c->sc_y + c->sc_h) * sy < gy1) gy1 = (c->sc_y + c->sc_h) * sy;
 		}
 		uint32_t ew, eh;
 
@@ -438,20 +440,21 @@ void gl_update_bstate(struct gl_context *c)
 		 * cannot use small frames it stays on the CPU; on window/RB
 		 * targets and small-frame RT textures it keeps draws on the VGP.
 		 */
+		int sx = target_sx(c->target), sy = target_sy(c->target);
 		int tw = (int)c->target->width, th = (int)c->target->height;
-		int x0 = 0, y0 = 0, x1 = tw, y1 = th;	/* GL window coordinates */
+		int x0 = 0, y0 = 0, x1 = tw, y1 = th;	/* target window coordinates */
 
 		if (gl_hw_scissor(c) && c->en_scissor) {
-			if (c->sc_x > x0) x0 = c->sc_x;
-			if (c->sc_y > y0) y0 = c->sc_y;
-			if (c->sc_x + c->sc_w < x1) x1 = c->sc_x + c->sc_w;
-			if (c->sc_y + c->sc_h < y1) y1 = c->sc_y + c->sc_h;
+			if (c->sc_x * sx > x0) x0 = c->sc_x * sx;
+			if (c->sc_y * sy > y0) y0 = c->sc_y * sy;
+			if ((c->sc_x + c->sc_w) * sx < x1) x1 = (c->sc_x + c->sc_w) * sx;
+			if ((c->sc_y + c->sc_h) * sy < y1) y1 = (c->sc_y + c->sc_h) * sy;
 		}
 		if (gl_vp_scissor(c)) {
-			if (c->vp_x > x0) x0 = c->vp_x;
-			if (c->vp_y > y0) y0 = c->vp_y;
-			if (c->vp_x + c->vp_w < x1) x1 = c->vp_x + c->vp_w;
-			if (c->vp_y + c->vp_h < y1) y1 = c->vp_y + c->vp_h;
+			if (c->vp_x * sx > x0) x0 = c->vp_x * sx;
+			if (c->vp_y * sy > y0) y0 = c->vp_y * sy;
+			if ((c->vp_x + c->vp_w) * sx < x1) x1 = (c->vp_x + c->vp_w) * sx;
+			if ((c->vp_y + c->vp_h) * sy < y1) y1 = (c->vp_y + c->vp_h) * sy;
 		}
 		if (x1 <= x0 || y1 <= y0) {
 			c->scissor_empty = 1;
@@ -656,7 +659,7 @@ GL_API const GLubyte *GL_APIENTRY glGetString(GLenum name)
 						"GL_OES_compressed_paletted_texture GL_OES_draw_texture "
 						"GL_OES_stencil_wrap GL_OES_stencil8 "
 						"GL_EXT_texture_format_BGRA8888 GL_EXT_discard_framebuffer GL_EXT_unpack_subimage "
-						"GL_IMG_texture_compression_pvrtc";
+						"GL_APPLE_framebuffer_multisample GL_IMG_texture_compression_pvrtc";
 	default: GL_ERR_RET(GL_INVALID_ENUM, NULL);
 	}
 }
@@ -697,8 +700,9 @@ GL_API void GL_APIENTRY glClear(GLbitfield mask)
 		return;
 	x = 0; y = 0; w = c->target->width; h = c->target->height;
 	if (c->en_scissor) {
-		int x0 = c->sc_x < 0 ? 0 : c->sc_x, x1 = c->sc_x + c->sc_w;
-		int gy0 = c->sc_y < 0 ? 0 : c->sc_y, gy1 = c->sc_y + c->sc_h;
+		int sx = target_sx(c->target), sy = target_sy(c->target);
+		int x0 = c->sc_x * sx < 0 ? 0 : c->sc_x * sx, x1 = (c->sc_x + c->sc_w) * sx;
+		int gy0 = c->sc_y * sy < 0 ? 0 : c->sc_y * sy, gy1 = (c->sc_y + c->sc_h) * sy;
 
 		if (x1 > w) x1 = w;
 		if (gy1 > h) gy1 = h;
@@ -1188,7 +1192,9 @@ static int get_float(struct gl_context *c, GLenum pname, float *v, int *is_int)
 	case GL_MAX_TEXTURE_SIZE: v[0] = GLES_MAX_TEX_SIZE; return 1;
 	case GL_MAX_RENDERBUFFER_SIZE_OES: v[0] = GLES_MAX_RB_SIZE; return 1;
 	case GL_FRAMEBUFFER_BINDING_OES: v[0] = c->bound_fb ? (GLint)c->bound_fb->name : 0; return 1;
+	case GL_READ_FRAMEBUFFER_BINDING_APPLE: v[0] = c->bound_read_fb ? (GLint)c->bound_read_fb->name : 0; return 1;
 	case GL_RENDERBUFFER_BINDING_OES: v[0] = (GLint)c->bound_rb; return 1;
+	case GL_MAX_SAMPLES_APPLE: v[0] = 4; return 1;
 	case GL_MAX_TEXTURE_UNITS: v[0] = GLES_MAX_TEX_UNITS; return 1;
 	case GL_MAX_VIEWPORT_DIMS: v[0] = GLES_MAX_VIEWPORT; v[1] = GLES_MAX_VIEWPORT; return 2;
 	case GL_SUBPIXEL_BITS: v[0] = 4; return 1;
@@ -1196,8 +1202,8 @@ static int get_float(struct gl_context *c, GLenum pname, float *v, int *is_int)
 	case GL_ALPHA_BITS: v[0] = (c->target && c->target->no_alpha) ? 0 : 8; return 1;
 	case GL_DEPTH_BITS: v[0] = c->target && c->target->depth_cpu ? 24 : 0; return 1;
 	case GL_STENCIL_BITS: v[0] = (c->target && c->target->stencil_cpu) ? 8 : 0; return 1;
-	case GL_SAMPLE_BUFFERS: v[0] = 0; return 1;
-	case GL_SAMPLES: v[0] = 0; return 1;
+	case GL_SAMPLE_BUFFERS: v[0] = (c->target && c->target->samples > 0) ? 1 : 0; return 1;
+	case GL_SAMPLES: v[0] = c->target ? c->target->samples : 0; return 1;
 	case GL_ALIASED_POINT_SIZE_RANGE: *is_int = 0; v[0] = 1; v[1] = 64; return 2;
 	case GL_SMOOTH_POINT_SIZE_RANGE: *is_int = 0; v[0] = 1; v[1] = 1; return 2;
 	case GL_ALIASED_LINE_WIDTH_RANGE: *is_int = 0; v[0] = 1; v[1] = 64; return 2;

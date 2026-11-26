@@ -661,7 +661,7 @@ static void tex_words(struct mbx_backend *m, const struct gl_texture *t, int uni
 {
 	uint32_t w1, w2, min_bits = 0, d_adjust;
 	int lw = t->lw, lh = t->lh;	/* storage is at least 8x8: the front end replicates smaller images */
-	int stride = mbx_level_stride(t, 0);
+	int stride = (!t->twiddled && t->linear_stride) ? t->linear_stride : mbx_level_stride(t, 0);
 	int mip_ok = t->levels > 1 && t->twiddled &&
 		     (t->mip_mask & ((1u << t->levels) - 1u)) == ((1u << t->levels) - 1u);
 	int max_level = 0, is_dot3 = 0;
@@ -1358,6 +1358,105 @@ static void mbx_end(struct backend *b)
 	b->frame_id = next_frame_id();
 }
 
+static int mbx_resolve_msaa(struct backend *b, struct be_target *src, struct be_target *dst)
+{
+	uint32_t sw = 8, sh = 8, lw = 3, lh = 3;
+	uint32_t stride_px = src ? src->stride / 4 : 0;
+
+	if (!src || !dst || !dst->width || !dst->height)
+		return -1;
+	while (sw < src->width) {
+		sw <<= 1;
+		lw++;
+	}
+	while (sh < src->height) {
+		sh <<= 1;
+		lh++;
+	}
+	if (src->gpu && dst->gpu && stride_px <= 2032 && sw <= 1024 && sh <= 1024) {
+		struct gl_texture tex;
+		struct be_state st;
+		struct be_vertex q[4];
+		float umax = (float)src->width / (float)sw, vmax = (float)src->height / (float)sh;
+		int flip = src->y_up != dst->y_up;
+		float tv0 = flip ? vmax : 0.f, tv1 = flip ? 0.f : vmax;
+		float dw = (float)dst->width, dh = (float)dst->height;
+
+		memset(&tex, 0, sizeof(tex));
+		tex.w = (int)src->width; tex.h = (int)src->height;
+		tex.sw = (int)sw; tex.sh = (int)sh;
+		tex.lw = (int)lw; tex.lh = (int)lh;
+		tex.linear_stride = (int)stride_px;
+		tex.levels = 1; tex.mip_mask = 1;
+		tex.fmt = BE_TEX_ARGB8888; tex.texclass = BE_TEXCLASS_RGBA;
+		tex.min_filter = tex.mag_filter = GL_LINEAR;
+		tex.wrap_s = tex.wrap_t = GL_CLAMP_TO_EDGE;
+		tex.gpu = src->gpu;
+		memset(&st, 0, sizeof(st));
+		st.flags = BE_TEXTURE | BE_COLOR_WRITE | BE_SMOOTH;
+		st.depth_func = 7;
+		st.tex_env = 3;	/* REPLACE */
+		st.tex = &tex;
+		q[0] = (struct be_vertex){ 0.f, 0.f, 0.f, 0xffffffffu, 0.f, tv0, 0.f, 0.f };
+		q[1] = (struct be_vertex){ dw,  0.f, 0.f, 0xffffffffu, umax, tv0, 0.f, 0.f };
+		q[2] = (struct be_vertex){ 0.f, dh,  0.f, 0xffffffffu, 0.f, tv1, 0.f, 0.f };
+		q[3] = (struct be_vertex){ dw,  dh,  0.f, 0xffffffffu, umax, tv1, 0.f, 0.f };
+		dst->undefined = 1;
+		mbx_begin(b, dst);
+		mbx_state(b, &st);
+		mbx_draw_quad(b, q, 0);
+		mbx_end(b);
+		return 0;
+	}
+	if (src->cpu && dst->cpu) {
+		int sx = (int)(src->width / dst->width), sy = (int)(src->height / dst->height);
+		int x, y, kx, ky, flip = src->y_up != dst->y_up;
+
+		if (sx < 1) sx = 1;
+		if (sy < 1) sy = 1;
+		mbx_target_cpu_read(b, src);
+		for (y = 0; y < (int)dst->height; y++) {
+			int src_y0 = (flip ? ((int)dst->height - 1 - y) : y) * sy;
+			uint32_t *drow = (uint32_t *)((uint8_t *)dst->cpu + (size_t)y * dst->stride);
+
+			for (x = 0; x < (int)dst->width; x++) {
+				uint32_t sr = 0, sg = 0, sb = 0, sa = 0, n = 0;
+				int src_x0 = x * sx;
+
+				for (ky = 0; ky < sy; ky++) {
+					int sy_i = src_y0 + ky;
+					const uint32_t *srow;
+
+					if (sy_i < 0 || sy_i >= (int)src->height)
+						continue;
+					srow = (const uint32_t *)((const uint8_t *)src->cpu + (size_t)sy_i * src->stride);
+					for (kx = 0; kx < sx; kx++) {
+						int sx_i = src_x0 + kx;
+						uint32_t p;
+
+						if (sx_i < 0 || sx_i >= (int)src->width)
+							continue;
+						p = srow[sx_i];
+						sb += p & 0xffu; sg += (p >> 8) & 0xffu;
+						sr += (p >> 16) & 0xffu; sa += (p >> 24) & 0xffu;
+						n++;
+					}
+				}
+				if (n)
+					drow[x] = ((sa / n) << 24) | ((sr / n) << 16) | ((sg / n) << 8) | (sb / n);
+			}
+		}
+		if (dst->cached) {
+			struct mbx_backend *m = (struct mbx_backend *)b;
+			struct mbx_buf buf = { .cpu = dst->cpu, .gpu = dst->gpu, .handle = dst->handle,
+					       .size = dst->stride * dst->height, .cached = 1 };
+			mbx_clean(m->fd, &buf, 0, dst->stride * dst->height);
+		}
+		return 0;
+	}
+	return -1;
+}
+
 static void mbx_destroy(struct backend *b)
 {
 	struct mbx_backend *m = (struct mbx_backend *)b;
@@ -1391,6 +1490,7 @@ static const struct be_ops mbx_ops = {
 	.flush = mbx_be_flush,
 	.finish = mbx_finish,
 	.end = mbx_end,
+	.resolve_msaa = mbx_resolve_msaa,
 	.destroy = mbx_destroy,
 };
 

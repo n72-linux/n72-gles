@@ -284,8 +284,9 @@ int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 	if (lit && c->light_two_side)
 		CPU(R_TWO_SIDE);
 	/* the hardware clips to the target, GL to the viewport (viewport scissor mask handles smaller viewports) */
-	if (!gl_vp_scissor(c) && (c->vp_x > 0 || c->vp_y > 0 || c->vp_x + c->vp_w < (int)c->target->width ||
-				   c->vp_y + c->vp_h < (int)c->target->height))
+	if (!gl_vp_scissor(c) && (c->vp_x > 0 || c->vp_y > 0 ||
+				   (c->vp_x + c->vp_w) * target_sx(c->target) < (int)c->target->width ||
+				   (c->vp_y + c->vp_h) * target_sy(c->target) < (int)c->target->height))
 		CPU(R_VIEWPORT);
 	if (is_tri && c->en_cull && c->cull_face == GL_FRONT_AND_BACK)
 		return 1;	/* nothing to draw */
@@ -301,9 +302,9 @@ int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 	tl->mode = mode; tl->first = first; tl->count = count; tl->idx8 = idx8; tl->idx16 = idx16;
 	if (is_point)
 		tl->prim_size = clampf(c->point_size, c->point_size_min > 1.f ? c->point_size_min : 1.f,
-				       c->point_size_max);
+				       c->point_size_max) * (float)target_sx(c->target);
 	else if (is_line)
-		tl->prim_size = c->line_width;
+		tl->prim_size = c->line_width * (float)target_sx(c->target);
 	else
 		tl->prim_size = 0.f;
 

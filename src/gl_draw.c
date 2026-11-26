@@ -662,7 +662,7 @@ static void process_line(struct draw_env *e, const struct xvert *v0, const struc
 	to_window(c, &a, &wa, flat_abgr, e->flat);
 	to_window(c, &b, &wb, flat_abgr, e->flat);
 	fog2[0] = a.fog; fog2[1] = b.fog;
-	emit_line_quad(e, &wa, &wb, c->line_width, fog2);
+	emit_line_quad(e, &wa, &wb, c->line_width * (float)target_sx(c->target), fog2);
 }
 
 /* ------------------------------------------------------------- points */
@@ -671,7 +671,7 @@ static void process_point(struct draw_env *e, const struct xvert *v, float size)
 {
 	struct gl_context *c = e->c;
 	struct be_vertex w, q[4];
-	float h = size * 0.5f, fog3[3];
+	float h = size * 0.5f * (float)target_sx(c->target), fog3[3];
 
 	if (v->oc & (e->reject_mask | 0x3f))
 		return;
@@ -700,7 +700,8 @@ static void setup_planes(struct draw_env *e)
 		{ 1, 0, 0, 1 }, { -1, 0, 0, 1 }, { 0, 1, 0, 1 }, { 0, -1, 0, 1 }, { 0, 0, 1, 1 }, { 0, 0, -1, 1 },
 	};
 	int full_vp = c->target && c->vp_x <= 0 && c->vp_y <= 0 &&
-		      c->vp_x + c->vp_w >= (int)c->target->width && c->vp_y + c->vp_h >= (int)c->target->height;
+		      (c->vp_x + c->vp_w) * target_sx(c->target) >= (int)c->target->width &&
+		      (c->vp_y + c->vp_h) * target_sy(c->target) >= (int)c->target->height;
 
 	memcpy(e->planes, frustum, sizeof(frustum));
 	e->nplanes = 6;
@@ -1087,13 +1088,13 @@ static int sprite_quad(struct gl_context *c, GLenum mode, GLint first, GLsizei c
 	    (va->size != 2 && va->size != 3) || !(vbytes = sp_elem_bytes(va->type)))
 		return 0;
 	sc_full = c->sc_x <= 0 && c->sc_y <= 0 &&
-		  c->sc_x + c->sc_w >= (int)c->target->width &&
-		  c->sc_y + c->sc_h >= (int)c->target->height;
+		  (c->sc_x + c->sc_w) * target_sx(c->target) >= (int)c->target->width &&
+		  (c->sc_y + c->sc_h) * target_sy(c->target) >= (int)c->target->height;
 	if (c->en_scissor && !sc_full && !(c->be->ops->draw_tl && c->bstate.scissor_w > 0))
 		return 0;
 	vp_full = c->vp_x <= 0 && c->vp_y <= 0 &&
-		  c->vp_x + c->vp_w >= (int)c->target->width &&
-		  c->vp_y + c->vp_h >= (int)c->target->height;
+		  (c->vp_x + c->vp_w) * target_sx(c->target) >= (int)c->target->width &&
+		  (c->vp_y + c->vp_h) * target_sy(c->target) >= (int)c->target->height;
 	lim = vp_full ? c->guard_band : 1.f;
 	alpha_noop = (c->bstate.flags & BE_BLEND) && !(c->bstate.flags & BE_DEPTH_WRITE) &&
 		     c->bstate.blend_src == 4 && (c->bstate.blend_dst == 5 || c->bstate.blend_dst == 1) &&
@@ -1643,8 +1644,9 @@ GL_API void GL_APIENTRY glDrawElements(GLenum mode, GLsizei count, GLenum type, 
 static void draw_tex(GLfloat x, GLfloat y, GLfloat z, GLfloat w, GLfloat h)
 {
 	struct gl_context *c = gl_cur_int;
-	float gx0 = x, gx1 = x + w;
-	float gy0 = y, gy1 = y + h;
+	int sx = target_sx(c->target), sy = target_sy(c->target);
+	float gx0 = x * (float)sx, gx1 = (x + w) * (float)sx;
+	float gy0 = y * (float)sy, gy1 = (y + h) * (float)sy;
 	float u0 = 0.f, u1 = 0.f, v0 = 0.f, v1 = 0.f, zw, th;
 	float s0 = 0.f, s1 = 0.f, t0 = 0.f, t1 = 0.f;
 	uint32_t abgr;
@@ -1697,10 +1699,10 @@ static void draw_tex(GLfloat x, GLfloat y, GLfloat z, GLfloat w, GLfloat h)
 		float dw = gx1 - gx0, dh = gy1 - gy0, du = u1 - u0, dv = v1 - v0, ds = s1 - s0, dt = t1 - t0;
 
 		if (c->en_scissor && !gl_hw_scissor(c)) {
-			if ((float)c->sc_x > cx0) cx0 = (float)c->sc_x;
-			if ((float)c->sc_y > cy0) cy0 = (float)c->sc_y;
-			if ((float)(c->sc_x + c->sc_w) < cx1) cx1 = (float)(c->sc_x + c->sc_w);
-			if ((float)(c->sc_y + c->sc_h) < cy1) cy1 = (float)(c->sc_y + c->sc_h);
+			if (c->sc_x * sx > cx0) cx0 = (float)(c->sc_x * sx);
+			if (c->sc_y * sy > cy0) cy0 = (float)(c->sc_y * sy);
+			if ((c->sc_x + c->sc_w) * sx < cx1) cx1 = (float)((c->sc_x + c->sc_w) * sx);
+			if ((c->sc_y + c->sc_h) * sy < cy1) cy1 = (float)((c->sc_y + c->sc_h) * sy);
 		}
 		if (cx1 <= cx0 || cy1 <= cy0 || gx1 <= cx0 || gx0 >= cx1 || gy1 <= cy0 || gy0 >= cy1)
 			return;

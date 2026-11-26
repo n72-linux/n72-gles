@@ -145,6 +145,8 @@ struct be_target {
 	uint32_t depth_gpu, depth_handle, depth_size;
 	uint8_t *stencil_cpu;	/* software backend 8-bit stencil buffer (MBX Lite has no HW stencil) */
 	int no_alpha;		/* 1 for XRGB8888 / RGB888 targets (GL_ALPHA_BITS = 0) */
+	int samples;		/* 0, 2, or 4 (hardware MSAA backing size scale_x * width x scale_y * height) */
+	int scale_x, scale_y;	/* 1, 1 normally; 2, 1 for 2x MSAA; 2, 2 for 4x MSAA */
 	int y_up;		/* framebuffer objects: row 0 is the bottom (GL order), not the top */
 	int cached;		/* colour buffer mapped CPU-cached: flush before the CPU reads it */
 	int undefined;		/* colour contents undefined (swapped, discarded, new): the next scene need not load them */
@@ -254,6 +256,8 @@ struct be_ops {
 			   struct gl_texture *t);
 	/* hardware transform & lighting (after state()); 0 drawn, -1 not possible: use draw(); may be NULL */
 	int (*draw_tl)(struct backend *, const struct be_tl *);
+	/* resolve multisample src target to single-sample dst target; returns 0 or -1 */
+	int (*resolve_msaa)(struct backend *, struct be_target *src, struct be_target *dst);
 	void (*destroy)(struct backend *);
 };
 
@@ -312,6 +316,7 @@ struct gl_texture {
 	int twiddled;
 	int has_alpha;			/* some texel uploaded so far is not fully opaque (or unknown: render targets) */
 	int rt;				/* attached to a framebuffer object: linear ARGB8888, uncached */
+	int linear_stride;		/* explicit linear stride in pixels (0 = use mbx_level_stride) */
 	struct be_extent ext;		/* as a render target (be_target.ext) */
 	int uploads;			/* level-0 re-uploads into the same storage (streamed textures) */
 	uint32_t used_frame;		/* backend frame number that last referenced it */
@@ -376,6 +381,7 @@ struct gl_renderbuffer {
 	uint8_t gen_only;		/* from glGenRenderbuffersOES, not bound yet */
 	GLenum format;			/* 0 until RenderbufferStorage */
 	int w, h;
+	int samples, scale_x, scale_y;
 	struct be_target store;		/* colour: cpu/gpu/handle/stride; depth: depth_* */
 	struct be_target *win;		/* n72 window-backed: draws go to this window surface's current buffer */
 	struct gl_renderbuffer *next;
@@ -425,6 +431,7 @@ struct gl_context {
 	struct gl_framebuffer *fb_hash[16];
 	GLuint next_rb_name, next_fb_name, bound_rb;
 	struct gl_framebuffer *bound_fb;	/* NULL: the window system's framebuffer */
+	struct gl_framebuffer *bound_read_fb;	/* GL_READ_FRAMEBUFFER_APPLE (usually mirrors bound_fb) */
 
 	/* matrices */
 	GLenum matrix_mode;
@@ -570,6 +577,14 @@ static inline void gl_set_cur(struct gl_context *c)
 {
 	gl_cur = gl_cur_int = c;
 }
+static inline int target_sx(const struct be_target *t)
+{
+	return (t && t->scale_x > 1) ? t->scale_x : 1;
+}
+static inline int target_sy(const struct be_target *t)
+{
+	return (t && t->scale_y > 1) ? t->scale_y : 1;
+}
 
 /* gl_state.c */
 void gl_set_error(GLenum e);
@@ -616,10 +631,12 @@ void gl_viewport_update(struct gl_context *c);
 
 static inline int gl_scissor_clips(const struct gl_context *c)
 {
+	int sx = target_sx(c->target), sy = target_sy(c->target);
+
 	return c->en_scissor && c->target &&
 	       (c->sc_x > 0 || c->sc_y > 0 ||
-		c->sc_x + c->sc_w < (int)c->target->width ||
-		c->sc_y + c->sc_h < (int)c->target->height);
+		c->sc_x * sx + c->sc_w * sx < (int)c->target->width ||
+		c->sc_y * sy + c->sc_h * sy < (int)c->target->height);
 }
 
 /*

@@ -619,6 +619,55 @@ static void sw_end(struct backend *b)
 	b->frame_id++;
 }
 
+static int sw_resolve_msaa(struct backend *b, struct be_target *src, struct be_target *dst)
+{
+	int sx, sy, x, y, kx, ky;
+	int flip = src->y_up != dst->y_up;
+
+	(void)b;
+	if (!src || !dst || !src->cpu || !dst->cpu || !dst->width || !dst->height)
+		return -1;
+	sx = (int)(src->width / dst->width);
+	sy = (int)(src->height / dst->height);
+	if (sx < 1) sx = 1;
+	if (sy < 1) sy = 1;
+	for (y = 0; y < (int)dst->height; y++) {
+		int src_y0 = (flip ? ((int)dst->height - 1 - y) : y) * sy;
+		uint32_t *drow = (uint32_t *)((uint8_t *)dst->cpu + (size_t)y * dst->stride);
+
+		for (x = 0; x < (int)dst->width; x++) {
+			uint32_t sr = 0, sg = 0, sb = 0, sa = 0, n = 0;
+			int src_x0 = x * sx;
+
+			for (ky = 0; ky < sy; ky++) {
+				int sy_i = src_y0 + ky;
+				const uint32_t *srow;
+
+				if (sy_i < 0 || sy_i >= (int)src->height)
+					continue;
+				srow = (const uint32_t *)((const uint8_t *)src->cpu + (size_t)sy_i * src->stride);
+				for (kx = 0; kx < sx; kx++) {
+					int sx_i = src_x0 + kx;
+
+					if (sx_i < 0 || sx_i >= (int)src->width)
+						continue;
+					uint32_t p = srow[sx_i];
+
+					sb += p & 0xffu;
+					sg += (p >> 8) & 0xffu;
+					sr += (p >> 16) & 0xffu;
+					sa += (p >> 24) & 0xffu;
+					n++;
+				}
+			}
+			if (n) {
+				drow[x] = ((sa / n) << 24) | ((sr / n) << 16) | ((sg / n) << 8) | (sb / n);
+			}
+		}
+	}
+	return 0;
+}
+
 static void sw_destroy(struct backend *b) { free(b); }
 
 static const struct be_ops sw_ops = {
@@ -636,6 +685,7 @@ static const struct be_ops sw_ops = {
 	.flush = sw_flush,
 	.finish = sw_finish,
 	.end = sw_end,
+	.resolve_msaa = sw_resolve_msaa,
 	.destroy = sw_destroy,
 };
 
