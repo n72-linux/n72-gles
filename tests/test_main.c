@@ -766,7 +766,9 @@ static void test_ta_stream(void)
 	struct be_target t;
 	struct be_state s;
 	struct be_vertex v[3] = {
-		{ 160, 60, 0.5f, 0xff0000ff, 0, 0 }, { 40, 420, 0.5f, 0xff00ff00, 0, 0 }, { 280, 420, 0.5f, 0xffff0000, 0, 0 },
+		{ 160, 60, 0.5f, 0xff0000ff, 0, 0, 0, 0 },
+		{ 40, 420, 0.5f, 0xff00ff00, 0, 0, 0, 0 },
+		{ 280, 420, 0.5f, 0xffff0000, 0, 0, 0, 0 },
 	};
 	int i, k;
 
@@ -4144,6 +4146,130 @@ static void test_two_sided_lighting(void)
 	teardown();
 }
 
+static void test_multitex_combine(void)
+{
+	GLuint tex[2];
+	uint8_t img0[4 * 4 * 4], img1[4 * 4 * 4];
+	static const GLfloat qv[] = { 0, 0, 32, 0, 32, 32, 0, 32 };
+	static const GLfloat qtc[] = { 0, 0, 1, 0, 1, 1, 0, 1 };
+
+	printf("multitexturing & GL_COMBINE + DOT3\n");
+	setup(0);
+	ortho_pixels();
+	for (int i = 0; i < 16; i++) {
+		img0[i * 4 + 0] = 200; img0[i * 4 + 1] = 100; img0[i * 4 + 2] = 50;  img0[i * 4 + 3] = 255;
+		img1[i * 4 + 0] = 20;  img1[i * 4 + 1] = 50;  img1[i * 4 + 2] = 100; img1[i * 4 + 3] = 255;
+	}
+	glGenTextures(2, tex);
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, tex[0]);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, img0);
+	glActiveTexture(GL_TEXTURE1);
+	glBindTexture(GL_TEXTURE_2D, tex[1]);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, img1);
+
+	glEnableClientState(GL_VERTEX_ARRAY);
+	glVertexPointer(2, GL_FLOAT, 0, qv);
+	glClientActiveTexture(GL_TEXTURE0);
+	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+	glTexCoordPointer(2, GL_FLOAT, 0, qtc);
+	glClientActiveTexture(GL_TEXTURE1);
+	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+	glTexCoordPointer(2, GL_FLOAT, 0, qtc);
+
+	/* ADD combine on stage 1: (200+20, 100+50, 50+100) = (220, 150, 150) */
+	glActiveTexture(GL_TEXTURE0);
+	glEnable(GL_TEXTURE_2D);
+	glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+	glActiveTexture(GL_TEXTURE1);
+	glEnable(GL_TEXTURE_2D);
+	glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE);
+	glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_ADD);
+	glTexEnvi(GL_TEXTURE_ENV, GL_SRC0_RGB, GL_PREVIOUS);
+	glTexEnvi(GL_TEXTURE_ENV, GL_SRC1_RGB, GL_TEXTURE);
+	glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+	CHECK(near_rgb(pixel(16, 16), 220, 150, 150, 2), "2-unit ADD combine matches (%08x)", pixel(16, 16));
+
+	/* Unit 1 enabled alone (unit 0 disabled) */
+	glActiveTexture(GL_TEXTURE0);
+	glDisable(GL_TEXTURE_2D);
+	glActiveTexture(GL_TEXTURE1);
+	glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+	glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+	CHECK(near_rgb(pixel(16, 16), 20, 50, 100, 2), "unit 1 alone remapped (%08x)", pixel(16, 16));
+
+	/* DOT3_RGBA bump test on unit 0: (0.5, 0.5, 1.0) . (0.5, 0.5, 1.0) -> 4*(0+0+0.25) = 1.0 */
+	for (int i = 0; i < 16; i++) {
+		img0[i * 4 + 0] = 128; img0[i * 4 + 1] = 128; img0[i * 4 + 2] = 255; img0[i * 4 + 3] = 255;
+	}
+	glActiveTexture(GL_TEXTURE1);
+	glDisable(GL_TEXTURE_2D);
+	glActiveTexture(GL_TEXTURE0);
+	glEnable(GL_TEXTURE_2D);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, img0);
+	glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE);
+	glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_DOT3_RGBA);
+	glTexEnvi(GL_TEXTURE_ENV, GL_SRC0_RGB, GL_TEXTURE);
+	glTexEnvi(GL_TEXTURE_ENV, GL_SRC1_RGB, GL_PRIMARY_COLOR);
+	glColor4f(0.5f, 0.5f, 1.f, 1.f);
+	glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+	CHECK(near_rgb(pixel(16, 16), 255, 255, 255, 4), "DOT3_RGBA straight normal dot -> white (%08x)", pixel(16, 16));
+	glDisable(GL_TEXTURE_2D);
+
+	glClientActiveTexture(GL_TEXTURE1);
+	glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+	glClientActiveTexture(GL_TEXTURE0);
+	glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+	glDisableClientState(GL_VERTEX_ARRAY);
+	glDeleteTextures(2, tex);
+	teardown();
+
+	/* Verify MBX TA words for dual texture (0x1000006f) and DOT3_RGBA combine */
+	setenv("N72_HOST_MBX", "1", 1);
+	setenv("N72_GLES_VGP", "1", 1);
+	setup(0);
+	glGenTextures(2, tex);
+	for (int u = 0; u < 2; u++) {
+		glActiveTexture(GL_TEXTURE0 + u);
+		glBindTexture(GL_TEXTURE_2D, tex[u]);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, img0);
+		glEnable(GL_TEXTURE_2D);
+	}
+	glActiveTexture(GL_TEXTURE0);
+	glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE);
+	glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_DOT3_RGBA);
+	glTexEnvi(GL_TEXTURE_ENV, GL_SRC0_RGB, GL_TEXTURE);
+	glTexEnvi(GL_TEXTURE_ENV, GL_SRC1_RGB, GL_PRIMARY_COLOR);
+	host_ta_log_count = 0;
+	{
+		static const GLfloat tri[] = { -0.5f, -0.5f, 0.5f, -0.5f, 0.f, 0.5f };
+		glEnableClientState(GL_VERTEX_ARRAY);
+		glVertexPointer(2, GL_FLOAT, 0, tri);
+		glDrawArrays(GL_TRIANGLES, 0, 3);
+		glDisableClientState(GL_VERTEX_ARRAY);
+	}
+	glFinish();
+	{
+		int hdr2 = find_word(0x100001efu, 0);
+		if (hdr2 < 0)
+			hdr2 = find_word(0x1000006fu, 0);
+		CHECK(hdr2 >= 0, "MBX emits dual-texture state header (%d)", hdr2);
+		if (hdr2 >= 0) {
+			CHECK((host_ta_words[hdr2 + 1] & 0x10000u) != 0, "dual-texture ISP bit 16 set (%08x)", host_ta_words[hdr2 + 1]);
+			CHECK((host_ta_words[hdr2 + 3] & 0x2000u) != 0, "DOT3 sets tex0 w1 bit 13 (%08x)", host_ta_words[hdr2 + 3]);
+			CHECK((host_ta_words[hdr2 + 5] & 0x0610u) == 0x0610u, "DOT3_RGBA sets combine low15 0x0610 (%08x)", host_ta_words[hdr2 + 5]);
+		}
+	}
+	glDeleteTextures(2, tex);
+	teardown();
+	unsetenv("N72_GLES_VGP");
+	unsetenv("N72_HOST_MBX");
+}
+
 int main(void)
 {
 	test_pixmap();
@@ -4179,6 +4305,7 @@ int main(void)
 	test_paletted();
 	test_draw_tex();
 	test_two_sided_lighting();
+	test_multitex_combine();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures != 0;
 }

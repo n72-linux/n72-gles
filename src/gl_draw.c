@@ -166,6 +166,25 @@ static float fog_factor(const struct gl_context *c, float eye_z)
 	return clampf(f, 0.f, 1.f);
 }
 
+static inline void xform_tc(const struct gl_context *c, int unit, const float t_in[4],
+			    float us, float vs, float *uo, float *vo)
+{
+	float t[4] = { t_in[0], t_in[1], t_in[2], t_in[3] };
+
+	if (!c->tex_identity[unit]) {
+		float tt[4];
+
+		mat4_xform4(c->tex[unit][c->tex_sp[unit]], t, tt);
+		if (tt[3] != 0.f && tt[3] != 1.f) {
+			tt[0] /= tt[3]; tt[1] /= tt[3];
+		}
+		t[0] = tt[0]; t[1] = tt[1];
+	} else if (t[3] != 1.f && t[3] != 0.f) {
+		t[0] /= t[3]; t[1] /= t[3];
+	}
+	*uo = t[0] * us; *vo = t[1] * vs;
+}
+
 /*
  * Transform vertices [lo, hi] of the arrays into c->xv[0 .. hi - lo].
  */
@@ -173,15 +192,17 @@ static void transform_range(struct draw_env *e, int lo, int hi)
 {
 	struct gl_context *c = e->c;
 	const struct gl_array *va = &c->va_vertex, *na = &c->va_normal, *ca = &c->va_color;
-	const struct gl_array *ta = &c->va_tex[0];
-	const uint8_t *vp = gl_array_ptr(c, va), *np = NULL, *cp = NULL, *tp = NULL;
-	fetch_fn fv = fetcher(va->type, 0), fn = NULL, fc = NULL, ft = NULL;
+	int tex = e->textured, tex1 = (c->bstate.flags & BE_TEXTURE1) != 0;
+	int u0 = tex ? c->active_tex_map[0] : 0, u1 = tex1 ? c->active_tex_map[1] : 1;
+	const struct gl_array *ta = &c->va_tex[u0], *ta1 = &c->va_tex[u1];
+	const uint8_t *vp = gl_array_ptr(c, va), *np = NULL, *cp = NULL, *tp = NULL, *tp1 = NULL;
+	fetch_fn fv = fetcher(va->type, 0), fn = NULL, fc = NULL, ft = NULL, ft1 = NULL;
 	const float *mvp = c->mvp, *mv = c->mv[c->mv_sp];
 	int lit = c->en_lighting, need_eye = lit || c->en_fog || c->en_clip[0];
 	int fog = c->en_fog, i, n = hi - lo + 1;
-	int tex = e->textured, texmat = tex && !c->tex_identity[0];
 	float cur_col[4], cur_nrm[3];
-	float us = tex ? c->bound[0]->u_scale : 1.f, vs = tex ? c->bound[0]->v_scale : 1.f;
+	float us = tex ? c->bound[u0]->u_scale : 1.f, vs = tex ? c->bound[u0]->v_scale : 1.f;
+	float us1 = tex1 ? c->bound[u1]->u_scale : 1.f, vs1 = tex1 ? c->bound[u1]->v_scale : 1.f;
 	struct xvert *xv = c->xv;
 	/* ortho / 2D: the w row is (0 0 0 1) */
 	int affine = mvp[3] == 0.f && mvp[7] == 0.f && mvp[11] == 0.f && mvp[15] == 1.f;
@@ -202,12 +223,17 @@ static void transform_range(struct draw_env *e, int lo, int hi)
 		tp = gl_array_ptr(c, ta);
 		ft = fetcher(ta->type, 0);
 	}
+	if (tex1 && ta1->enabled) {
+		tp1 = gl_array_ptr(c, ta1);
+		ft1 = fetcher(ta1->type, 0);
+	}
 	if (!vp)
 		return;
 	vp += (size_t)lo * va->real_stride;
 	if (np) np += (size_t)lo * na->real_stride;
 	if (cp) cp += (size_t)lo * ca->real_stride;
 	if (tp) tp += (size_t)lo * ta->real_stride;
+	if (tp1) tp1 += (size_t)lo * ta1->real_stride;
 
 	for (i = 0; i < n; i++) {
 		struct xvert *o = &xv[i];
@@ -282,22 +308,24 @@ static void transform_range(struct draw_env *e, int lo, int hi)
 				ft(tp, ta->size, t);
 				tp += ta->real_stride;
 			} else {
-				memcpy(t, c->texcoord[0], 16);
+				memcpy(t, c->texcoord[u0], 16);
 			}
-			if (texmat) {
-				float tt[4];
-
-				mat4_xform4(c->tex[0][c->tex_sp[0]], t, tt);
-				if (tt[3] != 0.f && tt[3] != 1.f) {
-					tt[0] /= tt[3]; tt[1] /= tt[3];
-				}
-				t[0] = tt[0]; t[1] = tt[1];
-			} else if (t[3] != 1.f && t[3] != 0.f) {
-				t[0] /= t[3]; t[1] /= t[3];
-			}
-			o->u = t[0] * us; o->v = t[1] * vs;
+			xform_tc(c, u0, t, us, vs, &o->u, &o->v);
 		} else {
 			o->u = o->v = 0.f;
+		}
+		if (tex1) {
+			float t[4] = { 0, 0, 0, 1 };
+
+			if (tp1) {
+				ft1(tp1, ta1->size, t);
+				tp1 += ta1->real_stride;
+			} else {
+				memcpy(t, c->texcoord[u1], 16);
+			}
+			xform_tc(c, u1, t, us1, vs1, &o->u1, &o->v1);
+		} else {
+			o->u1 = o->v1 = 0.f;
 		}
 		o->fog = fog ? fog_factor(c, eye_z) : 1.f;
 		if (fog && !e->fog_pass) {	/* untextured: fold the fog into the colour */
@@ -346,6 +374,8 @@ static inline void to_window(const struct gl_context *c, const struct xvert *v, 
 	o->abgr = flat ? flat_abgr : pack_abgr(v->r, v->g, v->b, v->a);
 	o->u = v->u;
 	o->v = v->v;
+	o->u1 = v->u1;
+	o->v1 = v->v1;
 }
 
 static inline void to_window_back(const struct gl_context *c, const struct xvert *v, struct be_vertex *o,
@@ -386,6 +416,8 @@ static void lerp_vert(struct xvert *o, const struct xvert *a, const struct xvert
 	o->ba = a->ba + (b->ba - a->ba) * t;
 	o->u = a->u + (b->u - a->u) * t;
 	o->v = a->v + (b->v - a->v) * t;
+	o->u1 = a->u1 + (b->u1 - a->u1) * t;
+	o->v1 = a->v1 + (b->v1 - a->v1) * t;
 	o->fog = a->fog + (b->fog - a->fog) * t;
 	o->oc = 0;
 }
@@ -784,13 +816,13 @@ static void fog_pass_flush(struct draw_env *e)
 	if (!e->fog_n)
 		return;
 	gl_draw_flush_out(c);
-	s.flags &= ~(BE_TEXTURE | BE_ALPHA_TEST | BE_DEPTH_WRITE);
+	s.flags &= ~(BE_TEXTURE | BE_TEXTURE1 | BE_ALPHA_TEST | BE_DEPTH_WRITE);
 	s.flags |= BE_BLEND | BE_SMOOTH;
 	s.blend_src = 2 + (GL_SRC_ALPHA - 0x300);
 	s.blend_dst = 2 + (GL_ONE_MINUS_SRC_ALPHA - 0x300);
 	if (s.flags & BE_DEPTH_TEST)
 		s.depth_func = GL_LEQUAL - GL_NEVER;
-	s.tex = NULL;
+	s.tex = s.tex1 = NULL;
 	c->be->ops->state(c->be, &s);
 	c->be->ops->draw(c->be, BE_TRIANGLES, e->fog_out, e->fog_n, 0.f);
 	e->fog_n = 0;
@@ -823,6 +855,7 @@ static int fast_tris(struct draw_env *e, GLint first, GLsizei count, const uint8
 	float gb = c->guard_band, us = 1.f, vs = 1.f, tu = 0.f, tv = 0.f;
 
 	if (!e->const_col || e->cull || e->fog_pass || c->en_clip[0] ||
+	    c->n_active_tex > 1 || (c->n_active_tex == 1 && c->active_tex_map[0] != 0) ||
 	    m[3] != 0.f || m[7] != 0.f || m[11] != 0.f || m[15] != 1.f ||
 	    va->type != GL_FLOAT || vsz < 2 || vsz > 3)
 		return 0;
@@ -1049,6 +1082,7 @@ static int sprite_quad(struct gl_context *c, GLenum mode, GLint first, GLsizei c
 		return 0;
 #endif
 	if (!c->be->ops->draw_quad || !c->target || c->en_lighting || c->en_fog || c->en_clip[0] ||
+	    c->n_active_tex > 1 || (c->n_active_tex == 1 && c->active_tex_map[0] != 0) ||
 	    m[3] != 0.f || m[7] != 0.f || m[11] != 0.f || m[15] != 1.f ||
 	    (va->size != 2 && va->size != 3) || !(vbytes = sp_elem_bytes(va->type)))
 		return 0;
@@ -1407,12 +1441,17 @@ static inline int array_ok(struct gl_context *c, const struct gl_array *a, const
 
 static inline int arrays_ok(struct gl_context *c)
 {
-	int tex = c->en_tex[0] && c->bound[0] && c->bound[0]->complete;
+	int u;
 
-	return array_ok(c, &c->va_vertex, "vertex") &&
-	       (!c->en_lighting || !c->va_normal.enabled || array_ok(c, &c->va_normal, "normal")) &&
-	       (!c->va_color.enabled || array_ok(c, &c->va_color, "color")) &&
-	       (!tex || !c->va_tex[0].enabled || array_ok(c, &c->va_tex[0], "texcoord"));
+	if (!array_ok(c, &c->va_vertex, "vertex") ||
+	    (c->en_lighting && c->va_normal.enabled && !array_ok(c, &c->va_normal, "normal")) ||
+	    (c->va_color.enabled && !array_ok(c, &c->va_color, "color")))
+		return 0;
+	for (u = 0; u < 2; u++)
+		if (c->en_tex[u] && c->bound[u] && c->bound[u]->complete &&
+		    c->va_tex[u].enabled && !array_ok(c, &c->va_tex[u], "texcoord"))
+			return 0;
+	return 1;
 }
 
 static __attribute__((noinline)) void draw_cpu(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
@@ -1552,10 +1591,12 @@ static void draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 
 	if (c->mv_dirty || c->proj_dirty || c->tex_identity[0] < 0 || c->tex_identity[1] < 0)
 		gl_update_matrices(c);
-	if (c->en_tex[0] && (!c->bound[0] || c->bound[0]->dirty))
-		gl_tex_unit0_prepare(c);
+	if ((c->en_tex[0] && (!c->bound[0] || c->bound[0]->dirty)) ||
+	    (c->en_tex[1] && (!c->bound[1] || c->bound[1]->dirty)))
+		gl_tex_units_prepare(c);
 	if (c->state_dirty) {
-		if (c->state_dirty == 1 && c->en_blend == c->bstate_en_blend && c->en_tex[0] == c->bstate_en_tex0)
+		if (c->state_dirty == 1 && c->en_blend == c->bstate_en_blend &&
+		    c->en_tex[0] == c->bstate_en_tex0 && c->en_tex[1] == c->bstate_en_tex1)
 			c->state_dirty = 0;
 		else
 			gl_update_bstate(c);
@@ -1605,6 +1646,7 @@ static void draw_tex(GLfloat x, GLfloat y, GLfloat z, GLfloat w, GLfloat h)
 	float gx0 = x, gx1 = x + w;
 	float gy0 = y, gy1 = y + h;
 	float u0 = 0.f, u1 = 0.f, v0 = 0.f, v1 = 0.f, zw, th;
+	float s0 = 0.f, s1 = 0.f, t0 = 0.f, t1 = 0.f;
 	uint32_t abgr;
 	struct be_vertex q[4];
 	int exact = 0;
@@ -1615,10 +1657,12 @@ static void draw_tex(GLfloat x, GLfloat y, GLfloat z, GLfloat w, GLfloat h)
 		return;
 	if (!c->frame_open && gl_begin_frame(c))
 		return;
-	if (c->en_tex[0] && (!c->bound[0] || c->bound[0]->dirty))
-		gl_tex_unit0_prepare(c);
+	if ((c->en_tex[0] && (!c->bound[0] || c->bound[0]->dirty)) ||
+	    (c->en_tex[1] && (!c->bound[1] || c->bound[1]->dirty)))
+		gl_tex_units_prepare(c);
 	if (c->state_dirty) {
-		if (c->state_dirty == 1 && c->en_blend == c->bstate_en_blend && c->en_tex[0] == c->bstate_en_tex0)
+		if (c->state_dirty == 1 && c->en_blend == c->bstate_en_blend &&
+		    c->en_tex[0] == c->bstate_en_tex0 && c->en_tex[1] == c->bstate_en_tex1)
 			c->state_dirty = 0;
 		else
 			gl_update_bstate(c);
@@ -1639,10 +1683,18 @@ static void draw_tex(GLfloat x, GLfloat y, GLfloat z, GLfloat w, GLfloat h)
 		v0 = (float)tex->crop_rect[1] / (float)tex->h * tex->v_scale;
 		v1 = (float)(tex->crop_rect[1] + tex->crop_rect[3]) / (float)tex->h * tex->v_scale;
 	}
+	if ((c->bstate.flags & BE_TEXTURE1) && c->bstate.tex1 && c->bstate.tex1->w > 0 && c->bstate.tex1->h > 0) {
+		const struct gl_texture *tex1 = c->bstate.tex1;
+
+		s0 = (float)tex1->crop_rect[0] / (float)tex1->w * tex1->u_scale;
+		s1 = (float)(tex1->crop_rect[0] + tex1->crop_rect[2]) / (float)tex1->w * tex1->u_scale;
+		t0 = (float)tex1->crop_rect[1] / (float)tex1->h * tex1->v_scale;
+		t1 = (float)(tex1->crop_rect[1] + tex1->crop_rect[3]) / (float)tex1->h * tex1->v_scale;
+	}
 	/* clip against target bounds [0, width] x [0, height] (and scissor when CPU-clipped) */
 	{
 		float cx0 = 0.f, cy0 = 0.f, cx1 = (float)c->target->width, cy1 = (float)c->target->height;
-		float dw = gx1 - gx0, dh = gy1 - gy0, du = u1 - u0, dv = v1 - v0;
+		float dw = gx1 - gx0, dh = gy1 - gy0, du = u1 - u0, dv = v1 - v0, ds = s1 - s0, dt = t1 - t0;
 
 		if (c->en_scissor && !gl_hw_scissor(c)) {
 			if ((float)c->sc_x > cx0) cx0 = (float)c->sc_x;
@@ -1652,28 +1704,29 @@ static void draw_tex(GLfloat x, GLfloat y, GLfloat z, GLfloat w, GLfloat h)
 		}
 		if (cx1 <= cx0 || cy1 <= cy0 || gx1 <= cx0 || gx0 >= cx1 || gy1 <= cy0 || gy0 >= cy1)
 			return;
-		if (gx0 < cx0) { float r = (cx0 - gx0) / dw; u0 += du * r; gx0 = cx0; }
-		if (gx1 > cx1) { float r = (gx1 - cx1) / dw; u1 -= du * r; gx1 = cx1; }
-		if (gy0 < cy0) { float r = (cy0 - gy0) / dh; v0 += dv * r; gy0 = cy0; }
-		if (gy1 > cy1) { float r = (gy1 - cy1) / dh; v1 -= dv * r; gy1 = cy1; }
+		if (gx0 < cx0) { float r = (cx0 - gx0) / dw; u0 += du * r; s0 += ds * r; gx0 = cx0; }
+		if (gx1 > cx1) { float r = (gx1 - cx1) / dw; u1 -= du * r; s1 -= ds * r; gx1 = cx1; }
+		if (gy0 < cy0) { float r = (cy0 - gy0) / dh; v0 += dv * r; t0 += dt * r; gy0 = cy0; }
+		if (gy1 > cy1) { float r = (gy1 - cy1) / dh; v1 -= dv * r; t1 -= dt * r; gy1 = cy1; }
 	}
 	zw = c->depth_near + clampf(z, 0.f, 1.f) * (c->depth_far - c->depth_near);
 	zw = clampf(zw, 0.f, 1.f);
 	abgr = pack_abgr(c->color[0], c->color[1], c->color[2], c->color[3]);
 	th = (float)c->target->height;
 	if (c->target->y_up) {
-		q[0] = (struct be_vertex){ gx0, gy0, zw, abgr, u0, v0 };
-		q[1] = (struct be_vertex){ gx1, gy0, zw, abgr, u1, v0 };
-		q[2] = (struct be_vertex){ gx0, gy1, zw, abgr, u0, v1 };
-		q[3] = (struct be_vertex){ gx1, gy1, zw, abgr, u1, v1 };
+		q[0] = (struct be_vertex){ gx0, gy0, zw, abgr, u0, v0, s0, t0 };
+		q[1] = (struct be_vertex){ gx1, gy0, zw, abgr, u1, v0, s1, t0 };
+		q[2] = (struct be_vertex){ gx0, gy1, zw, abgr, u0, v1, s0, t1 };
+		q[3] = (struct be_vertex){ gx1, gy1, zw, abgr, u1, v1, s1, t1 };
 	} else {
 		/* y down: GL bottom gy0 is target y = th - gy0, GL top gy1 is target y = th - gy1 */
-		q[0] = (struct be_vertex){ gx0, th - gy1, zw, abgr, u0, v1 };
-		q[1] = (struct be_vertex){ gx1, th - gy1, zw, abgr, u1, v1 };
-		q[2] = (struct be_vertex){ gx0, th - gy0, zw, abgr, u0, v0 };
-		q[3] = (struct be_vertex){ gx1, th - gy0, zw, abgr, u1, v0 };
+		q[0] = (struct be_vertex){ gx0, th - gy1, zw, abgr, u0, v1, s0, t1 };
+		q[1] = (struct be_vertex){ gx1, th - gy1, zw, abgr, u1, v1, s1, t1 };
+		q[2] = (struct be_vertex){ gx0, th - gy0, zw, abgr, u0, v0, s0, t0 };
+		q[3] = (struct be_vertex){ gx1, th - gy0, zw, abgr, u1, v0, s1, t0 };
 	}
-	if ((c->bstate.flags & BE_TEXTURE) && c->bstate.tex && c->bstate.tex->levels == 1 &&
+	if ((c->bstate.flags & BE_TEXTURE) && !(c->bstate.flags & BE_TEXTURE1) &&
+	    c->bstate.tex && c->bstate.tex->levels == 1 &&
 	    (c->bstate.tex->min_filter == GL_LINEAR || c->bstate.tex->mag_filter == GL_LINEAR))
 		exact = sp_exact_nearest(q, c->bstate.tex);
 	gl_draw_flush_out(c);

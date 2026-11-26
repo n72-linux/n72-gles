@@ -40,7 +40,8 @@ typedef float mat4[16];		/* column major, as GL */
 struct be_vertex {
 	float x, y, z;		/* z in [0, 1] */
 	uint32_t abgr;		/* colour, red in the low byte */
-	float u, v;		/* texture unit 0, in texture units (0..1 = once) */
+	float u, v;		/* texture stage 0, in texture units (0..1 = once) */
+	float u1, v1;		/* texture stage 1 (when BE_TEXTURE1) */
 };
 
 /* Primitive kinds a backend draws (after CPU clipping). */
@@ -57,10 +58,23 @@ enum be_prim {
 #define BE_TEXTURE	(1u << 4)
 #define BE_COLOR_WRITE	(1u << 5)
 #define BE_SMOOTH	(1u << 6)	/* Gouraud (else flat: all vertices carry the same colour anyway) */
+#define BE_TEXTURE1	(1u << 7)	/* second texture stage active (FMT_XYZCUV2) */
 #define BE_STENCIL	(1u << 8)	/* software backend only (MBX Lite has no HW stencil) */
 #define BE_POLY_OFFSET	(1u << 9)
 
 struct gl_texture;
+
+/* GL_COMBINE state for one texture stage. */
+struct be_tex_combine {
+	uint8_t rgb_op;		/* 0 REPLACE, 1 MODULATE, 2 ADD, 3 ADD_SIGNED, 4 INTERPOLATE, 5 SUBTRACT, 6 DOT3_RGB, 7 DOT3_RGBA */
+	uint8_t alpha_op;	/* 0 REPLACE, 1 MODULATE, 2 ADD, 3 ADD_SIGNED, 4 INTERPOLATE, 5 SUBTRACT */
+	uint8_t src_rgb[3];	/* 0 PRIMARY_COLOR, 1 PREVIOUS, 2 TEXTURE, 3 CONSTANT */
+	uint8_t src_alpha[3];
+	uint8_t op_rgb[3];	/* 0 SRC_COLOR, 1 ONE_MINUS_SRC_COLOR, 2 SRC_ALPHA, 3 ONE_MINUS_SRC_ALPHA */
+	uint8_t op_alpha[3];	/* 2 SRC_ALPHA, 3 ONE_MINUS_SRC_ALPHA */
+	uint8_t rgb_scale;	/* 0 = 1x, 1 = 2x, 2 = 4x */
+	uint8_t alpha_scale;	/* 0 = 1x, 1 = 2x, 2 = 4x */
+};
 
 struct be_state {
 	uint32_t flags;
@@ -69,11 +83,16 @@ struct be_state {
 	uint8_t blend_dst;
 	uint8_t alpha_func;	/* 0..7 */
 	uint8_t alpha_ref;	/* 0..255 */
-	uint8_t tex_env;	/* 0 MODULATE 1 DECAL 2 BLEND 3 REPLACE 4 ADD */
+	uint8_t tex_env;	/* 0 MODULATE 1 DECAL 2 BLEND 3 REPLACE 4 ADD 5 COMBINE */
+	uint8_t tex1_env;
 	int16_t poly_offset;	/* units, clamped */
-	uint32_t env_color;	/* ABGR */
-	struct gl_texture *tex;	/* unit 0's texture when BE_TEXTURE */
+	uint32_t env_color;	/* stage 0 env colour, ABGR */
+	uint32_t env_color1;	/* stage 1 env colour, ABGR */
+	struct gl_texture *tex;	/* stage 0's texture when BE_TEXTURE */
+	struct gl_texture *tex1;/* stage 1's texture when BE_TEXTURE1 */
 	uint32_t tex_gen;	/* tex->gen when BE_TEXTURE (catches parameter/storage changes on the same texture) */
+	uint32_t tex1_gen;
+	struct be_tex_combine combine[2];
 	int scissor_x, scissor_y, scissor_w, scissor_h;	/* in target pixels, y down; w <= 0: off */
 	uint8_t stencil_func;	/* 0..7 */
 	uint8_t stencil_ref;
@@ -165,6 +184,8 @@ struct be_tl_light {
 #define BE_TL_CULL_CW		(1u << 5)	/* cull triangles that are clockwise in the target */
 #define BE_TL_CULL_CCW		(1u << 6)
 #define BE_TL_TEX_PLAIN		(1u << 7)	/* identity tex matrix and 1:1 storage scale (skip tex_rows) */
+#define BE_TL_TEX1		(1u << 8)	/* texture coordinates for unit 1 */
+#define BE_TL_TEX1_PLAIN	(1u << 9)	/* identity tex1 matrix and 1:1 storage scale */
 
 struct be_tl {
 	uint32_t flags;
@@ -173,11 +194,12 @@ struct be_tl {
 	float vp[6];			/* window transform: x offset, x scale, y offset, y scale, z offset, z scale */
 	float color[4];			/* unlit without a colour array */
 	float tex_rows[8];		/* u = row 0 . (s t r q), v = row 1 . (s t r q); storage scale included */
+	float tex1_rows[8];		/* unit 1 texture coordinate transform rows */
 	float base[4];			/* lit: colour before the lights, alpha (colour material: scene + light ambient, 1) */
 	float emission[4];		/* colour material: added to colour * base; w = 0 */
 	float shininess;
 	int nlights;
-	struct be_tl_attr pos, nrm, col, tex;
+	struct be_tl_attr pos, nrm, col, tex, tex1;
 	GLenum mode;			/* GL_TRIANGLES, GL_TRIANGLE_STRIP, GL_TRIANGLE_FAN */
 	int first, count;
 	const uint8_t *idx8;
@@ -476,6 +498,9 @@ struct gl_context {
 	vec4 tex_env_color[GLES_MAX_TEX_UNITS];
 	uint32_t tex_env_color_abgr[GLES_MAX_TEX_UNITS];
 	GLenum tex_env_combine_rgb[GLES_MAX_TEX_UNITS], tex_env_combine_alpha[GLES_MAX_TEX_UNITS];
+	GLenum tex_env_src_rgb[GLES_MAX_TEX_UNITS][3], tex_env_src_alpha[GLES_MAX_TEX_UNITS][3];
+	GLenum tex_env_op_rgb[GLES_MAX_TEX_UNITS][3], tex_env_op_alpha[GLES_MAX_TEX_UNITS][3];
+	float tex_env_rgb_scale[GLES_MAX_TEX_UNITS], tex_env_alpha_scale[GLES_MAX_TEX_UNITS];
 	GLboolean tex_coord_replace[GLES_MAX_TEX_UNITS];
 
 	/* clip planes (eye space) */
@@ -484,7 +509,9 @@ struct gl_context {
 	/* derived backend state (rebuilt when state_dirty) */
 	struct be_state bstate;
 	int state_dirty;		/* bit 0: en_blend / en_tex[0] changed; bit 1: any other bstate input changed */
-	GLboolean bstate_en_blend, bstate_en_tex0;	/* en_blend / en_tex[0] when bstate was last built */
+	GLboolean bstate_en_blend, bstate_en_tex0, bstate_en_tex1;
+	int active_tex_map[GLES_MAX_TEX_UNITS];	/* hw stage -> GL texture unit index */
+	int n_active_tex;
 	/* bstate as last given to the backend: gen counts rebuilds; sent_epoch is the backend's state_epoch then */
 	uint32_t bstate_gen, bstate_sent_gen, bstate_sent_epoch;
 	struct backend *bstate_sent_be;
@@ -510,7 +537,8 @@ struct xvert {
 	float x, y, z, w;	/* clip coordinates */
 	float r, g, b, a;	/* lit / array colour */
 	float br, bg, bb, ba;	/* back-face lit colour (GL_LIGHT_MODEL_TWO_SIDE) */
-	float u, v;		/* unit 0 texcoords after the texture matrix */
+	float u, v;		/* stage 0 texcoords after the texture matrix */
+	float u1, v1;		/* stage 1 texcoords after the texture matrix */
 	float fog;		/* fog factor f (1 = no fog) */
 	uint32_t oc;		/* outcode: bits 0-5 strict planes, bit 8+ guard band */
 };
@@ -618,7 +646,7 @@ void gl_update_matrices(struct gl_context *c);
 struct gl_texture *gl_tex_lookup(struct gl_context *c, GLuint name);
 void gl_tex_destroy_all(struct gl_context *c);
 int gl_tex_class_of(enum be_texfmt f);
-void gl_tex_unit0_prepare(struct gl_context *c);
+void gl_tex_units_prepare(struct gl_context *c);
 
 /* gl_light.c */
 void gl_light_init(struct gl_context *c);

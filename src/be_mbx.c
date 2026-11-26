@@ -47,13 +47,22 @@
 #include <n72mbxmem.h>
 #include "pixfmt.h"
 
-/* texture combine words [unit 0][class][env] */
-static const uint32_t combine_tab[5][5] = {
-	{ 0xc6084610, 0xc6087610, 0xc6084610, 0xc6087610, 0xc6084610 },	/* A8 */
-	{ 0x86086610, 0xd6086610, 0x84e06610, 0xd6086610, 0xc6806610 },	/* L8 */
-	{ 0x86084610, 0xd6086610, 0x84e04610, 0xd6087610, 0xc6804610 },	/* LA88 */
-	{ 0x86086610, 0xd6086610, 0x84e06610, 0xd6086610, 0xc6806610 },	/* RGB */
-	{ 0x86084610, 0xb1846610, 0x84e04610, 0xd6087610, 0xc6804610 },	/* RGBA */
+/* texture combine words [unit][class][env] */
+static const uint32_t combine_tab[2][5][5] = {
+	{
+		{ 0xc6084610, 0xc6087610, 0xc6084610, 0xc6087610, 0xc6084610 },	/* A8 */
+		{ 0x86086610, 0xd6086610, 0x84e06610, 0xd6086610, 0xc6806610 },	/* L8 */
+		{ 0x86084610, 0xd6086610, 0x84e04610, 0xd6087610, 0xc6804610 },	/* LA88 */
+		{ 0x86086610, 0xd6086610, 0x84e06610, 0xd6086610, 0xc6806610 },	/* RGB */
+		{ 0x86084610, 0xb1846610, 0x84e04610, 0xd6087610, 0xc6804610 },	/* RGBA */
+	},
+	{
+		{ 0xce084e10, 0xce087610, 0xce084e10, 0xce087610, 0xce084e10 },	/* A8 */
+		{ 0x8e086e10, 0xd6086e10, 0x8ce06e10, 0xd6086e10, 0xce806e10 },	/* L8 */
+		{ 0x8e084e10, 0xd6086e10, 0x8ce04e10, 0xd6087610, 0xce804e10 },	/* LA88 */
+		{ 0x8e086e10, 0xd6086e10, 0x8ce06e10, 0xd6086e10, 0xce806e10 },	/* RGB */
+		{ 0x8e084e10, 0xb3846e10, 0x8ce04e10, 0xd6087610, 0xce804e10 },	/* RGBA */
+	},
 };
 
 static const uint32_t texfmt_bits[] = {
@@ -149,6 +158,7 @@ static void preamble(struct mbx_backend *m)
 	m->drew = 0;
 	m->scene_depth = 0;
 	m->have_state = 0;
+	m->last_ntex = 0;
 	m->b.state_epoch++;
 	m->block_tris = 0;
 	m->block_strip = 0;
@@ -165,19 +175,25 @@ static void preamble(struct mbx_backend *m)
 	memset(m->tl_const_ok, 0, sizeof(m->tl_const_ok));
 }
 
-static void emit_state(struct mbx_backend *m, uint32_t isp, uint32_t tsp, const uint32_t *tex, uint32_t fmt)
+static void emit_state(struct mbx_backend *m, uint32_t isp, uint32_t tsp, const uint32_t *tex,
+		       int ntex, uint32_t fmt)
 {
-	int textured = tex != NULL;
+	int same_tex = 1;
 
-	if (m->have_state && isp == m->last_isp && tsp == m->last_tsp && fmt == m->last_fmt &&
-	    (!textured || (tex[0] == m->last_tex[0] && tex[1] == m->last_tex[1] && tex[2] == m->last_tex[2])))
+	if (ntex != m->last_ntex)
+		same_tex = 0;
+	else if (ntex >= 1 && (tex[0] != m->last_tex[0] || tex[1] != m->last_tex[1] || tex[2] != m->last_tex[2]))
+		same_tex = 0;
+	else if (ntex >= 2 && (tex[3] != m->last_tex[3] || tex[4] != m->last_tex[4] || tex[5] != m->last_tex[5]))
+		same_tex = 0;
+	if (m->have_state && isp == m->last_isp && tsp == m->last_tsp && fmt == m->last_fmt && same_tex)
 		return;
 	mbx_end_block(m);
 	mbx_reserve(m, 24);
-	put(m, 0x10000000 | 0x63 | (textured ? 0x4 : 0));
+	put(m, 0x10000000u | 0x63u | (ntex >= 1 ? 0x4u : 0) | (ntex >= 2 ? 0x8u : 0));
 	put(m, isp);
 	put(m, tsp);
-	if (textured) {
+	if (ntex >= 1) {
 		put(m, tex[0]);
 		put(m, tex[1]);
 		put(m, tex[2]);
@@ -185,11 +201,20 @@ static void emit_state(struct mbx_backend *m, uint32_t isp, uint32_t tsp, const 
 		m->last_tex[1] = tex[1];
 		m->last_tex[2] = tex[2];
 	}
+	if (ntex >= 2) {
+		put(m, tex[3]);
+		put(m, tex[4]);
+		put(m, tex[5]);
+		m->last_tex[3] = tex[3];
+		m->last_tex[4] = tex[4];
+		m->last_tex[5] = tex[5];
+	}
 	put(m, fmt);
 	put(m, 0);
 	m->last_isp = isp;
 	m->last_tsp = tsp;
 	m->last_fmt = fmt;
+	m->last_ntex = ntex;
 	m->have_state = 1;
 }
 
@@ -486,15 +511,159 @@ static void mbx_tex_dirty(struct backend *b, struct gl_texture *t)
 	mbx_clean(m->fd, &buf, 0, t->store_size);
 }
 
-static void tex_words(struct mbx_backend *m, const struct be_state *s, uint32_t *w, int *passes)
+/*
+ * Build a hardware TSP combine word (word 3 of a texture unit state) for GL_COMBINE.
+ * Hardware computes (A * B) <op> (C * D) separately for Color [31:15] and Alpha [14:0].
+ */
+static inline uint32_t comb_a_rgb(uint32_t src)
 {
-	const struct gl_texture *t = s->tex;
-	uint32_t w1, w2, mode, min_bits = 0, d_adjust;
+	return src == 3 ? 0u : src;	/* CONST->0, PREV->1, TEX->2 */
+}
+
+static uint32_t mbx_combine_word(int unit, const struct be_tex_combine *cb, int *use_env, int *is_dot3)
+{
+	uint32_t s[3], o[3], cw = 0, aw = 0;
+	uint32_t a = 3, b = 0, c = 3, d = 0, inv = 0, op = cb->rgb_scale;
+	int k, nargs = cb->rgb_op == 0 ? 1 : cb->rgb_op == 4 ? 3 : 2;
+
+	for (k = 0; k < 3; k++) {
+		s[k] = (!unit && cb->src_rgb[k] == 1) ? 0u : cb->src_rgb[k];
+		o[k] = cb->op_rgb[k];
+		if (k < nargs && s[k] == 3)
+			*use_env = 1;
+	}
+	switch (cb->rgb_op) {
+	case 0:	/* REPLACE */
+		a = 3; b = (o[0] >= 2 ? 4u : 0u) | s[0]; c = 3; d = 0;
+		inv = (uint32_t)((o[0] & 1u) << 2) | 2u;	/* invB=inv0, invC=1 */
+		break;
+	case 1:	/* MODULATE */
+	case 6:	/* DOT3_RGB */
+	case 7: {	/* DOT3_RGBA */
+		int ca0 = (s[0] != 0 && o[0] < 2), ca1 = (s[1] != 0 && o[1] < 2);
+		uint32_t u0 = s[0], op0 = o[0], u1 = s[1], op1 = o[1];
+
+		if (!ca0 && ca1) {
+			u0 = s[1]; op0 = o[1];
+			u1 = s[0]; op1 = o[0];
+			ca0 = 1;
+		}
+		if (ca0) {
+			a = comb_a_rgb(u0);
+			b = (op1 >= 2 ? 4u : 0u) | u1;
+			c = 3;
+			d = cb->rgb_op == 6 ? 3u : cb->rgb_op == 7 ? 1u : 0u;
+			inv = (uint32_t)((op0 & 1u) << 3) | (uint32_t)((op1 & 1u) << 2) | 2u;
+		} else {
+			/* primary RGB * something (including primary * primary) */
+			if (u0 != 0 && u1 == 0 && op1 < 2) {
+				uint32_t ts = u0, to = op0; u0 = u1; op0 = op1; u1 = ts; op1 = to;
+			}
+			a = 3; b = 0; c = u0;
+			d = (op1 >= 2 ? 4u : 0u) | u1;
+			inv = 8u | (uint32_t)((op0 & 1u) << 1) | (op1 & 1u);	/* invA=1 -> 0 + C*D */
+			if (cb->rgb_op >= 6) {
+				/* DOT3 with PRIM as arg0: swap into TEX slot not needed, A=3,invA=1 */
+				op = cb->rgb_scale;
+			}
+		}
+		if (cb->rgb_op >= 6)
+			*is_dot3 = 1;
+		break;
+	}
+	case 2:	/* ADD */
+	case 3:	/* ADD_SIGNED */
+	case 5:	/* SUBTRACT */
+		a = 3; b = (o[0] >= 2 ? 4u : 0u) | s[0];
+		c = 3; d = (o[1] >= 2 ? 4u : 0u) | s[1];
+		inv = (uint32_t)((o[0] & 1u) << 2) | (o[1] & 1u);
+		if (cb->rgb_op == 3)
+			op = 4u | cb->rgb_scale;
+		else if (cb->rgb_op == 5)
+			op = 3u;
+		break;
+	case 4: {	/* INTERPOLATE: s0*s2 + s1*(1-s2) */
+		uint32_t ca0 = (s[0] != 0 && o[0] < 2), cc1 = (s[1] != 3 && o[1] < 2);
+		uint32_t ca1 = (s[1] != 0 && o[1] < 2), cc0 = (s[0] != 3 && o[0] < 2);
+		uint32_t b2 = (o[2] >= 2 ? 4u : 0u) | s[2], i2 = o[2] & 1u;
+
+		if (ca0 && cc1) {
+			a = comb_a_rgb(s[0]); b = b2; c = s[1]; d = b2;
+			inv = (uint32_t)((o[0] & 1u) << 3) | (i2 << 2) | (uint32_t)((o[1] & 1u) << 1) | (i2 ^ 1u);
+		} else if (ca1 && cc0) {
+			a = comb_a_rgb(s[1]); b = b2; c = s[0]; d = b2;
+			inv = (uint32_t)((o[1] & 1u) << 3) | ((i2 ^ 1u) << 2) | (uint32_t)((o[0] & 1u) << 1) | i2;
+		} else {
+			/* fallback modulate */
+			a = 2; b = 0; c = 3; d = 0; inv = 2; op = 0;
+		}
+		break;
+	}
+	}
+	cw = a << 30 | b << 27 | c << 25 | d << 22 | inv << 18 | (op & 7u) << 15;
+	if (cb->rgb_op == 7)
+		return cw | 0x0610u | (cb->rgb_scale & 3u);
+
+	nargs = cb->alpha_op == 0 ? 1 : cb->alpha_op == 4 ? 3 : 2;
+	for (k = 0; k < 3; k++) {
+		s[k] = (!unit && cb->src_alpha[k] == 1) ? 0u : cb->src_alpha[k];
+		o[k] = cb->op_alpha[k];
+		if (k < nargs && s[k] == 3)
+			*use_env = 1;
+	}
+	a = 3; b = 0; c = 3; d = 0; inv = 0; op = cb->alpha_scale;
+	switch (cb->alpha_op) {
+	case 0:	/* REPLACE */
+		a = 3; b = s[0]; c = 3; d = 0;
+		inv = (uint32_t)((o[0] & 1u) << 2) | 2u;
+		break;
+	case 1:	/* MODULATE */
+		if (s[0] != 3) {
+			a = s[0]; b = s[1]; c = 3; d = 0;
+			inv = (uint32_t)((o[0] & 1u) << 3) | (uint32_t)((o[1] & 1u) << 2) | 2u;
+		} else if (s[1] != 3) {
+			a = s[1]; b = s[0]; c = 3; d = 0;
+			inv = (uint32_t)((o[1] & 1u) << 3) | (uint32_t)((o[0] & 1u) << 2) | 2u;
+		} else {
+			a = 3; b = 3; c = 3; d = 0;
+			inv = (uint32_t)((o[0] & 1u) << 2) | 2u;
+		}
+		break;
+	case 2:	/* ADD */
+	case 3:	/* ADD_SIGNED */
+	case 5:	/* SUBTRACT */
+		a = 3; b = s[0]; c = 3; d = s[1];
+		inv = (uint32_t)((o[0] & 1u) << 2) | (o[1] & 1u);
+		if (cb->alpha_op == 3)
+			op = 4u | cb->alpha_scale;
+		else if (cb->alpha_op == 5)
+			op = 3u;
+		break;
+	case 4: {	/* INTERPOLATE */
+		uint32_t u0 = s[0], u1 = s[1], u2 = s[2], i0 = o[0] & 1u, i1 = o[1] & 1u, i2 = o[2] & 1u;
+
+		if (u0 != 3 && u1 != 3) {
+			a = u0; b = u2; c = u1; d = u2;
+			inv = (i0 << 3) | (i2 << 2) | (i1 << 1) | (i2 ^ 1u);
+		} else {
+			a = 2; b = 0; c = 3; d = 0; inv = 2; op = 0;
+		}
+		break;
+	}
+	}
+	aw = a << 13 | b << 11 | c << 9 | d << 7 | inv << 3 | (op & 7u);
+	return cw | aw;
+}
+
+static void tex_words(struct mbx_backend *m, const struct gl_texture *t, int unit, uint8_t mode,
+		      const struct be_tex_combine *cb, uint32_t *w, int *passes, int *use_env)
+{
+	uint32_t w1, w2, min_bits = 0, d_adjust;
 	int lw = t->lw, lh = t->lh;	/* storage is at least 8x8: the front end replicates smaller images */
 	int stride = mbx_level_stride(t, 0);
 	int mip_ok = t->levels > 1 && t->twiddled &&
 		     (t->mip_mask & ((1u << t->levels) - 1u)) == ((1u << t->levels) - 1u);
-	int max_level = 0;
+	int max_level = 0, is_dot3 = 0;
 
 	w1 = (t->wrap_s == GL_CLAMP_TO_EDGE ? 2u << 30 : 0) | (t->wrap_t == GL_CLAMP_TO_EDGE ? 2u << 28 : 0);
 	w1 |= (uint32_t)(lw - 3) << 24 | (uint32_t)(lh - 3) << 20 | texfmt_bits[t->fmt];
@@ -524,10 +693,17 @@ static void tex_words(struct mbx_backend *m, const struct be_state *s, uint32_t 
 	w2 = min_bits | d_adjust << 25 | (t->gpu >> 7);
 	if (!t->twiddled)
 		w2 |= ((uint32_t)stride & 0x7f0) << 14;
-	mode = s->tex_env;
+	if (mode == 5) {
+		w[2] = mbx_combine_word(unit, cb, use_env, &is_dot3);
+		if (is_dot3)
+			w1 |= 0x2000u;
+	} else {
+		if (mode == 2)
+			*use_env = 1;
+		w[2] = combine_tab[unit][t->texclass][mode];
+	}
 	w[0] = w1;
 	w[1] = w2;
-	w[2] = combine_tab[t->texclass][mode];
 	(void)m;
 }
 
@@ -537,10 +713,12 @@ static const uint8_t src_code[11] = { 0, 1, 0, 0, 4, 5, 6, 7, 2, 3, 0 };	/* be_s
 static const uint8_t dst_code[11] = { 0, 1, 2, 3, 4, 5, 6, 7, 0, 0, 0 };
 
 static void build_words(struct mbx_backend *m, const struct be_state *s, uint32_t *isp, uint32_t *tsp,
-			uint32_t *tex /* [6] */, uint32_t *fmt, uint32_t *hdr)
+			uint32_t *tex /* [6] */, int *ntex, uint32_t *fmt, uint32_t *hdr)
 {
 	uint32_t w = 0x200000;
-	int passes = 1, blend = (s->flags & BE_BLEND) != 0;
+	int passes = 0, blend = (s->flags & BE_BLEND) != 0, use_env0 = 0, use_env1 = 0;
+
+	*ntex = 0;
 
 	if (s->flags & BE_SMOOTH)
 		w |= 0x400000;
@@ -562,15 +740,26 @@ static void build_words(struct mbx_backend *m, const struct be_state *s, uint32_
 		*tsp = TSP_PLAIN;
 	}
 	if (s->flags & BE_TEXTURE) {
-		tex_words(m, s, tex, &passes);
+		int p0 = 1, p1 = 0;
+
+		tex_words(m, s->tex, 0, s->tex_env, &s->combine[0], tex, &p0, &use_env0);
+		*ntex = 1;
+		passes = p0;
+		*fmt = FMT_XYZCUV;
+		if ((s->flags & BE_TEXTURE1) && s->tex1) {
+			tex_words(m, s->tex1, 1, s->tex1_env, &s->combine[1], tex + 3, &p1, &use_env1);
+			*ntex = 2;
+			passes += p1;
+			w |= 0x10000u;	/* dual-texture bit */
+			*fmt = FMT_XYZCUV2;
+		}
 		w |= (uint32_t)passes << 17;
-		if (s->tex_env == 2) {	/* BLEND: env colour A6 R5 G5 B5 in the TSP word's low 21 bits */
-			uint32_t e = s->env_color;
+		if (use_env0 || use_env1) {	/* BLEND / CONSTANT: A6 R5 G5 B5 in TSP low 21 bits */
+			uint32_t e = use_env1 ? s->env_color1 : s->env_color;
 
 			*tsp |= (e >> 26) << 15 | ((e & 0xff) >> 3) << 10 | ((e >> 8 & 0xff) >> 3) << 5 |
 				((e >> 16 & 0xff) >> 3);
 		}
-		*fmt = FMT_XYZCUV;
 	} else {
 		*fmt = FMT_XYZC;
 	}
@@ -592,27 +781,26 @@ static void build_words(struct mbx_backend *m, const struct be_state *s, uint32_
 void mbx_state(struct backend *b, const struct be_state *s)
 {
 	struct mbx_backend *m = (struct mbx_backend *)b;
-	uint32_t isp, tsp, tex[3] = { 0 }, fmt, hdr;
+	uint32_t isp, tsp, tex[6] = { 0 }, fmt, hdr;
+	int ntex = 0, i;
 
 	m->cur_state = *s;
-	build_words(m, s, &isp, &tsp, tex, &fmt, &hdr);
+	build_words(m, s, &isp, &tsp, tex, &ntex, &fmt, &hdr);
 	m->cur_isp = isp;
 	m->cur_tsp = tsp;
 	m->cur_fmt = fmt;
-	m->cur_tex[0] = tex[0]; m->cur_tex[1] = tex[1]; m->cur_tex[2] = tex[2];
+	m->cur_ntex = ntex;
+	for (i = 0; i < 6; i++)
+		m->cur_tex[i] = tex[i];
 	apply_scissor(m, s);
-	/*
-	 * Do not emit a TA state block yet: hardware T&L draws (mbx_draw_tl)
-	 * emit their own with the VGP input format, and CPU-path draws
-	 * (mbx_draw) call emit_state() with m->cur_fmt. Emitting here made
-	 * every T&L draw send a useless CPU-path state block first.
-	 */
 	if (hdr != m->last_hdr) {
 		mbx_end_block(m);
 		m->last_hdr = hdr;
 	}
-	if (s->flags & BE_TEXTURE)
+	if ((s->flags & BE_TEXTURE) && s->tex)
 		s->tex->used_frame = b->frame_id;
+	if ((s->flags & BE_TEXTURE1) && s->tex1)
+		s->tex1->used_frame = b->frame_id;
 }
 
 /* ----------------------------------------------------------------- draw */
@@ -624,9 +812,13 @@ static inline void put_vertex(struct mbx_backend *m, const struct be_vertex *v, 
 	put(m, fbits(v->y));
 	put(m, fbits(v->z));
 	put(m, v->abgr);
-	if (fmt == FMT_XYZCUV) {
+	if (fmt == FMT_XYZCUV || fmt == FMT_XYZCUV2) {
 		put(m, fbits(v->u));
 		put(m, fbits(v->v));
+		if (fmt == FMT_XYZCUV2) {
+			put(m, fbits(v->u1));
+			put(m, fbits(v->v1));
+		}
 	}
 }
 
@@ -634,13 +826,13 @@ static void mbx_draw(struct backend *b, enum be_prim prim, const struct be_verte
 {
 	struct mbx_backend *m = (struct mbx_backend *)b;
 	uint32_t fmt = m->cur_fmt;
-	int vw = fmt == FMT_XYZCUV ? 7 : 5, i;
+	int vw = fmt == FMT_XYZCUV2 ? 9 : fmt == FMT_XYZCUV ? 7 : 5, i;
 
 	if (!b->frame_open)
 		return;
 	if (prim == BE_TRIANGLES && mbx_reserve(m, (uint32_t)n * vw + n / 3 * 4 + 32))
 		goto full;
-	emit_state(m, m->cur_isp, m->cur_tsp, (m->cur_state.flags & BE_TEXTURE) ? m->cur_tex : NULL, fmt);
+	emit_state(m, m->cur_isp, m->cur_tsp, m->cur_ntex ? m->cur_tex : NULL, m->cur_ntex, fmt);
 	m->drew = 1;
 	bb_draw(m);
 #ifdef N72_GLES_DEBUG
@@ -709,7 +901,7 @@ full:
 	/* stream full: render what we have and continue in a new scene */
 	mbx_end_block(m);
 	b->ops->flush(b);
-	if (mbx_reserve(m, (uint32_t)n * 8 + 64) == 0) {
+	if (mbx_reserve(m, (uint32_t)n * (uint32_t)vw + 64) == 0) {
 		mbx_state(b, &m->cur_state);
 		mbx_draw(b, prim, v, n, size);
 	}
@@ -722,9 +914,14 @@ static inline uint32_t *put_vertex_ptr(uint32_t *w, const struct be_vertex *v, u
 	w[2] = fbits(v->y);
 	w[3] = fbits(v->z);
 	w[4] = v->abgr;
-	if (fmt == FMT_XYZCUV) {
+	if (fmt == FMT_XYZCUV || fmt == FMT_XYZCUV2) {
 		w[5] = fbits(v->u);
 		w[6] = fbits(v->v);
+		if (fmt == FMT_XYZCUV2) {
+			w[7] = fbits(v->u1);
+			w[8] = fbits(v->v1);
+			return w + 9;
+		}
 		return w + 7;
 	}
 	return w + 5;
@@ -734,7 +931,7 @@ static void mbx_draw_quad(struct backend *b, const struct be_vertex q[4], int ex
 {
 	struct mbx_backend *m = (struct mbx_backend *)b;
 	uint32_t fmt = m->cur_fmt;
-	int vw = fmt == FMT_XYZCUV ? 7 : 5;
+	int vw = fmt == FMT_XYZCUV2 ? 9 : fmt == FMT_XYZCUV ? 7 : 5;
 	int textured = (m->cur_state.flags & BE_TEXTURE) != 0;
 	uint32_t tex1 = (textured && exact_nearest) ? (m->cur_tex[1] & ~0x80000000u) : m->cur_tex[1];
 	uint32_t *w;
@@ -757,11 +954,14 @@ static void mbx_draw_quad(struct backend *b, const struct be_vertex q[4], int ex
 		return;
 	}
 	if (!m->have_state || m->cur_isp != m->last_isp || m->cur_tsp != m->last_tsp || fmt != m->last_fmt ||
+	    m->cur_ntex != m->last_ntex ||
 	    (textured && (m->cur_tex[0] != m->last_tex[0] || tex1 != m->last_tex[1] ||
-			  m->cur_tex[2] != m->last_tex[2]))) {
-		uint32_t tex[3] = { m->cur_tex[0], tex1, m->cur_tex[2] };
+			  m->cur_tex[2] != m->last_tex[2])) ||
+	    (m->cur_ntex >= 2 && (m->cur_tex[3] != m->last_tex[3] || m->cur_tex[4] != m->last_tex[4] ||
+				  m->cur_tex[5] != m->last_tex[5]))) {
+		uint32_t tex[6] = { m->cur_tex[0], tex1, m->cur_tex[2], m->cur_tex[3], m->cur_tex[4], m->cur_tex[5] };
 
-		emit_state(m, m->cur_isp, m->cur_tsp, textured ? tex : NULL, fmt);
+		emit_state(m, m->cur_isp, m->cur_tsp, m->cur_ntex ? tex : NULL, m->cur_ntex, fmt);
 	}
 	m->drew = 1;
 	bb_draw(m);
@@ -875,6 +1075,7 @@ static void mbx_clear(struct backend *b, uint32_t mask, uint32_t abgr, float dep
 	}
 	put(m, 3);
 	m->have_state = 0;
+	m->last_ntex = 0;
 	m->b.state_epoch++;
 }
 

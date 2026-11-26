@@ -128,11 +128,108 @@ static uint32_t sample(const struct gl_texture *t, float u, float v, int linear)
 	}
 }
 
-/* texture environment on 0xAABBGGRR values */
-static uint32_t tex_env(const struct be_state *s, uint32_t frag, uint32_t tex)
+/* texture combine argument in [0, 255] */
+static inline int comb_arg(int ch, uint8_t src, uint8_t op, uint32_t prim, uint32_t prev,
+			   uint32_t tex, uint32_t env, int cls)
 {
-	uint32_t out = 0, env = s->env_color;
-	int i, cls = s->tex->texclass;
+	uint32_t v;
+	int val, has_alpha = cls == BE_TEXCLASS_A || cls == BE_TEXCLASS_LA || cls == BE_TEXCLASS_RGBA;
+
+	switch (src) {
+	case 0: v = prim; break;
+	case 1: v = prev; break;
+	case 2: v = tex; break;
+	default: v = env; break;
+	}
+	if (src == 2) {
+		if (!has_alpha)
+			v |= 0xff000000u;
+		if (cls == BE_TEXCLASS_A)
+			v &= 0xff000000u;
+	}
+	val = (op >= 2) ? (int)(v >> 24 & 0xffu) : (int)(v >> (ch * 8) & 0xffu);
+	return (op & 1) ? 255 - val : val;
+}
+
+static uint32_t tex_combine(const struct gl_texture *t, const struct be_tex_combine *cb,
+			    uint32_t env, int stage, uint32_t prim, uint32_t prev, uint32_t tex)
+{
+	uint32_t out = 0;
+	int cls = t->texclass, i, dot3 = 0;
+	uint8_t s_rgb[3], s_a[3];
+	int rscale = 1 << cb->rgb_scale, ascale = 1 << cb->alpha_scale;
+
+	for (i = 0; i < 3; i++) {
+		s_rgb[i] = (!stage && cb->src_rgb[i] == 1) ? 0 : cb->src_rgb[i];
+		s_a[i] = (!stage && cb->src_alpha[i] == 1) ? 0 : cb->src_alpha[i];
+	}
+	if (cb->rgb_op == 6 || cb->rgb_op == 7) {
+		float dp = 0.f;
+		int val;
+
+		for (i = 0; i < 3; i++) {
+			float a0 = comb_arg(i, s_rgb[0], cb->op_rgb[0], prim, prev, tex, env, cls) / 255.f;
+			float a1 = comb_arg(i, s_rgb[1], cb->op_rgb[1], prim, prev, tex, env, cls) / 255.f;
+
+			dp += (2.f * a0 - 1.f) * (2.f * a1 - 1.f);
+		}
+		dp *= (float)(1 << cb->rgb_scale);
+		val = (int)(dp * 255.f + 0.5f);
+		val = val < 0 ? 0 : val > 255 ? 255 : val;
+		dot3 = val;
+		if (cb->rgb_op == 7)
+			return (uint32_t)dot3 * 0x01010101u;
+		out = (uint32_t)dot3 | (uint32_t)dot3 << 8 | (uint32_t)dot3 << 16;
+	} else {
+		for (i = 0; i < 3; i++) {
+			int a0 = comb_arg(i, s_rgb[0], cb->op_rgb[0], prim, prev, tex, env, cls);
+			int a1 = comb_arg(i, s_rgb[1], cb->op_rgb[1], prim, prev, tex, env, cls);
+			int a2 = comb_arg(i, s_rgb[2], cb->op_rgb[2], prim, prev, tex, env, cls);
+			int r;
+
+			switch (cb->rgb_op) {
+			case 0: r = a0; break;					/* REPLACE */
+			case 1: r = (a0 * a1 + 127) / 255; break;		/* MODULATE */
+			case 2: r = a0 + a1; break;				/* ADD */
+			case 3: r = a0 + a1 - 128; break;			/* ADD_SIGNED */
+			case 4: r = (a0 * a2 + a1 * (255 - a2) + 127) / 255; break; /* INTERPOLATE */
+			default: r = a0 - a1; break;				/* SUBTRACT */
+			}
+			r *= rscale;
+			r = r < 0 ? 0 : r > 255 ? 255 : r;
+			out |= (uint32_t)r << (i * 8);
+		}
+	}
+	{
+		int a0 = comb_arg(3, s_a[0], cb->op_alpha[0], prim, prev, tex, env, cls);
+		int a1 = comb_arg(3, s_a[1], cb->op_alpha[1], prim, prev, tex, env, cls);
+		int a2 = comb_arg(3, s_a[2], cb->op_alpha[2], prim, prev, tex, env, cls);
+		int r;
+
+		switch (cb->alpha_op) {
+		case 0: r = a0; break;
+		case 1: r = (a0 * a1 + 127) / 255; break;
+		case 2: r = a0 + a1; break;
+		case 3: r = a0 + a1 - 128; break;
+		case 4: r = (a0 * a2 + a1 * (255 - a2) + 127) / 255; break;
+		default: r = a0 - a1; break;
+		}
+		r *= ascale;
+		r = r < 0 ? 0 : r > 255 ? 255 : r;
+		out |= (uint32_t)r << 24;
+	}
+	return out;
+}
+
+/* texture environment on 0xAABBGGRR values */
+static uint32_t tex_env(const struct gl_texture *t, uint8_t mode, const struct be_tex_combine *cb,
+			uint32_t env, int stage, uint32_t prim, uint32_t frag, uint32_t tex)
+{
+	uint32_t out = 0;
+	int i, cls = t->texclass;
+
+	if (mode == 5)
+		return tex_combine(t, cb, env, stage, prim, frag, tex);
 
 	for (i = 0; i < 4; i++) {
 		int sh = i * 8, cf = frag >> sh & 0xff, ct = tex >> sh & 0xff, ce = env >> sh & 0xff, r;
@@ -140,7 +237,7 @@ static uint32_t tex_env(const struct be_state *s, uint32_t frag, uint32_t tex)
 		int has_alpha = cls == BE_TEXCLASS_A || cls == BE_TEXCLASS_LA || cls == BE_TEXCLASS_RGBA;
 		int has_rgb = cls != BE_TEXCLASS_A;
 
-		switch (s->tex_env) {
+		switch (mode) {
 		case 3:	/* REPLACE */
 			r = alpha ? (has_alpha ? ct : cf) : (has_rgb ? ct : cf);
 			break;
@@ -231,7 +328,7 @@ static int depth_pass(int func, float z, float d)
 
 /* ----------------------------------------------------------- rasterise */
 
-struct frag_attr { float z, r, g, b, a, u, v; };
+struct frag_attr { float z, r, g, b, a, u, v, u1, v1; };
 
 static uint8_t stencil_apply_op(int op, uint8_t s, uint8_t ref)
 {
@@ -267,18 +364,25 @@ static int stencil_pass(int func, uint8_t ref, uint8_t val, uint8_t mask)
 static void shade_pixel(struct sw_backend *s, int x, int y, const struct frag_attr *f)
 {
 	const struct be_state *st = &s->st;
-	uint32_t *px = s->color + (size_t)y * s->stride + x, col, argb;
+	uint32_t *px = s->color + (size_t)y * s->stride + x, col, prim, argb;
 	float *dp = s->depth ? s->depth + (size_t)y * s->w + x : NULL;
 	uint8_t *sp = s->stencil ? s->stencil + (size_t)y * s->w + x : NULL;
 
 	if (st->scissor_w > 0 && (x < st->scissor_x || x >= st->scissor_x + st->scissor_w ||
 				  y < st->scissor_y || y >= st->scissor_y + st->scissor_h))
 		return;
-	col = pack_abgr(f->r, f->g, f->b, f->a);
-	if (st->flags & BE_TEXTURE) {
+	col = prim = pack_abgr(f->r, f->g, f->b, f->a);
+	if ((st->flags & BE_TEXTURE) && st->tex) {
 		int linear = st->tex->mag_filter == GL_LINEAR;
 
-		col = tex_env(st, col, sample(st->tex, f->u, f->v, linear));
+		col = tex_env(st->tex, st->tex_env, &st->combine[0], st->env_color, 0, prim, col,
+			      sample(st->tex, f->u, f->v, linear));
+		if ((st->flags & BE_TEXTURE1) && st->tex1) {
+			int linear1 = st->tex1->mag_filter == GL_LINEAR;
+
+			col = tex_env(st->tex1, st->tex1_env, &st->combine[1], st->env_color1, 1, prim, col,
+				      sample(st->tex1, f->u1, f->v1, linear1));
+		}
 	}
 	if (st->flags & BE_ALPHA_TEST) {
 		int a = col >> 24, ref = st->alpha_ref;
@@ -331,6 +435,8 @@ static void unpack(const struct be_vertex *v, struct frag_attr *a)
 	a->a = (v->abgr >> 24) / 255.f;
 	a->u = v->u;
 	a->v = v->v;
+	a->u1 = v->u1;
+	a->v1 = v->v1;
 }
 
 static void raster_tri(struct sw_backend *s, const struct be_vertex *v0, const struct be_vertex *v1,
@@ -375,7 +481,8 @@ static void raster_tri(struct sw_backend *s, const struct be_vertex *v0, const s
 				continue;
 			w0 /= area; w1 /= area; w2 /= area;
 #define I(f) (a0.f * w0 + a1.f * w1 + a2.f * w2)
-			f.z = I(z); f.r = I(r); f.g = I(g); f.b = I(b); f.a = I(a); f.u = I(u); f.v = I(v);
+			f.z = I(z); f.r = I(r); f.g = I(g); f.b = I(b); f.a = I(a);
+			f.u = I(u); f.v = I(v); f.u1 = I(u1); f.v1 = I(v1);
 #undef I
 			shade_pixel(s, x, y, &f);
 		}

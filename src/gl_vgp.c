@@ -260,8 +260,9 @@ int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 		const uint8_t *idx8, const uint16_t *idx16)
 {
 	struct be_tl *tl = &c->tl;
-	const struct gl_array *ca = &c->va_color, *na = &c->va_normal, *ta = &c->va_tex[0];
-	int textured = (c->bstate.flags & BE_TEXTURE) != 0, lit = c->en_lighting;
+	const struct gl_array *ca = &c->va_color, *na = &c->va_normal;
+	int textured = (c->bstate.flags & BE_TEXTURE) != 0, textured1 = (c->bstate.flags & BE_TEXTURE1) != 0;
+	int lit = c->en_lighting;
 
 	if (!c->opt_vgp || !c->be->ops->draw_tl || !c->target)
 		return 0;
@@ -304,30 +305,60 @@ int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 	}
 
 	if (textured) {
-		float us = c->bound[0]->u_scale, vs = c->bound[0]->v_scale;
+		int u0 = c->active_tex_map[0];
+		const struct gl_array *ta0 = &c->va_tex[u0];
+		float us = c->bound[u0]->u_scale, vs = c->bound[u0]->v_scale;
 
-		if (c->tex_identity[0] && us == 1.f && vs == 1.f) {
+		if (c->tex_identity[u0] && us == 1.f && vs == 1.f) {
 			tl->flags |= BE_TL_TEX_PLAIN;
 		} else {
-			const float *m = c->tex[0][c->tex_sp[0]];
+			const float *m = c->tex[u0][c->tex_sp[u0]];
 
 			if (m[3] != 0.f || m[7] != 0.f || m[11] != 0.f || m[15] != 1.f)
 				CPU(R_TEX_PROJ);
 			tl->tex_rows[0] = m[0] * us; tl->tex_rows[1] = m[4] * us; tl->tex_rows[2] = m[8] * us; tl->tex_rows[3] = m[12] * us;
 			tl->tex_rows[4] = m[1] * vs; tl->tex_rows[5] = m[5] * vs; tl->tex_rows[6] = m[9] * vs; tl->tex_rows[7] = m[13] * vs;
 		}
-		if (ta->enabled) {
-			if (ta->size > 3)
+		if (ta0->enabled) {
+			if (ta0->size > 3)
 				CPU(R_TEX_PROJ);
-			if (attr(&tl->tex, c, ta, 1))
+			if (attr(&tl->tex, c, ta0, 1))
 				CPU(R_TEX_TYPE);
 		} else {
-			if (c->texcoord[0][3] != 1.f)
+			if (c->texcoord[u0][3] != 1.f)
 				CPU(R_TEX_PROJ);
-			tl->tex.ptr = (const uint8_t *)c->texcoord[0];
+			tl->tex.ptr = (const uint8_t *)c->texcoord[u0];
 			tl->tex.stride = 0; tl->tex.type = 3; tl->tex.bytes = 12; tl->tex.words = 3; tl->tex.fill = 0;
 		}
 		tl->flags |= BE_TL_TEX;
+		if (textured1) {
+			int u1 = c->active_tex_map[1];
+			const struct gl_array *ta1 = &c->va_tex[u1];
+			float us1 = c->bound[u1]->u_scale, vs1 = c->bound[u1]->v_scale;
+
+			if (c->tex_identity[u1] && us1 == 1.f && vs1 == 1.f) {
+				tl->flags |= BE_TL_TEX1_PLAIN;
+			} else {
+				const float *m = c->tex[u1][c->tex_sp[u1]];
+
+				if (m[3] != 0.f || m[7] != 0.f || m[11] != 0.f || m[15] != 1.f)
+					CPU(R_TEX_PROJ);
+				tl->tex1_rows[0] = m[0] * us1; tl->tex1_rows[1] = m[4] * us1; tl->tex1_rows[2] = m[8] * us1; tl->tex1_rows[3] = m[12] * us1;
+				tl->tex1_rows[4] = m[1] * vs1; tl->tex1_rows[5] = m[5] * vs1; tl->tex1_rows[6] = m[9] * vs1; tl->tex1_rows[7] = m[13] * vs1;
+			}
+			if (ta1->enabled) {
+				if (ta1->size > 3)
+					CPU(R_TEX_PROJ);
+				if (attr(&tl->tex1, c, ta1, 1))
+					CPU(R_TEX_TYPE);
+			} else {
+				if (c->texcoord[u1][3] != 1.f)
+					CPU(R_TEX_PROJ);
+				tl->tex1.ptr = (const uint8_t *)c->texcoord[u1];
+				tl->tex1.stride = 0; tl->tex1.type = 3; tl->tex1.bytes = 12; tl->tex1.words = 3; tl->tex1.fill = 0;
+			}
+			tl->flags |= BE_TL_TEX1;
+		}
 	}
 
 	if (ca->enabled && (!lit || c->en_color_material)) {

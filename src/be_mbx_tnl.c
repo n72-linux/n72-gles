@@ -28,11 +28,13 @@ static void tl_ins(struct tl_prog *p, int op, int dst, int mask, vgp_src a, vgp_
 }
 
 /* What selects the program: the flags, the light count and which inputs exist. */
-static uint32_t tl_prog_key(const struct be_tl *tl, int tex_plain)
+static uint32_t tl_prog_key(const struct be_tl *tl, int tex_plain, int tex1_plain)
 {
 	return 0x80000000u |
 	       (tl->flags & (BE_TL_LIT | BE_TL_COLOR_MATERIAL | BE_TL_NORMALIZE | BE_TL_SPECULAR | BE_TL_TEX)) |
-	       (tl->col.ptr ? 1u << 8 : 0) | (tex_plain ? 1u << 9 : 0) | (uint32_t)tl->nlights << 12;
+	       (tl->flags & BE_TL_TEX1 ? 1u << 10 : 0) |
+	       (tl->col.ptr ? 1u << 8 : 0) | (tex_plain ? 1u << 9 : 0) |
+	       (tex1_plain ? 1u << 11 : 0) | (uint32_t)tl->nlights << 12;
 }
 
 /*
@@ -43,9 +45,9 @@ static uint32_t tl_prog_key(const struct be_tl *tl, int tex_plain)
  * [+ (N.H)^shininess * specular]. Temporaries start at zero for every vertex;
  * an instruction can read one constant register only.
  */
-static __attribute__((noinline)) void tl_build(struct tl_prog *p, const struct be_tl *tl, int tex_plain)
+static __attribute__((noinline)) void tl_build(struct tl_prog *p, const struct be_tl *tl, int tex_plain, int tex1_plain)
 {
-	const vgp_src pos = VGP_V(0), nrm = VGP_V(1), col = VGP_V(2), tc = VGP_V(3);
+	const vgp_src pos = VGP_V(0), nrm = VGP_V(1), col = VGP_V(2), tc = VGP_V(3), tc1 = VGP_V(4);
 	const vgp_src n = VGP_R(1), acc = VGP_R(2), t5 = VGP_R(5), t6 = VGP_R(6), t7 = VGP_R(7);
 	const vgp_src k_zero = VGP_SWZ(VGP_C(TL_C_K), VGP_XXXX), k_adj = VGP_SWZ(VGP_C(TL_C_K), VGP_YYYY);
 	int lit = (tl->flags & BE_TL_LIT) != 0, cm = (tl->flags & BE_TL_COLOR_MATERIAL) != 0;
@@ -70,6 +72,14 @@ static __attribute__((noinline)) void tl_build(struct tl_prog *p, const struct b
 		} else {
 			tl_ins(p, VGP_DP4, VGP_OT0, VGP_MX, tc, VGP_C(TL_C_TEX), 0);
 			tl_ins(p, VGP_DP4, VGP_OT0, VGP_MY, tc, VGP_C(TL_C_TEX + 1), 0);
+		}
+	}
+	if (tl->flags & BE_TL_TEX1) {
+		if (tex1_plain) {
+			tl_ins(p, VGP_MOV, VGP_OT1, VGP_MALL, tc1, 0, 0);
+		} else {
+			tl_ins(p, VGP_DP4, VGP_OT1, VGP_MX, tc1, VGP_C(TL_C_TEX1), 0);
+			tl_ins(p, VGP_DP4, VGP_OT1, VGP_MY, tc1, VGP_C(TL_C_TEX1 + 1), 0);
 		}
 	}
 	if (!lit) {
@@ -186,7 +196,7 @@ static void tl_send_mvp(struct mbx_backend *m, const float *mm)
 /* state block with our input format (and the window transform when it changed) */
 static void tl_state(struct mbx_backend *m, uint32_t fmt, const float *vp)
 {
-	int textured = (m->cur_state.flags & BE_TEXTURE) != 0;
+	int ntex = m->cur_ntex;
 	int send_vp = !m->tl_vp_ok ||
 		      fbits(m->tl_vp[0]) != fbits(vp[0]) || fbits(m->tl_vp[1]) != fbits(vp[1]) ||
 		      fbits(m->tl_vp[2]) != fbits(vp[2]) || fbits(m->tl_vp[3]) != fbits(vp[3]) ||
@@ -194,19 +204,18 @@ static void tl_state(struct mbx_backend *m, uint32_t fmt, const float *vp)
 	int i;
 
 	if (!send_vp && m->have_state && m->cur_isp == m->last_isp && m->cur_tsp == m->last_tsp && fmt == m->last_fmt &&
-	    (!textured || (m->cur_tex[0] == m->last_tex[0] && m->cur_tex[1] == m->last_tex[1] && m->cur_tex[2] == m->last_tex[2])))
+	    ntex == m->last_ntex &&
+	    (ntex < 1 || (m->cur_tex[0] == m->last_tex[0] && m->cur_tex[1] == m->last_tex[1] && m->cur_tex[2] == m->last_tex[2])) &&
+	    (ntex < 2 || (m->cur_tex[3] == m->last_tex[3] && m->cur_tex[4] == m->last_tex[4] && m->cur_tex[5] == m->last_tex[5])))
 		return;
-	put(m, 0x10000063 | (textured ? 0x4 : 0) | (send_vp ? 0x180 : 0));
+	put(m, 0x10000063 | (ntex >= 1 ? 0x4u : 0) | (ntex >= 2 ? 0x8u : 0) | (send_vp ? 0x180u : 0));
 	put(m, m->cur_isp);
 	put(m, m->cur_tsp);
-	if (textured) {
-		put(m, m->cur_tex[0]);
-		put(m, m->cur_tex[1]);
-		put(m, m->cur_tex[2]);
-		m->last_tex[0] = m->cur_tex[0];
-		m->last_tex[1] = m->cur_tex[1];
-		m->last_tex[2] = m->cur_tex[2];
+	for (i = 0; i < ntex * 3; i++) {
+		put(m, m->cur_tex[i]);
+		m->last_tex[i] = m->cur_tex[i];
 	}
+	m->last_ntex = ntex;
 	put(m, fmt);
 	put(m, 0);
 	if (send_vp) {
@@ -815,7 +824,8 @@ static __attribute__((noinline)) int tl_list_as_strips(const struct tl_src *s, i
 /* program, state block and constants of a draw: at most TL_SETUP_WORDS */
 #define TL_SETUP_WORDS	(3 + 2 * TL_MAX_INS + 16 + 5 * TL_NCONST)
 
-static __attribute__((noinline)) int tl_load_prog(struct mbx_backend *m, const struct be_tl *tl, uint32_t key, int tex_plain)
+static __attribute__((noinline)) int tl_load_prog(struct mbx_backend *m, const struct be_tl *tl, uint32_t key,
+						    int tex_plain, int tex1_plain)
 {
 	const struct tl_prog *p = NULL;
 	int i, k, start;
@@ -826,7 +836,7 @@ static __attribute__((noinline)) int tl_load_prog(struct mbx_backend *m, const s
 	if (!p) {
 		k = m->tl_built_next;
 		m->tl_built[k].key = 0;
-		tl_build(&m->tl_built[k].p, tl, tex_plain);
+		tl_build(&m->tl_built[k].p, tl, tex_plain, tex1_plain);
 		if (m->tl_built[k].p.err)
 			return -1;
 		m->tl_built[k].key = key;
@@ -874,7 +884,8 @@ static __attribute__((noinline)) void tl_setup_lit_consts(struct mbx_backend *m,
 		tl_consts(m, TL_C_LIGHT + 4 * i, tl->light[i].dir, 4);
 }
 
-static int tl_setup(struct mbx_backend *m, const struct be_tl *tl, uint32_t key, int tex_plain, uint32_t fmt)
+static int tl_setup(struct mbx_backend *m, const struct be_tl *tl, uint32_t key,
+		    int tex_plain, int tex1_plain, uint32_t fmt)
 {
 	int i;
 
@@ -882,7 +893,7 @@ static int tl_setup(struct mbx_backend *m, const struct be_tl *tl, uint32_t key,
 		if (m->tl_slot[i].key == key)
 			break;
 	if (i == m->tl_slots_used) {
-		i = tl_load_prog(m, tl, key, tex_plain);
+		i = tl_load_prog(m, tl, key, tex_plain, tex1_plain);
 		if (i < 0)
 			return -1;
 	}
@@ -892,6 +903,8 @@ static int tl_setup(struct mbx_backend *m, const struct be_tl *tl, uint32_t key,
 	tl_send_mvp(m, tl->mvp);
 	if ((tl->flags & BE_TL_TEX) && !tex_plain)
 		tl_consts(m, TL_C_TEX, tl->tex_rows, 2);
+	if ((tl->flags & BE_TL_TEX1) && !tex1_plain)
+		tl_consts(m, TL_C_TEX1, tl->tex1_rows, 2);
 	if (!m->tl_const_ok[TL_C_K]) {
 		uint32_t *w = &m->words[m->nwords];
 
@@ -954,7 +967,7 @@ static int tl_setup(struct mbx_backend *m, const struct be_tl *tl, uint32_t key,
 
 struct tl_mesh {
 	int count, first, ns;		/* what it was made for */
-	uint32_t stride[4], bytes[4];
+	uint32_t stride[5], bytes[5];
 	uint16_t *rep;			/* [count]: the first vertex equal to vertex i (i: none before) */
 	uint16_t *idx;			/* the triangles in strip order, three elements each */
 	int nidx;			/* 0: not worth it (too few shared vertices) */
@@ -1014,7 +1027,7 @@ static void tl_mesh_build(struct tl_mesh *me, const struct tl_src *s, int ns, in
 	uint8_t *used;
 
 	me->count = count; me->first = first; me->ns = ns;
-	for (i = 0; i < 4; i++) {
+	for (i = 0; i < 5; i++) {
 		me->stride[i] = (int)i < ns ? s[i].stride : 0;
 		me->bytes[i] = (int)i < ns ? s[i].bytes : 0;
 	}
@@ -1292,16 +1305,20 @@ static uint32_t *tl_strip_quad16(uint32_t *w, const struct tl_src *src, int natt
 int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 {
 	struct mbx_backend *m = (struct mbx_backend *)b;
-	struct tl_src src[4];
+	struct tl_src src[5];
 	int lit = (tl->flags & BE_TL_LIT) != 0, textured = (tl->flags & BE_TL_TEX) != 0;
-	int tex_plain, nattr = 0, vw = 1, i, count = tl->count, strips, quads = 0, aligned = 1, start, step, chunk, drawn = 0;
+	int textured1 = (tl->flags & BE_TL_TEX1) != 0;
+	int tex_plain, tex1_plain, nattr = 0, vw = 1, i, count = tl->count, strips, quads = 0, aligned = 1, start, step, chunk, drawn = 0;
 	uint32_t fmt, key, hdr, room, *w;
 	const uint16_t *idx16 = tl->idx16;
 	int win0_n = -1;
 
 	if (!b->frame_open || !tl->pos.ptr)
 		return -1;
-	if (textured != ((m->cur_state.flags & BE_TEXTURE) != 0) || (lit && !tl->nrm.ptr) || (textured && !tl->tex.ptr))
+	if (textured != ((m->cur_state.flags & BE_TEXTURE) != 0) ||
+	    textured1 != ((m->cur_state.flags & BE_TEXTURE1) != 0) ||
+	    (lit && !tl->nrm.ptr) || (textured && !tl->tex.ptr) ||
+	    (textured1 && (!tl->tex1.ptr || !textured)))
 		return -1;
 	if (tl->mode == GL_TRIANGLES && count != 6)
 		count -= count % 3;
@@ -1330,12 +1347,20 @@ int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 		fmt |= (uint32_t)tl->tex.type << 12;
 		ADD_ATTR(tl->tex);
 	}
+	if (textured1) {
+		fmt |= (uint32_t)tl->tex1.type << 16;
+		ADD_ATTR(tl->tex1);
+	}
 #undef ADD_ATTR
 	tex_plain = textured && ((tl->flags & BE_TL_TEX_PLAIN) ||
 		    (tl->tex_rows[0] == 1.f && tl->tex_rows[1] == 0.f && tl->tex_rows[2] == 0.f &&
 		     tl->tex_rows[3] == 0.f && tl->tex_rows[4] == 0.f && tl->tex_rows[5] == 1.f &&
 		     tl->tex_rows[6] == 0.f && tl->tex_rows[7] == 0.f));
-	key = tl_prog_key(tl, tex_plain);
+	tex1_plain = textured1 && ((tl->flags & BE_TL_TEX1_PLAIN) ||
+		     (tl->tex1_rows[0] == 1.f && tl->tex1_rows[1] == 0.f && tl->tex1_rows[2] == 0.f &&
+		      tl->tex1_rows[3] == 0.f && tl->tex1_rows[4] == 0.f && tl->tex1_rows[5] == 1.f &&
+		      tl->tex1_rows[6] == 0.f && tl->tex1_rows[7] == 0.f));
+	key = tl_prog_key(tl, tex_plain, tex1_plain);
 	strips = tl->mode == GL_TRIANGLES && (tl->idx16 || tl->idx8) && m->opt_tl_strips;	/* an indexed list as strips */
 	if (tl->mode == GL_TRIANGLES && !tl->idx16 && !tl->idx8 && m->opt_tl_strips && m->opt_tl_quads) {
 		const struct tl_mesh *me = NULL;
@@ -1409,7 +1434,7 @@ int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 			if (mbx_reserve(m, need))
 				return drawn ? 0 : -1;
 		}
-		if (tl_setup(m, tl, key, tex_plain, fmt))
+		if (tl_setup(m, tl, key, tex_plain, tex1_plain, fmt))
 			return drawn ? 0 : -1;
 		m->drew = 1;
 		bb_draw(m);

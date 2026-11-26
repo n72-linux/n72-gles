@@ -173,22 +173,26 @@ static void tex_before_modify(struct gl_context *c, struct gl_texture *t)
 	t->ext.valid = 0;	/* (as a render target: no longer what the scenes left) */
 }
 
-/* The texture of unit 0 is about to be used: push pending CPU writes. */
-void gl_tex_unit0_prepare(struct gl_context *c)
+/* Textures of enabled units are about to be used: push pending CPU writes. */
+void gl_tex_units_prepare(struct gl_context *c)
 {
-	struct gl_texture *t = c->bound[0];
+	int u;
 
-	if (!c->en_tex[0])
-		return;
-	if (!t)
-		t = &c->default_tex[0];
-	if (c->bound[0] != t) {
-		c->bound[0] = t;	/* (default texture object) */
-		c->state_dirty |= 2;
-	}
-	if (t->dirty && t->store) {
-		c->be->ops->tex_dirty(c->be, t);
-		t->dirty = 0;
+	for (u = 0; u < GLES_MAX_TEX_UNITS; u++) {
+		struct gl_texture *t;
+
+		if (!c->en_tex[u])
+			continue;
+		t = c->bound[u];
+		if (!t) {
+			t = &c->default_tex[u];
+			c->bound[u] = t;
+			c->state_dirty |= 2;
+		}
+		if (t->dirty && t->store) {
+			c->be->ops->tex_dirty(c->be, t);
+			t->dirty = 0;
+		}
 	}
 }
 
@@ -1659,6 +1663,33 @@ GL_API void GL_APIENTRY glGetTexParameterxv(GLenum target, GLenum pname, GLfixed
 
 /* --------------------------------------------------------------- env */
 
+static int comb_op_valid(GLenum op, int alpha)
+{
+	switch (op) {
+	case GL_REPLACE: case GL_MODULATE: case GL_ADD:
+	case GL_ADD_SIGNED: case GL_INTERPOLATE: case GL_SUBTRACT:
+		return 1;
+	case GL_DOT3_RGB: case GL_DOT3_RGBA:
+		return !alpha;
+	default:
+		return 0;
+	}
+}
+
+static int comb_src_valid(GLenum s)
+{
+	return s == GL_TEXTURE || s == GL_CONSTANT || s == GL_PRIMARY_COLOR || s == GL_PREVIOUS;
+}
+
+static int comb_operand_valid(GLenum op, int alpha)
+{
+	if (op == GL_SRC_ALPHA || op == GL_ONE_MINUS_SRC_ALPHA)
+		return 1;
+	if (!alpha && (op == GL_SRC_COLOR || op == GL_ONE_MINUS_SRC_COLOR))
+		return 1;
+	return 0;
+}
+
 GL_API void GL_APIENTRY glTexEnvfv(GLenum target, GLenum pname, const GLfloat *v)
 {
 	struct gl_context *c = gl_cur;
@@ -1688,13 +1719,46 @@ GL_API void GL_APIENTRY glTexEnvfv(GLenum target, GLenum pname, const GLfloat *v
 		c->tex_env_color_abgr[u] = pack_abgr(c->tex_env_color[u][0], c->tex_env_color[u][1],
 						     c->tex_env_color[u][2], c->tex_env_color[u][3]);
 		break;
-	case GL_COMBINE_RGB: c->tex_env_combine_rgb[u] = (GLenum)v[0]; break;
-	case GL_COMBINE_ALPHA: c->tex_env_combine_alpha[u] = (GLenum)v[0]; break;
-	case GL_RGB_SCALE: case GL_ALPHA_SCALE: case GL_SRC0_RGB: case GL_SRC1_RGB: case GL_SRC2_RGB:
-	case GL_SRC0_ALPHA: case GL_SRC1_ALPHA: case GL_SRC2_ALPHA: case GL_OPERAND0_RGB:
-	case GL_OPERAND1_RGB: case GL_OPERAND2_RGB: case GL_OPERAND0_ALPHA: case GL_OPERAND1_ALPHA:
-	case GL_OPERAND2_ALPHA:
-		break;		/* GL_COMBINE is accepted but rendered as MODULATE */
+	case GL_COMBINE_RGB:
+		if (!comb_op_valid((GLenum)v[0], 0))
+			GL_ERR(GL_INVALID_ENUM);
+		c->tex_env_combine_rgb[u] = (GLenum)v[0];
+		break;
+	case GL_COMBINE_ALPHA:
+		if (!comb_op_valid((GLenum)v[0], 1))
+			GL_ERR(GL_INVALID_ENUM);
+		c->tex_env_combine_alpha[u] = (GLenum)v[0];
+		break;
+	case GL_SRC0_RGB: case GL_SRC1_RGB: case GL_SRC2_RGB:
+		if (!comb_src_valid((GLenum)v[0]))
+			GL_ERR(GL_INVALID_ENUM);
+		c->tex_env_src_rgb[u][pname - GL_SRC0_RGB] = (GLenum)v[0];
+		break;
+	case GL_SRC0_ALPHA: case GL_SRC1_ALPHA: case GL_SRC2_ALPHA:
+		if (!comb_src_valid((GLenum)v[0]))
+			GL_ERR(GL_INVALID_ENUM);
+		c->tex_env_src_alpha[u][pname - GL_SRC0_ALPHA] = (GLenum)v[0];
+		break;
+	case GL_OPERAND0_RGB: case GL_OPERAND1_RGB: case GL_OPERAND2_RGB:
+		if (!comb_operand_valid((GLenum)v[0], 0))
+			GL_ERR(GL_INVALID_ENUM);
+		c->tex_env_op_rgb[u][pname - GL_OPERAND0_RGB] = (GLenum)v[0];
+		break;
+	case GL_OPERAND0_ALPHA: case GL_OPERAND1_ALPHA: case GL_OPERAND2_ALPHA:
+		if (!comb_operand_valid((GLenum)v[0], 1))
+			GL_ERR(GL_INVALID_ENUM);
+		c->tex_env_op_alpha[u][pname - GL_OPERAND0_ALPHA] = (GLenum)v[0];
+		break;
+	case GL_RGB_SCALE:
+		if (v[0] != 1.f && v[0] != 2.f && v[0] != 4.f)
+			GL_ERR(GL_INVALID_VALUE);
+		c->tex_env_rgb_scale[u] = v[0];
+		break;
+	case GL_ALPHA_SCALE:
+		if (v[0] != 1.f && v[0] != 2.f && v[0] != 4.f)
+			GL_ERR(GL_INVALID_VALUE);
+		c->tex_env_alpha_scale[u] = v[0];
+		break;
 	default:
 		GL_ERR(GL_INVALID_ENUM);
 	}
@@ -1759,6 +1823,16 @@ GL_API void GL_APIENTRY glGetTexEnvfv(GLenum target, GLenum pname, GLfloat *v)
 	case GL_TEXTURE_ENV_COLOR: memcpy(v, c->tex_env_color[u], 16); break;
 	case GL_COMBINE_RGB: v[0] = (float)c->tex_env_combine_rgb[u]; break;
 	case GL_COMBINE_ALPHA: v[0] = (float)c->tex_env_combine_alpha[u]; break;
+	case GL_SRC0_RGB: case GL_SRC1_RGB: case GL_SRC2_RGB:
+		v[0] = (float)c->tex_env_src_rgb[u][pname - GL_SRC0_RGB]; break;
+	case GL_SRC0_ALPHA: case GL_SRC1_ALPHA: case GL_SRC2_ALPHA:
+		v[0] = (float)c->tex_env_src_alpha[u][pname - GL_SRC0_ALPHA]; break;
+	case GL_OPERAND0_RGB: case GL_OPERAND1_RGB: case GL_OPERAND2_RGB:
+		v[0] = (float)c->tex_env_op_rgb[u][pname - GL_OPERAND0_RGB]; break;
+	case GL_OPERAND0_ALPHA: case GL_OPERAND1_ALPHA: case GL_OPERAND2_ALPHA:
+		v[0] = (float)c->tex_env_op_alpha[u][pname - GL_OPERAND0_ALPHA]; break;
+	case GL_RGB_SCALE: v[0] = c->tex_env_rgb_scale[u]; break;
+	case GL_ALPHA_SCALE: v[0] = c->tex_env_alpha_scale[u]; break;
 	default: GL_ERR(GL_INVALID_ENUM);
 	}
 }

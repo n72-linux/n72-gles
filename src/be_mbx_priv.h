@@ -23,6 +23,7 @@
 #define FMT_XYZ		0x3u
 #define FMT_XYZC	0x503u
 #define FMT_XYZCUV	0x2503u
+#define FMT_XYZCUV2	0x22503u
 #define TSP_PLAIN	0xe0000000u
 #define ISP_CLEAR_COLOR	0x22200e80u	/* flat, always, no depth write */
 #define ISP_CLEAR_DEPTH	0x22200f00u	/* always, depth write, no colour write */
@@ -50,6 +51,7 @@
 #define TL_C_EMIS	0x0d		/* colour material: emission */
 #define TL_C_SHIN	0x0e		/* x = shininess */
 #define TL_C_K		0x0f		/* (0, 256/255, 0, 1) */
+#define TL_C_TEX1	0x10		/* 2 rows: stage 1 u, v */
 #define TL_C_LIGHT	0x30		/* 4 per light: direction, half vector, diffuse, specular */
 #define TL_WIN		96		/* vertices per non-indexed quad window */
 
@@ -93,10 +95,12 @@ struct mbx_backend {
 	int opt_small_frames;
 	uint32_t block_tris;	/* triangles in the open list block */
 	/* last emitted state */
-	uint32_t last_isp, last_tsp, last_fmt, last_tex[3], last_hdr;
+	uint32_t last_isp, last_tsp, last_fmt, last_tex[6], last_hdr;
+	int last_ntex;
 	int have_state;
 	struct be_state cur_state;	/* as set by the front end (re-applied after a mid-draw flush) */
-	uint32_t cur_isp, cur_tsp, cur_fmt, cur_tex[3];	/* its words (emitted lazily by mbx_draw / draw_tl) */
+	uint32_t cur_isp, cur_tsp, cur_fmt, cur_tex[6];	/* its words (emitted lazily by mbx_draw / draw_tl) */
+	int cur_ntex;
 	/* hardware T&L: what the vertex processor holds in this scene */
 	/*
 	 * Programs: a game alternates between a few kinds of draw (with and

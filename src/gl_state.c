@@ -53,6 +53,20 @@ void gl_context_init(struct gl_context *c)
 		c->tex_env_mode[i] = GL_MODULATE;
 		c->tex_env_combine_rgb[i] = GL_MODULATE;
 		c->tex_env_combine_alpha[i] = GL_MODULATE;
+		c->tex_env_src_rgb[i][0] = GL_TEXTURE;
+		c->tex_env_src_rgb[i][1] = GL_PREVIOUS;
+		c->tex_env_src_rgb[i][2] = GL_CONSTANT;
+		c->tex_env_src_alpha[i][0] = GL_TEXTURE;
+		c->tex_env_src_alpha[i][1] = GL_PREVIOUS;
+		c->tex_env_src_alpha[i][2] = GL_CONSTANT;
+		c->tex_env_op_rgb[i][0] = GL_SRC_COLOR;
+		c->tex_env_op_rgb[i][1] = GL_SRC_COLOR;
+		c->tex_env_op_rgb[i][2] = GL_SRC_ALPHA;
+		c->tex_env_op_alpha[i][0] = GL_SRC_ALPHA;
+		c->tex_env_op_alpha[i][1] = GL_SRC_ALPHA;
+		c->tex_env_op_alpha[i][2] = GL_SRC_ALPHA;
+		c->tex_env_rgb_scale[i] = 1.f;
+		c->tex_env_alpha_scale[i] = 1.f;
 		c->default_tex[i].min_filter = GL_NEAREST_MIPMAP_LINEAR;
 		c->default_tex[i].mag_filter = GL_LINEAR;
 		c->default_tex[i].wrap_s = c->default_tex[i].wrap_t = GL_REPEAT;
@@ -226,12 +240,82 @@ static uint8_t stencil_op_code(GLenum op)
 	}
 }
 
+static uint8_t tex_env_code(GLenum mode)
+{
+	switch (mode) {
+	case GL_DECAL: return 1;
+	case GL_BLEND: return 2;
+	case GL_REPLACE: return 3;
+	case GL_ADD: return 4;
+	case GL_COMBINE: return 5;
+	default: return 0;	/* GL_MODULATE */
+	}
+}
+
+static uint8_t comb_op_code(GLenum op)
+{
+	switch (op) {
+	case GL_REPLACE: return 0;
+	case GL_MODULATE: return 1;
+	case GL_ADD: return 2;
+	case GL_ADD_SIGNED: return 3;
+	case GL_INTERPOLATE: return 4;
+	case GL_SUBTRACT: return 5;
+	case GL_DOT3_RGB: return 6;
+	case GL_DOT3_RGBA: return 7;
+	default: return 1;
+	}
+}
+
+static uint8_t comb_src_code(GLenum src)
+{
+	switch (src) {
+	case GL_PRIMARY_COLOR: return 0;
+	case GL_PREVIOUS: return 1;
+	case GL_TEXTURE: return 2;
+	case GL_CONSTANT: return 3;
+	default: return 2;
+	}
+}
+
+static uint8_t comb_operand_code(GLenum op)
+{
+	switch (op) {
+	case GL_SRC_COLOR: return 0;
+	case GL_ONE_MINUS_SRC_COLOR: return 1;
+	case GL_SRC_ALPHA: return 2;
+	case GL_ONE_MINUS_SRC_ALPHA: return 3;
+	default: return 0;
+	}
+}
+
+static uint8_t comb_scale_code(float s)
+{
+	return s >= 3.5f ? 2 : s >= 1.5f ? 1 : 0;
+}
+
+static void fill_combine(const struct gl_context *c, int u, struct be_tex_combine *cb)
+{
+	int k;
+
+	cb->rgb_op = comb_op_code(c->tex_env_combine_rgb[u]);
+	cb->alpha_op = comb_op_code(c->tex_env_combine_alpha[u]);
+	for (k = 0; k < 3; k++) {
+		cb->src_rgb[k] = comb_src_code(c->tex_env_src_rgb[u][k]);
+		cb->src_alpha[k] = comb_src_code(c->tex_env_src_alpha[u][k]);
+		cb->op_rgb[k] = comb_operand_code(c->tex_env_op_rgb[u][k]);
+		cb->op_alpha[k] = comb_operand_code(c->tex_env_op_alpha[u][k]);
+	}
+	cb->rgb_scale = comb_scale_code(c->tex_env_rgb_scale[u]);
+	cb->alpha_scale = comb_scale_code(c->tex_env_alpha_scale[u]);
+}
+
 /* Rebuild the backend state from the GL state. */
 void gl_update_bstate(struct gl_context *c)
 {
 	struct be_state *s = &c->bstate, ns;
-	int u = 0;
-	struct gl_texture *t;
+	struct gl_texture *t0, *t1;
+	int en0, en1;
 
 	memset(&ns, 0, sizeof(ns));
 	ns.stencil_func = 7;
@@ -274,19 +358,45 @@ void gl_update_bstate(struct gl_context *c)
 		ns.flags |= BE_COLOR_WRITE;
 	if (c->shade_model == GL_SMOOTH)
 		ns.flags |= BE_SMOOTH;
-	t = c->bound[u];
-	if (c->en_tex[u] && t && t->complete) {
+	t0 = c->bound[0];
+	t1 = c->bound[1];
+	en0 = c->en_tex[0] && t0 && t0->complete;
+	en1 = c->en_tex[1] && t1 && t1->complete;
+	if (en0 && en1) {
+		c->n_active_tex = 2;
+		c->active_tex_map[0] = 0;
+		c->active_tex_map[1] = 1;
+		ns.flags |= BE_TEXTURE | BE_TEXTURE1;
+		ns.tex = t0;
+		ns.tex_gen = t0->gen;
+		ns.tex_env = tex_env_code(c->tex_env_mode[0]);
+		ns.env_color = c->tex_env_color_abgr[0];
+		if (ns.tex_env == 5)
+			fill_combine(c, 0, &ns.combine[0]);
+		ns.tex1 = t1;
+		ns.tex1_gen = t1->gen;
+		ns.tex1_env = tex_env_code(c->tex_env_mode[1]);
+		ns.env_color1 = c->tex_env_color_abgr[1];
+		if (ns.tex1_env == 5)
+			fill_combine(c, 1, &ns.combine[1]);
+	} else if (en0 || en1) {
+		int u = en0 ? 0 : 1;
+		struct gl_texture *t = en0 ? t0 : t1;
+
+		c->n_active_tex = 1;
+		c->active_tex_map[0] = u;
+		c->active_tex_map[1] = -1;
 		ns.flags |= BE_TEXTURE;
 		ns.tex = t;
 		ns.tex_gen = t->gen;
-		switch (c->tex_env_mode[u]) {
-		case GL_DECAL: ns.tex_env = 1; break;
-		case GL_BLEND: ns.tex_env = 2; break;
-		case GL_REPLACE: ns.tex_env = 3; break;
-		case GL_ADD: ns.tex_env = 4; break;
-		default: ns.tex_env = 0; break;	/* MODULATE, COMBINE (unsupported: modulate) */
-		}
+		ns.tex_env = tex_env_code(c->tex_env_mode[u]);
 		ns.env_color = c->tex_env_color_abgr[u];
+		if (ns.tex_env == 5)
+			fill_combine(c, u, &ns.combine[0]);
+	} else {
+		c->n_active_tex = 0;
+		c->active_tex_map[0] = -1;
+		c->active_tex_map[1] = -1;
 	}
 	if (c->en_poly_offset) {
 		float un = c->poly_units;
@@ -354,6 +464,7 @@ void gl_update_bstate(struct gl_context *c)
 	}
 	c->bstate_en_blend = c->en_blend;
 	c->bstate_en_tex0 = c->en_tex[0];
+	c->bstate_en_tex1 = c->en_tex[1];
 	c->state_dirty = 0;
 	/* Only bump bstate_gen when the derived backend state actually changed (e.g. a disable/enable pair that netted to nothing). */
 	if (memcmp(&ns, s, sizeof(ns)) != 0) {
@@ -478,8 +589,7 @@ static void set_enable(GLenum cap, GLboolean v)
 		p = &c->en_tex[u];
 		if (*p != v) {
 			*p = v;
-			if (u == 0)
-				c->state_dirty |= 1;
+			c->state_dirty |= (u == 0 ? 1 : 2);
 		}
 		return;
 	}
