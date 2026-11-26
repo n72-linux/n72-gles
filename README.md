@@ -3,12 +3,11 @@
 A static `libGLESv1_CM` (with EGL in the same archive), and the shared
 `libEGL.so.1` / `libGLESv1_CM.so.1` / `libgbm.so.1` for other programs, for Linux on the
 iPod touch 2G (N72, S5L8720, ARM1176 + VFP, Alpine Linux armhf, musl). The GLES 1.1 Common
-profile is implemented as a software front end (state, matrices, per-vertex
-transform and lighting, clipping) that hands screen-space primitives to a
-backend: `be_mbx` builds the tile accelerator (TA) word stream and submits it
-with the custom kernel driver's TA frame ioctl on its DRM render node (`/dev/dri/renderD*`, driver
-`apple-mbx`); `be_sw` is a
-software rasteriser used by the host unit tests and host builds of the demos.
+profile uses the PowerVR MBX Lite **VGPLite** vertex processor (`gl_vgp.c` + `be_mbx_tnl.c`) by default
+for supported triangle/strip/fan draws, falling back to a software front end (state, matrices, per-vertex
+transform and lighting, clipping) for unsupported draws. `be_mbx` builds the tile accelerator (TA) word
+stream and submits it with the custom kernel driver's TA frame ioctl on its DRM render node (`/dev/dri/renderD*`,
+driver `apple-mbx`); `be_sw` is a software rasteriser used by the host unit tests and host builds of the demos.
 
 License: MIT (the Khronos headers under `include/` carry their own MIT /
 Apache-2.0 notices).
@@ -50,7 +49,7 @@ those ways (see `pgo/README`).
 
 Host (macOS/Linux, software backend): `make host` builds
 `build/host/bin/{es1tri,es1cube,es1gears,es1pixmap,es1blendz,n72gles_test}`; `make test` runs the
-test suite (614 checks: transforms, clipping, lighting maths, textures,
+test suite (668 checks: transforms, clipping, lighting maths, textures,
 blending, scissor/viewport, VBOs, queries, and the exact TA words the MBX
 backend emits for known scenes). Host demos write frames when
 `N72_EGL_DUMP=/path/frame.ppm` is set (`N72_EGL_DUMP_EVERY=N` for a series).
@@ -208,7 +207,7 @@ standard names `libEGL.so.1`, `libGLESv1_CM.so.1` and `libgbm.so.1`
 (symlinks), with the headers (`EGL/`, `GLES/`, `KHR/`, `gbm.h`, `n72egl.h`)
 and `egl.pc`, `glesv1_cm.pc`, `gbm.pc`. The exported ABI is `gl*`, `egl*`,
 `gbm_*` and `n72_egl_*` (`src/exports.map`); it needs only libc and libm.
-The initramfs (`build-initramfs-n72.sh`) installs it into `/usr/lib`.
+The initramfs and rootfs packaging (`n72-alpine/build.sh`) install them into `/usr/lib`.
 `/dev/dri/card*` and `/dev/dri/renderD*` are `0660` with the `video` and
 `render` groups, so a program needs no root if its user is in both groups.
 
@@ -239,9 +238,9 @@ Programs written for Mesa's KMS path work unchanged:
   and does not wait. A frame begun while the program holds all three is not
   drawn (`eglSwapBuffers` fails with `EGL_BAD_ALLOC`); EGL never renders
   into a locked buffer.
-- **SDL2** (`linux/freemyipod/build-sdl2-n72.sh`): SDL 2.26.5 built
+- **SDL2** (`n72-alpine/aports/sdl2/`): SDL 2.26.5 built
   with only the kmsdrm video driver, GLES1 and evdev input, linked against
-  Debian's libdrm and these libraries; it runs SDL's own `test/testgles.c`
+  Alpine's libdrm and these libraries; it runs SDL's own `test/testgles.c`
   (as `sdl-testgles`). The cross-build pkg-config modules are `libdrm`, `gbm`,
   `egl`, `glesv1_cm`.
 - `demos/es1gbm.c` is the same flow written with raw DRM ioctls (no libdrm):
@@ -276,7 +275,7 @@ GLES 1.1 Common profile entry points, float and fixed-point variants:
   extensions `GL_OES_read_format GL_OES_point_size_array
   GL_OES_framebuffer_object GL_OES_rgb8_rgba8 GL_OES_depth24
   GL_EXT_texture_format_BGRA8888 GL_EXT_discard_framebuffer
-  GL_EXT_unpack_subimage`), `glHint`.
+  GL_EXT_unpack_subimage GL_IMG_texture_compression_pvrtc`), `glHint`.
 - Matrix stacks (modelview 16, projection 2, texture 2 per unit), Ortho,
   Frustum, Translate/Rotate/Scale, Load/Mult, Push/Pop; the MVP and the
   normal matrix are cached between draws.
@@ -284,19 +283,22 @@ GLES 1.1 Common profile entry points, float and fixed-point variants:
   colours UNSIGNED_BYTE/FIXED/FLOAT, texcoords, `glPointSizePointerOES`),
   VBOs (`GL_ARRAY_BUFFER`, `GL_ELEMENT_ARRAY_BUFFER`), `glDrawArrays` and
   `glDrawElements` (UNSIGNED_BYTE/SHORT) for all seven primitive modes.
-- Per-vertex transform on the CPU (VFP floats), clipping in clip space
-  against the 6 frustum planes (with a guard band when the viewport covers
-  the target), the scissor box (as clip planes) and `GL_CLIP_PLANE0`;
-  perspective divide, viewport and depth range; culling on the CPU; flat
-  shading (provoking vertex colour); points and lines as screen-space quads.
-- Lighting: up to 8 lights, directional/point/spot, attenuation, ambient,
-  diffuse, specular (non-local viewer), emission, `GL_COLOR_MATERIAL`,
-  `GL_NORMALIZE`, `GL_RESCALE_NORMAL`, `GL_LIGHT_MODEL_AMBIENT`.
+- Per-vertex transform: VGPLite hardware T&L (`gl_vgp.c` + `be_mbx_tnl.c`) by
+  default for triangles, strips, and fans; CPU fallback (VFP floats) for
+  unsupported draws, clipping in clip space against the 6 frustum planes
+  (with a guard band when the viewport covers the target), the scissor box
+  (as clip planes) and `GL_CLIP_PLANE0`, perspective divide, viewport and
+  depth range, culling, flat shading (provoking vertex colour), and points/lines
+  as screen-space quads.
+- Lighting: up to 8 lights (directional on VGPLite; directional/point/spot on
+  CPU fallback), attenuation, ambient, diffuse, specular (non-local viewer),
+  emission, `GL_COLOR_MATERIAL`, `GL_NORMALIZE`, `GL_RESCALE_NORMAL`,
+  `GL_LIGHT_MODEL_AMBIENT`.
 - Fog (LINEAR/EXP/EXP2) per vertex: for untextured geometry it is folded into
   the vertex colour (exact per vertex); for textured geometry a second,
   blended pass with the fog colour is drawn, because the
-  TA passthrough vertex format has no fog slot (the real GL computes fog on
-  the VGP vertex processor, which we do not use).
+  TA passthrough vertex format has no fog slot (fog draws currently fall back
+  to the CPU front end instead of VGPLite).
 - Raster state: depth test/func/mask, clears (colour/depth, honouring the
   scissor and the masks; by full-screen or rectangle primitives), blending
   (all `glBlendFunc` factor pairs), alpha test, cull/front face, scissor,
@@ -304,10 +306,11 @@ GLES 1.1 Common profile entry points, float and fixed-point variants:
   without a dummy texture pass), polygon offset units, `glLineWidth`,
   `glPointSize`, point parameters.
 - Textures: RGBA8888, RGB888 (stored as ARGB8888), RGB565, RGBA4444,
-  RGBA5551 (stored as ARGB4444 / ARGB1555), LUMINANCE,
-  ALPHA, LUMINANCE_ALPHA; `glTexSubImage2D`, `glCopyTex[Sub]Image2D` (through
-  a read-back), REPEAT / CLAMP_TO_EDGE, NEAREST / LINEAR, GL_GENERATE_MIPMAP
-  (levels built on the CPU), env modes
+  RGBA5551 (stored as ARGB4444 / ARGB1555), PVRTC 2bpp/4bpp RGB/RGBA
+  (`GL_IMG_texture_compression_pvrtc`), LUMINANCE, ALPHA, LUMINANCE_ALPHA;
+  `glTexSubImage2D`, `glCompressedTexImage2D`, `glCopyTex[Sub]Image2D`
+  (through a read-back), REPEAT / CLAMP_TO_EDGE, NEAREST / LINEAR,
+  GL_GENERATE_MIPMAP (levels built on the CPU), env modes
   MODULATE/DECAL/BLEND/REPLACE/ADD via the combine-word table. Images below
   8 px are replicated into an 8x8 storage (the hardware's size field starts
   at 8) and the texture coordinates scaled accordingly. Texture memory is an
@@ -330,33 +333,60 @@ GLES 1.1 Common profile entry points, float and fixed-point variants:
 
 ## What is not implemented, and why
 
-- **GLES 2 / shaders**: the MBX Lite is a fixed-function core with a small
-  vertex program processor (VGP) for which only Apple's microcode exists; no
-  fragment programs. `eglCreateContext` with `EGL_CONTEXT_CLIENT_VERSION 2`
-  fails with `EGL_BAD_CONFIG`.
-- **Perspective-correct texturing**: the passthrough vertex format
-  (`0, x, y, z, colour, u, v`) has no w / 1/w, so textures are interpolated
-  affinely in screen space (visible on large, oblique faces; the real driver
-  avoids this by running the whole transform on the VGP). The host rasteriser
-  does the same, so host renders match.
-- **Texture combine (`GL_COMBINE`)**: accepted, rendered as MODULATE. The
-  hardware combine word encoding is mapped for the standard tex-env modes.
-- **Second texture unit**: state is kept for two units (`GL_MAX_TEXTURE_UNITS`
-  = 2) but only unit 0 is rendered (unit 1 would need the 3 extra texture
-  words, ISP bit 16 and the two-uv vertex format 0x22503).
-- **Stencil, logic ops, multisample, two-sided lighting, compressed
-  (paletted) textures, `glDrawTexOES`, multiple threads**:
-  not available (stencil: no stencil buffer in this driver path; logic ops are
-  accepted and ignored).
-- **Partial colour masks**: GL fakes them with a dummy texture pass; only
-  all-channels-off is honoured (ISP bit 8).
-- **Depth/colour preservation across `eglSwapBuffers`**: `EGL_BUFFER_DESTROYED`.
-- **Hardware fog, hardware scissor by default; hardware cull, lines and
-  points**: culling, lines and points are always on the CPU (the switches
-  are gone); the hardware scissor is in the experiment table, and the CPU
-  version is the default because it is known to be right.
-- `CLAMP_TO_EDGE` on images smaller than 8 px clamps at the replicated
-  storage's edge (coordinates beyond [0,1] show the replica).
+### Hardware limits of the PowerVR MBX Lite
+
+- **GLES 2 / fragment shaders**: the MBX Lite is a fixed-function pixel core
+  with a small vertex program processor (VGPLite, `vgp.bin` microcode); there
+  are no programmable fragment programs. `eglCreateContext` with
+  `EGL_CONTEXT_CLIENT_VERSION 2` fails with `EGL_BAD_CONFIG`.
+- **3D bitwise logic ops (`glLogicOp`)**: the 3D TSP blend unit only performs
+  arithmetic blending (bitwise ROPs exist only in the 2D engine); `glLogicOp`
+  is accepted and ignored.
+- **Native per-channel colour masks**: ISP only has a single "disable all
+  colour writes" bit (bit 8); arbitrary per-channel masks would require a
+  multi-pass/dummy-texture workaround. Only all-channels-off is honoured.
+- **Native textures smaller than 8x8**: hardware texture size fields encode
+  `log2(dim) - 3` (minimum 8 px), so `< 8 px` textures are replicated to 8x8
+  storage and `CLAMP_TO_EDGE` clamps at the replica's edge (coordinates beyond
+  `[0, 1]` show the replica).
+
+### Supported by MBX Lite / VGPLite hardware (or driver-feasible), not yet in `n72-gles`
+
+- **Second texture unit (multitexturing)**: MBX Lite supports multi-pass
+  texturing (ISP bits `[19:17]`, extra texture words, two-UV vertex format
+  `0x22503`, and `VGP_OT1` in `vgp_asm.h`). `n72-gles` keeps state for two
+  units (`GL_MAX_TEXTURE_UNITS = 2`) but emits only unit 0.
+- **Texture combine (`GL_COMBINE`, including `DOT3`)**: MBX Lite's TSP word 3 is
+  a programmable texture combiner; `n72-gles` maps the 5 standard
+  `GL_TEX_ENV_MODE` modes and treats `GL_COMBINE` as `MODULATE`.
+- **Hardware stencil buffer**: MBX Lite's ISP has an on-chip 8-bit tile
+  stencil buffer alongside 24-bit depth, but neither `apple-mbx-ta.c` nor
+  `be_mbx.c` configures stencil storage/ISP words (`GL_STENCIL_TEST` is
+  tracked and ignored).
+- **Hardware fog**: MBX Lite has native hardware fog (ISP bits `[24:23]` plus
+  VGPLite fog output); `n72-gles` currently falls back to CPU T&L and uses a
+  second blended pass for textured fog.
+- **Hardware MSAA (on-chip tile FSAA)**: MBX Lite supports on-chip tile
+  supersampling/FSAA in hardware, not yet wired in the kernel/userspace TA path.
+- **Hardware lines & points**: TA supports native line-strip (`0x68020000` +
+  half width) and point (`0xe8020000` + half size) headers; `n72-gles`
+  expands lines and points into quads on the CPU.
+- **User clip planes on VGPLite**: VGPLite supports hardware user clip planes
+  (`VGP_OCLIP` and `vgp_enables(..., user_clip_planes)`), though `GL_CLIP_PLANE0`
+  currently falls back to CPU clipping.
+- **Destination alpha (`EGL_ALPHA_SIZE`)**: MBX Lite supports `ARGB8888` render
+  targets and `DST_ALPHA`/`ONE_MINUS_DST_ALPHA` blend factors, but EGL configs
+  currently report `EGL_ALPHA_SIZE = 0`.
+- **Affine texturing on CPU-fallback draws**: the default VGPLite hardware T&L
+  path already performs **perspective-correct** texturing and colour
+  interpolation (passing `w`); only draws that fall back to the CPU passthrough
+  vertex format (`0, x, y, z, colour, u, v`) are affine (matching `be_sw` for
+  host parity).
+- **Software/driver-only omissions**: GLES 1.1 paletted compressed textures
+  (`GL_PALETTE*_OES`, typically CPU-unpacked at upload — hardware PVRTC
+  2bpp/4bpp *is* implemented), two-sided lighting, `glDrawTexOES`,
+  `EGL_BUFFER_PRESERVED` across `eglSwapBuffers` (`EGL_BUFFER_DESTROYED` is
+  reported), and multi-threaded GL contexts.
 
 ## Design notes
 
@@ -479,9 +509,6 @@ across scenes at `262144` words) are resolved.
 
 ## Kernel changes that would help
 
-1. **Parameter-buffer-full handling** (status 0x20): partial render and
-   resume instead of failing the frame, or configurable PB high water mark in
-   `mbx_ta_frame`.
-2. **Zero-copy large TA streams / larger `MBX_TA_MAX_WORDS`** (`262144` now)
+1. **Zero-copy large TA streams / larger `MBX_TA_MAX_WORDS`** (`262144` now)
    to reduce scene splits on dense untransformed VGPLite meshes.
-3. **Vblank wait without a flip** plus pollable flip completion events on an fd.
+2. **Vblank wait without a flip** plus pollable flip completion events on an fd.
