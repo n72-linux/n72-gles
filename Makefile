@@ -54,10 +54,10 @@ HOSTCC    ?= cc
 OPT       ?= -O2
 DBGFLAGS   = $(if $(N72_GLES_DEBUG),-DN72_GLES_DEBUG)
 ARMFLAGS   = $(OPT) -fno-stack-protector -mcpu=arm1176jzf-s -mfpu=vfpv2 -mfloat-abi=hard -ffunction-sections -fdata-sections \
-             -Wall -Wextra -Wno-unused-parameter -std=gnu11 -Iinclude -Isrc -idirafter $(KHDR) -idirafter $(UAPI) $(DBGFLAGS)
+             -Wall -Wextra -Wno-unused-parameter -std=gnu11 -Iinclude -Isrc $(if $(KHDR),-idirafter $(KHDR)) $(if $(UAPI),-idirafter $(UAPI)) $(DBGFLAGS)
 # -ffp-contract=off: the ARM1176's VFPv2 has no fused multiply-add, so the host rounds as the iPod does
 HOSTFLAGS  = -O2 -g -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -std=gnu11 -Iinclude -Isrc -Ihost \
-             -idirafter $(KHDR) -idirafter $(UAPI) -D__user= -DN72_HOST $(DBGFLAGS)
+             $(if $(KHDR),-idirafter $(KHDR)) $(if $(UAPI),-idirafter $(UAPI)) -D__user= -DN72_HOST $(DBGFLAGS)
 
 # Profile-guided build of the shared library (see pgo/README). The ARM1176
 # has 16 KiB of instruction cache and a line fill costs it a few hundred
