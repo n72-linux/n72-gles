@@ -43,8 +43,8 @@ Outputs: `build/libGLESv1_CM.a` (GL + EGL, also copied to `build/libEGL.a`),
 `build/libn72gles.so.1` (the shared library, see below), the static demos
 `bin/es1tri`, `bin/es1cube`, `bin/es1gears`, `bin/es1pixmap`,
 `bin/es1blendz`, `bin/es1gbm` and `bin/es1gbm.so`. The kernel uapi headers
-come from the kernel build's `make headers` output (`../linux-build-mac` or
-`../linux-build-alpine`), with `../linux-s5l87xx/include/uapi` as the
+come from the kernel build's `make headers` output (`../build/linux/usr/include`
+or `../build/linux-alpine/usr/include`), with `../linux/include/uapi` as the
 fallback (`-idirafter`). `OPT=-O3` and `LTO=1` build the shared library
 those ways (see `pgo/README`).
 
@@ -239,7 +239,7 @@ Programs written for Mesa's KMS path work unchanged:
   and does not wait. A frame begun while the program holds all three is not
   drawn (`eglSwapBuffers` fails with `EGL_BAD_ALLOC`); EGL never renders
   into a locked buffer.
-- **SDL2** (`linux-s5l87xx/freemyipod/build-sdl2-n72.sh`): SDL 2.26.5 built
+- **SDL2** (`linux/freemyipod/build-sdl2-n72.sh`): SDL 2.26.5 built
   with only the kmsdrm video driver, GLES1 and evdev input, linked against
   Debian's libdrm and these libraries; it runs SDL's own `test/testgles.c`
   (as `sdl-testgles`). The cross-build pkg-config modules are `libdrm`, `gbm`,

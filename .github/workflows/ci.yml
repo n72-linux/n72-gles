@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  host-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: n72-gles
+      - uses: actions/checkout@v4
+        with:
+          repository: n72-linux/linux
+          ref: n72
+          path: linux
+      - name: Build host software backend & run 614+ unit tests
+        run: make -C n72-gles WORK="$PWD" test
+
+  package-apk:
+    if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_APK_PUBLISH == 'true'
+    needs: host-test
+    uses: n72-linux/.github/.github/workflows/publish-apk.yml@main
+    with:
+      package_name: n72-gles
+      artifact_name: n72-gles-apk
+    secrets: inherit

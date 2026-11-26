@@ -15,12 +15,12 @@
 #
 # Cross flags follow n72-ui/build.sh. The kernel's uapi header (drm/apple_mbx_drm.h)
 # comes from the kernel build's `make headers` output (KHDR), with
-# ../linux-s5l87xx/include/uapi as a fallback (-idirafter).
+# ../linux/include/uapi as a fallback (-idirafter).
 
 WORK      ?= $(abspath ..)
-UAPI      ?= $(WORK)/linux-s5l87xx/include/uapi
+UAPI      ?= $(WORK)/linux/include/uapi
 # the Mac's kernel build (n72-alpine/toolchain/kernel.sh headers) when it is there
-KHDR      ?= $(firstword $(wildcard $(WORK)/linux-build-mac/usr/include $(WORK)/linux-build-alpine/usr/include))
+KHDR      ?= $(firstword $(wildcard $(WORK)/build/linux/usr/include $(WORK)/build/linux-alpine/usr/include))
 CROSS     ?= armv6-alpine-linux-musleabihf-
 N72_CC    ?= gcc
 # Output directories: build/ and bin/ for gcc, build-clang/ and bin-clang/
