@@ -3870,6 +3870,126 @@ static void test_sprites(void)
 	unsetenv("N72_HOST_MBX");
 }
 
+static void test_stencil(void)
+{
+	GLuint fb, crb, srb;
+	GLint v = -1;
+	uint8_t px[4];
+
+	printf("stencil buffer (API & software)\n");
+	setup(1);
+	glGetIntegerv(GL_STENCIL_BITS, &v);
+	CHECK(v == 0, "default window has 0 stencil bits (got %d)", v);
+	glGenFramebuffersOES(1, &fb);
+	glGenRenderbuffersOES(1, &crb);
+	glGenRenderbuffersOES(1, &srb);
+	glBindRenderbufferOES(GL_RENDERBUFFER_OES, crb);
+	glRenderbufferStorageOES(GL_RENDERBUFFER_OES, GL_RGBA8_OES, 32, 32);
+	glBindRenderbufferOES(GL_RENDERBUFFER_OES, srb);
+	glRenderbufferStorageOES(GL_RENDERBUFFER_OES, GL_STENCIL_INDEX8_OES, 32, 32);
+	glBindFramebufferOES(GL_FRAMEBUFFER_OES, fb);
+	glFramebufferRenderbufferOES(GL_FRAMEBUFFER_OES, GL_COLOR_ATTACHMENT0_OES, GL_RENDERBUFFER_OES, crb);
+	glFramebufferRenderbufferOES(GL_FRAMEBUFFER_OES, GL_STENCIL_ATTACHMENT_OES, GL_RENDERBUFFER_OES, srb);
+	CHECK(glCheckFramebufferStatusOES(GL_FRAMEBUFFER_OES) == GL_FRAMEBUFFER_COMPLETE_OES, "FBO with stencil complete");
+	glGetIntegerv(GL_STENCIL_BITS, &v);
+	CHECK(v == 8, "stencil FBO has 8 stencil bits (got %d)", v);
+
+	glViewport(0, 0, 32, 32);
+	glMatrixMode(GL_PROJECTION);
+	glLoadIdentity();
+	glOrthof(0, 32, 0, 32, -1, 1);
+	glMatrixMode(GL_MODELVIEW);
+	glLoadIdentity();
+
+	glClearColor(0, 0, 0, 1);
+	glClearStencil(0);
+	glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+
+	glEnable(GL_STENCIL_TEST);
+	glStencilFunc(GL_ALWAYS, 5, 0xff);
+	glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+	glGetIntegerv(GL_STENCIL_FUNC, &v);
+	CHECK(v == GL_ALWAYS, "GL_STENCIL_FUNC query");
+	glGetIntegerv(GL_STENCIL_REF, &v);
+	CHECK(v == 5, "GL_STENCIL_REF query");
+	glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+	draw_quad(8, 8, 24, 24, 0);
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+
+	glStencilFunc(GL_EQUAL, 5, 0xff);
+	glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+	glColor4f(0, 1, 0, 1);
+	draw_quad(0, 0, 32, 32, 0);
+	glReadPixels(16, 16, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+	CHECK(px[1] == 255 && px[0] == 0, "inside stencil mask is green (%02x %02x)", px[0], px[1]);
+	glReadPixels(2, 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+	CHECK(px[1] == 0 && px[0] == 0, "outside stencil mask stays black (%02x %02x)", px[0], px[1]);
+
+	/* GL_OES_stencil_wrap: DECR_WRAP from 0 wraps to 255 */
+	glClearStencil(0);
+	glClear(GL_STENCIL_BUFFER_BIT);
+	glStencilFunc(GL_ALWAYS, 0, 0xff);
+	glStencilOp(GL_KEEP, GL_KEEP, GL_DECR_WRAP_OES);
+	glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+	draw_quad(0, 0, 8, 8, 0);
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	glStencilFunc(GL_EQUAL, 255, 0xff);
+	glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+	glColor4f(1, 0, 1, 1);
+	draw_quad(0, 0, 8, 8, 0);
+	glReadPixels(4, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+	CHECK(px[0] == 255 && px[2] == 255, "DECR_WRAP_OES wrapped 0->255");
+
+	glBindFramebufferOES(GL_FRAMEBUFFER_OES, 0);
+	glDeleteFramebuffersOES(1, &fb);
+	glDeleteRenderbuffersOES(1, &crb);
+	glDeleteRenderbuffersOES(1, &srb);
+	teardown();
+}
+
+static void test_dst_alpha(void)
+{
+	EGLint attr[] = { EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RED_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE };
+	EGLint pbat[] = { EGL_WIDTH, 32, EGL_HEIGHT, 32, EGL_NONE };
+	EGLConfig cfg;
+	EGLContext c;
+	EGLSurface s;
+	EGLint nc = 0, a = -1;
+	GLint abits = -1;
+	uint8_t px[4];
+
+	printf("destination alpha (EGL_ALPHA_SIZE)\n");
+	setup(0);
+	CHECK(eglChooseConfig(dpy, attr, &cfg, 1, &nc) && nc == 1, "AR24 config chosen");
+	eglGetConfigAttrib(dpy, cfg, EGL_ALPHA_SIZE, &a);
+	CHECK(a == 8, "AR24 config EGL_ALPHA_SIZE == 8 (got %d)", a);
+	s = eglCreatePbufferSurface(dpy, cfg, pbat);
+	c = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, NULL);
+	eglMakeCurrent(dpy, s, s, c);
+	glGetIntegerv(GL_ALPHA_BITS, &abits);
+	CHECK(abits == 8, "AR24 surface GL_ALPHA_BITS == 8 (got %d)", abits);
+
+	glViewport(0, 0, 32, 32);
+	glMatrixMode(GL_PROJECTION);
+	glLoadIdentity();
+	glOrthof(0, 32, 0, 32, -1, 1);
+	glMatrixMode(GL_MODELVIEW);
+	glLoadIdentity();
+	glClearColor(0.f, 0.f, 0.f, 0.5f);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glEnable(GL_BLEND);
+	glBlendFunc(GL_DST_ALPHA, GL_ZERO);
+	glColor4f(1.f, 0.f, 0.f, 1.f);
+	draw_quad(0, 0, 32, 32, 0);
+	glReadPixels(16, 16, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+	CHECK(abs((int)px[0] - 128) <= 3, "GL_DST_ALPHA blended red with 0.5 dst alpha (r=%d)", px[0]);
+
+	eglMakeCurrent(dpy, surf, surf, ctx);
+	eglDestroySurface(dpy, s);
+	eglDestroyContext(dpy, c);
+	teardown();
+}
+
 int main(void)
 {
 	test_pixmap();
@@ -3900,6 +4020,8 @@ int main(void)
 	test_sprites();
 	test_state_resend();
 	test_pvrtc();
+	test_stencil();
+	test_dst_alpha();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures != 0;
 }

@@ -25,7 +25,7 @@
 #define N72_EGL_MAGIC_SURF	0x4e377073
 
 struct egl_config {
-	EGLint id, depth_size, visual;
+	EGLint id, depth_size, alpha_size, visual;
 };
 
 #define FOURCC_XR24	0x34325258
@@ -33,16 +33,14 @@ struct egl_config {
 #define NCONFIGS	4
 
 /*
- * The colour buffer is 32 bits per pixel either way. The ARGB8888-visual
- * configs exist for GBM clients that ask for that scan-out format (SDL2):
- * EGL_ALPHA_SIZE stays 0 (destination alpha is not part of the GL contract
- * here), the display ignores the alpha byte.
+ * ARGB8888 configs expose EGL_ALPHA_SIZE = 8 (destination alpha in the
+ * 32-bit colour buffer); XRGB8888 configs report EGL_ALPHA_SIZE = 0.
  */
 static const struct egl_config configs[NCONFIGS] = {
-	{ 1, 24, FOURCC_XR24 },	/* XRGB8888 + depth */
-	{ 2, 0, FOURCC_XR24 },	/* XRGB8888 */
-	{ 3, 24, FOURCC_AR24 },	/* ARGB8888 visual + depth */
-	{ 4, 0, FOURCC_AR24 },	/* ARGB8888 visual */
+	{ 1, 24, 0, FOURCC_XR24 },	/* XRGB8888 + depth */
+	{ 2,  0, 0, FOURCC_XR24 },	/* XRGB8888 */
+	{ 3, 24, 8, FOURCC_AR24 },	/* ARGB8888 + depth */
+	{ 4,  0, 8, FOURCC_AR24 },	/* ARGB8888 */
 };
 
 struct egl_display {
@@ -277,9 +275,9 @@ EGLAPI EGLBoolean EGLAPIENTRY eglReleaseThread(void) { return EGL_TRUE; }
 static EGLint config_attr(const struct egl_config *c, EGLint attr, EGLint *v)
 {
 	switch (attr) {
-	case EGL_BUFFER_SIZE: *v = 24; break;
+	case EGL_BUFFER_SIZE: *v = 24 + c->alpha_size; break;
 	case EGL_RED_SIZE: case EGL_GREEN_SIZE: case EGL_BLUE_SIZE: *v = 8; break;
-	case EGL_ALPHA_SIZE: *v = 0; break;
+	case EGL_ALPHA_SIZE: *v = c->alpha_size; break;
 	case EGL_LUMINANCE_SIZE: case EGL_ALPHA_MASK_SIZE: *v = 0; break;
 	case EGL_DEPTH_SIZE: *v = c->depth_size; break;
 	case EGL_STENCIL_SIZE: *v = 0; break;
@@ -376,8 +374,8 @@ EGLAPI EGLBoolean EGLAPIENTRY eglChooseConfig(EGLDisplay d, const EGLint *attrib
 		    attribs[i] != EGL_TRANSPARENT_TYPE && attribs[i] != EGL_COLOR_BUFFER_TYPE)
 			return fail(EGL_BAD_ATTRIBUTE);
 	}
-	if (want_r > 8 || want_g > 8 || want_b > 8 || want_buf > 24 ||
-	    want_stencil > 0 || want_alpha > 0 || samples > 0 || (rtype & ~EGL_OPENGL_ES_BIT) ||
+	if (want_r > 8 || want_g > 8 || want_b > 8 || want_buf > 32 ||
+	    want_stencil > 0 || want_alpha > 8 || samples > 0 || (rtype & ~EGL_OPENGL_ES_BIT) ||
 	    (surf & ~(EGL_WINDOW_BIT | EGL_PBUFFER_BIT | EGL_PIXMAP_BIT))) {
 		*num = 0;
 		return EGL_TRUE;
@@ -387,6 +385,10 @@ EGLAPI EGLBoolean EGLAPIENTRY eglChooseConfig(EGLDisplay d, const EGLint *attrib
 
 		if (want_depth > 0 && configs[k].depth_size < want_depth)
 			continue;	/* only the depth configs satisfy it */
+		if (want_alpha > 0 && configs[k].alpha_size < want_alpha)
+			continue;
+		if (want_buf > 0 && 24 + configs[k].alpha_size < want_buf)
+			continue;
 		if (want_id && configs[k].id != want_id)
 			continue;
 		if (want_visual != EGL_DONT_CARE && configs[k].visual != want_visual)
@@ -491,6 +493,7 @@ static EGLSurface gbm_window_surface(struct egl_display *dp, const struct egl_co
 	}
 	s->target.width = w;
 	s->target.height = h;
+	s->target.no_alpha = cfg->alpha_size == 0;
 	surface_set_buffer(s, s->present.ops->acquire(&s->present));	/* all three are free: cannot fail */
 	if (s->present.ops->late_acquire)
 		s->target.prepare = surface_prepare;
@@ -556,6 +559,7 @@ EGLAPI EGLSurface EGLAPIENTRY eglCreateWindowSurface(EGLDisplay d, EGLConfig con
 	}
 	s->target.width = w;
 	s->target.height = h;
+	s->target.no_alpha = cfg->alpha_size == 0;
 	surface_set_buffer(s, s->present.ops->acquire(&s->present));
 	if (cfg->depth_size && egl_plat_depth_alloc(&dp->plat, &s->target)) {
 		s->present.ops->destroy(&s->present);
@@ -600,12 +604,14 @@ EGLAPI EGLSurface EGLAPIENTRY eglCreatePbufferSurface(EGLDisplay d, EGLConfig co
 	}
 	s->width = w;
 	s->height = h;
+	s->target.no_alpha = cfg->alpha_size == 0;
 	if (w && h) {
 		if (egl_plat_target_alloc(&dp->plat, &s->target, w, h)) {
 			free(s);
 			egl_error = EGL_BAD_ALLOC;
 			return EGL_NO_SURFACE;
 		}
+		s->target.no_alpha = cfg->alpha_size == 0;
 		if (cfg->depth_size && egl_plat_depth_alloc(&dp->plat, &s->target)) {
 			egl_plat_target_free(&dp->plat, &s->target);
 			free(s);
@@ -632,6 +638,7 @@ static void pixmap_target(struct egl_surface *s, const struct n72_native_pixmap 
 	s->target.width = p->width;
 	s->target.height = p->height;
 	s->target.stride = p->stride;
+	s->target.no_alpha = p->format == N72_PIXMAP_XRGB8888;
 	s->target.sync = 1;	/* read back by its owner: no asynchronous frames */
 	s->width = p->width;
 	s->height = p->height;
@@ -819,11 +826,23 @@ static void rt_depth_free(void *p, struct be_target *t)
 	egl_plat_depth_free(p, t);
 }
 
+static int rt_stencil_alloc(void *p, struct be_target *t)
+{
+	return egl_plat_stencil_alloc(p, t);
+}
+
+static void rt_stencil_free(void *p, struct be_target *t)
+{
+	egl_plat_stencil_free(p, t);
+}
+
 static const struct gl_rt_ops egl_rt_ops = {
 	.color_alloc = rt_color_alloc,
 	.color_free = rt_color_free,
 	.depth_alloc = rt_depth_alloc,
 	.depth_free = rt_depth_free,
+	.stencil_alloc = rt_stencil_alloc,
+	.stencil_free = rt_stencil_free,
 };
 
 EGLAPI EGLContext EGLAPIENTRY eglCreateContext(EGLDisplay d, EGLConfig config, EGLContext share,

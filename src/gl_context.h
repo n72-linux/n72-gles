@@ -57,6 +57,7 @@ enum be_prim {
 #define BE_TEXTURE	(1u << 4)
 #define BE_COLOR_WRITE	(1u << 5)
 #define BE_SMOOTH	(1u << 6)	/* Gouraud (else flat: all vertices carry the same colour anyway) */
+#define BE_STENCIL	(1u << 8)	/* software backend only (MBX Lite has no HW stencil) */
 #define BE_POLY_OFFSET	(1u << 9)
 
 struct gl_texture;
@@ -74,6 +75,11 @@ struct be_state {
 	struct gl_texture *tex;	/* unit 0's texture when BE_TEXTURE */
 	uint32_t tex_gen;	/* tex->gen when BE_TEXTURE (catches parameter/storage changes on the same texture) */
 	int scissor_x, scissor_y, scissor_w, scissor_h;	/* in target pixels, y down; w <= 0: off */
+	uint8_t stencil_func;	/* 0..7 */
+	uint8_t stencil_ref;
+	uint8_t stencil_val_mask;
+	uint8_t stencil_writemask;
+	uint8_t stencil_fail, stencil_zfail, stencil_zpass;
 };
 
 /* Hardware pixel formats a texture is stored in (also what be_sw samples). */
@@ -115,6 +121,8 @@ struct be_target {
 	uint32_t width, height, stride;	/* stride in bytes */
 	void *depth_cpu;	/* NULL: no depth buffer */
 	uint32_t depth_gpu, depth_handle, depth_size;
+	uint8_t *stencil_cpu;	/* software backend 8-bit stencil buffer (MBX Lite has no HW stencil) */
+	int no_alpha;		/* 1 for XRGB8888 / RGB888 targets (GL_ALPHA_BITS = 0) */
 	int y_up;		/* framebuffer objects: row 0 is the bottom (GL order), not the top */
 	int cached;		/* colour buffer mapped CPU-cached: flush before the CPU reads it */
 	int undefined;		/* colour contents undefined (swapped, discarded, new): the next scene need not load them */
@@ -232,6 +240,7 @@ struct backend {
 	 * sends its state again only when this or its own state changed.
 	 */
 	uint32_t state_epoch;
+	uint8_t clear_stencil, clear_stencil_mask;	/* for be_ops.clear with GL_STENCIL_BUFFER_BIT */
 	/* statistics for demos */
 	uint32_t stat_tris, stat_words;
 	uint32_t stat_ta_us, stat_render_us;
@@ -322,6 +331,8 @@ struct gl_rt_ops {
 	void (*color_free)(void *opaque, struct be_target *t);
 	int (*depth_alloc)(void *opaque, struct be_target *t);	/* for t->width x t->height */
 	void (*depth_free)(void *opaque, struct be_target *t);
+	int (*stencil_alloc)(void *opaque, struct be_target *t);
+	void (*stencil_free)(void *opaque, struct be_target *t);
 };
 
 struct gl_renderbuffer {
@@ -337,7 +348,7 @@ struct gl_renderbuffer {
 struct gl_framebuffer {
 	GLuint name;
 	uint8_t gen_only;		/* from glGenFramebuffersOES, not bound yet */
-	GLuint color_rb, color_tex, depth_rb;	/* attachments (0 = none) */
+	GLuint color_rb, color_tex, depth_rb, stencil_rb;	/* attachments (0 = none) */
 	int color_level;
 	struct be_target target;	/* composed from the attachments when complete */
 	GLenum status;			/* GL_FRAMEBUFFER_COMPLETE_OES or why not */
@@ -431,6 +442,9 @@ struct gl_context {
 	vec4 clear_color;
 	float clear_depth;
 	GLint clear_stencil;
+	GLenum stencil_func, stencil_fail, stencil_zfail, stencil_zpass;
+	GLint stencil_ref;
+	GLuint stencil_val_mask, stencil_writemask;
 	float poly_factor, poly_units;
 	GLenum logic_op;
 	GLenum hint_perspective, hint_point_smooth, hint_line_smooth, hint_fog, hint_mipmap;

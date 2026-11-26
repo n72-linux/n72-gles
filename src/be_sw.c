@@ -17,6 +17,7 @@ struct sw_backend {
 	struct be_state st;
 	uint32_t *color;
 	float *depth;
+	uint8_t *stencil;
 	int w, h, stride;	/* stride in pixels */
 };
 
@@ -232,16 +233,46 @@ static int depth_pass(int func, float z, float d)
 
 struct frag_attr { float z, r, g, b, a, u, v; };
 
+static uint8_t stencil_apply_op(int op, uint8_t s, uint8_t ref)
+{
+	switch (op) {
+	case 0: return s;				/* KEEP */
+	case 1: return 0;				/* ZERO */
+	case 2: return ref;				/* REPLACE */
+	case 3: return s < 255 ? (uint8_t)(s + 1) : 255;/* INCR */
+	case 4: return s > 0 ? (uint8_t)(s - 1) : 0;	/* DECR */
+	case 5: return (uint8_t)~s;			/* INVERT */
+	case 6: return (uint8_t)(s + 1);		/* INCR_WRAP */
+	case 7: return (uint8_t)(s - 1);		/* DECR_WRAP */
+	default: return s;
+	}
+}
+
+static int stencil_pass(int func, uint8_t ref, uint8_t val, uint8_t mask)
+{
+	uint8_t a = ref & mask, b = val & mask;
+
+	switch (func) {
+	case 0: return 0;
+	case 1: return a < b;
+	case 2: return a == b;
+	case 3: return a <= b;
+	case 4: return a > b;
+	case 5: return a != b;
+	case 6: return a >= b;
+	default: return 1;
+	}
+}
+
 static void shade_pixel(struct sw_backend *s, int x, int y, const struct frag_attr *f)
 {
 	const struct be_state *st = &s->st;
 	uint32_t *px = s->color + (size_t)y * s->stride + x, col, argb;
 	float *dp = s->depth ? s->depth + (size_t)y * s->w + x : NULL;
+	uint8_t *sp = s->stencil ? s->stencil + (size_t)y * s->w + x : NULL;
 
 	if (st->scissor_w > 0 && (x < st->scissor_x || x >= st->scissor_x + st->scissor_w ||
 				  y < st->scissor_y || y >= st->scissor_y + st->scissor_h))
-		return;
-	if (dp && (st->flags & BE_DEPTH_TEST) && !depth_pass(st->depth_func, f->z, *dp))
 		return;
 	col = pack_abgr(f->r, f->g, f->b, f->a);
 	if (st->flags & BE_TEXTURE) {
@@ -254,6 +285,24 @@ static void shade_pixel(struct sw_backend *s, int x, int y, const struct frag_at
 
 		if (!depth_pass(st->alpha_func, (float)a, (float)ref))
 			return;
+	}
+	if (sp && (st->flags & BE_STENCIL)) {
+		uint8_t old = *sp, wmask = st->stencil_writemask, nv;
+
+		if (!stencil_pass(st->stencil_func, st->stencil_ref, old, st->stencil_val_mask)) {
+			nv = stencil_apply_op(st->stencil_fail, old, st->stencil_ref);
+			*sp = (uint8_t)((old & ~wmask) | (nv & wmask));
+			return;
+		}
+		if (dp && (st->flags & BE_DEPTH_TEST) && !depth_pass(st->depth_func, f->z, *dp)) {
+			nv = stencil_apply_op(st->stencil_zfail, old, st->stencil_ref);
+			*sp = (uint8_t)((old & ~wmask) | (nv & wmask));
+			return;
+		}
+		nv = stencil_apply_op(st->stencil_zpass, old, st->stencil_ref);
+		*sp = (uint8_t)((old & ~wmask) | (nv & wmask));
+	} else if (dp && (st->flags & BE_DEPTH_TEST) && !depth_pass(st->depth_func, f->z, *dp)) {
+		return;
 	}
 	if (dp && (st->flags & BE_DEPTH_WRITE))
 		*dp = f->z;
@@ -343,6 +392,7 @@ static void sw_begin(struct backend *b, struct be_target *t)
 	b->frame_open = 1;
 	s->color = t->cpu;
 	s->depth = t->depth_cpu;
+	s->stencil = t->stencil_cpu;
 	s->w = t->width;
 	s->h = t->height;
 	s->stride = t->stride / 4;
@@ -352,6 +402,7 @@ static void sw_clear(struct backend *b, uint32_t mask, uint32_t abgr, float dept
 {
 	struct sw_backend *s = (struct sw_backend *)b;
 	uint32_t argb = (abgr & 0xff00ff00u) | (abgr & 0xff) << 16 | (abgr >> 16 & 0xff);
+	uint8_t s_val = b->clear_stencil & b->clear_stencil_mask, s_nmask = (uint8_t)~b->clear_stencil_mask;
 	int i, j;
 
 	if (x < 0) { w += x; x = 0; }
@@ -370,6 +421,12 @@ static void sw_clear(struct backend *b, uint32_t mask, uint32_t abgr, float dept
 
 			for (i = 0; i < w; i++)
 				row[i] = depth;
+		}
+		if ((mask & GL_STENCIL_BUFFER_BIT) && s->stencil) {
+			uint8_t *row = s->stencil + (size_t)(y + j) * s->w + x;
+
+			for (i = 0; i < w; i++)
+				row[i] = (uint8_t)((row[i] & s_nmask) | s_val);
 		}
 	}
 }

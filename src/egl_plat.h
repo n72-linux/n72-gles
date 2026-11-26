@@ -28,6 +28,9 @@ int egl_plat_rt_alloc(struct egl_display_plat *p, struct be_target *t, uint32_t 
 /* a depth buffer for t (tiles * 512 bytes) */
 int egl_plat_depth_alloc(struct egl_display_plat *p, struct be_target *t);
 void egl_plat_depth_free(struct egl_display_plat *p, struct be_target *t);
+/* a stencil buffer for t (software backend only; MBX Lite omits HW stencil) */
+int egl_plat_stencil_alloc(struct egl_display_plat *p, struct be_target *t);
+void egl_plat_stencil_free(struct egl_display_plat *p, struct be_target *t);
 /* presentation for a window with these n72_native_window flags */
 const struct present_ops *egl_plat_present(struct egl_display_plat *p, uint32_t flags);
 #pragma GCC visibility pop

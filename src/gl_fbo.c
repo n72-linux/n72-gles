@@ -88,6 +88,8 @@ static void rb_release(struct gl_context *c, struct gl_renderbuffer *r)
 		c->rt_ops->color_free(c->rt_opaque, &r->store);
 	if (r->store.depth_cpu)
 		c->rt_ops->depth_free(c->rt_opaque, &r->store);
+	if (r->store.stencil_cpu && c->rt_ops->stencil_free)
+		c->rt_ops->stencil_free(c->rt_opaque, &r->store);
 	memset(&r->store, 0, sizeof(r->store));
 	r->format = 0;
 	r->w = r->h = 0;
@@ -107,7 +109,8 @@ static void mark_fbs_using(struct gl_context *c, GLuint rb, GLuint tex)
 
 	for (i = 0; i < 16; i++)
 		for (f = c->fb_hash[i]; f; f = f->next)
-			if ((rb && (f->color_rb == rb || f->depth_rb == rb)) || (tex && f->color_tex == tex))
+			if ((rb && (f->color_rb == rb || f->depth_rb == rb || f->stencil_rb == rb)) ||
+			    (tex && f->color_tex == tex))
 				f->dirty = 1;
 }
 
@@ -129,6 +132,7 @@ static void retarget(struct gl_context *c)
 static void compose(struct gl_context *c, struct gl_framebuffer *f)
 {
 	struct gl_renderbuffer *crb = rb_lookup(c, f->color_rb), *drb = rb_lookup(c, f->depth_rb);
+	struct gl_renderbuffer *srb = rb_lookup(c, f->stencil_rb);
 	struct gl_texture *tex = f->color_tex ? gl_tex_lookup(c, f->color_tex) : NULL;
 	struct be_target *t = &f->target;
 	int w = 0, h = 0;
@@ -150,6 +154,7 @@ static void compose(struct gl_context *c, struct gl_framebuffer *f)
 		t->stride = crb->win->stride;
 		t->cached = crb->win->cached;
 		t->undefined = crb->win->undefined;
+		t->no_alpha = crb->win->no_alpha;
 		crb->win->undefined = 0;	/* the framebuffer owns the buffer's first scene now */
 		t->y_up = 0;
 		f->win_gen = gl_window_gen | 1;
@@ -165,6 +170,7 @@ static void compose(struct gl_context *c, struct gl_framebuffer *f)
 		t->handle = crb->store.handle;
 		t->stride = crb->store.stride;
 		t->cached = crb->store.cached;
+		t->no_alpha = (crb->format == GL_RGB8_OES || crb->format == GL_RGB565_OES);
 		w = crb->w;
 		h = crb->h;
 	} else {
@@ -181,6 +187,7 @@ static void compose(struct gl_context *c, struct gl_framebuffer *f)
 		t->handle = tex->handle;
 		t->stride = (uint32_t)(tex->sw < 16 ? 16 : tex->sw) * 4;
 		t->ext = &tex->ext;
+		t->no_alpha = (tex->texclass == BE_TEXCLASS_RGB);
 		w = tex->w;
 		h = tex->h;
 	}
@@ -199,6 +206,17 @@ static void compose(struct gl_context *c, struct gl_framebuffer *f)
 		t->depth_gpu = drb->store.depth_gpu;
 		t->depth_handle = drb->store.depth_handle;
 		t->depth_size = drb->store.depth_size;
+	}
+	if (srb) {
+		if (!srb->format || srb->format != GL_STENCIL_INDEX8_OES) {
+			f->status = GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT_OES;
+			return;
+		}
+		if (srb->w != w || srb->h != h) {
+			f->status = GL_FRAMEBUFFER_INCOMPLETE_DIMENSIONS_OES;
+			return;
+		}
+		t->stencil_cpu = srb->store.stencil_cpu;
 	}
 	f->status = GL_FRAMEBUFFER_COMPLETE_OES;
 }
@@ -357,7 +375,8 @@ GL_API void GL_APIENTRY glDeleteRenderbuffersOES(GLsizei n, const GLuint *names)
 
 		if (!r)
 			continue;
-		if (c->bound_fb && (c->bound_fb->color_rb == r->name || c->bound_fb->depth_rb == r->name))
+		if (c->bound_fb && (c->bound_fb->color_rb == r->name || c->bound_fb->depth_rb == r->name ||
+				    c->bound_fb->stencil_rb == r->name))
 			settle(c);
 		/* detach from the bound framebuffer (GL) and, since the storage goes,
 		 * from every other one too */
@@ -367,6 +386,8 @@ GL_API void GL_APIENTRY glDeleteRenderbuffersOES(GLsizei n, const GLuint *names)
 					f->color_rb = 0, f->dirty = 1;
 				if (f->depth_rb == r->name)
 					f->depth_rb = 0, f->dirty = 1;
+				if (f->stencil_rb == r->name)
+					f->stencil_rb = 0, f->dirty = 1;
 			}
 		if (c->bound_rb == r->name)
 			c->bound_rb = 0;
@@ -396,7 +417,8 @@ GL_API void GL_APIENTRY glRenderbufferStorageOES(GLenum target, GLenum format, G
 		GL_ERR(GL_INVALID_OPERATION);
 	if (!c->rt_ops)
 		GL_ERR(GL_OUT_OF_MEMORY);
-	if (c->bound_fb && (c->bound_fb->color_rb == r->name || c->bound_fb->depth_rb == r->name))
+	if (c->bound_fb && (c->bound_fb->color_rb == r->name || c->bound_fb->depth_rb == r->name ||
+			    c->bound_fb->stencil_rb == r->name))
 		settle(c);
 	rb_release(c, r);
 	if (w && h) {
@@ -409,8 +431,13 @@ GL_API void GL_APIENTRY glRenderbufferStorageOES(GLenum target, GLenum format, G
 			r->store.width = (uint32_t)w;
 			r->store.height = (uint32_t)h;
 			err = c->rt_ops->depth_alloc(c->rt_opaque, &r->store);
+		} else if (c->rt_ops->stencil_alloc) {
+			memset(&r->store, 0, sizeof(r->store));
+			r->store.width = (uint32_t)w;
+			r->store.height = (uint32_t)h;
+			err = c->rt_ops->stencil_alloc(c->rt_opaque, &r->store);
 		} else {
-			err = 0;	/* stencil: no storage, no hardware */
+			err = 0;
 		}
 		if (err) {
 			memset(&r->store, 0, sizeof(r->store));
@@ -574,7 +601,8 @@ GL_API void GL_APIENTRY glFramebufferRenderbufferOES(GLenum target, GLenum attac
 		f->depth_rb = rb;
 		break;
 	case GL_STENCIL_ATTACHMENT_OES:
-		break;		/* no stencil */
+		f->stencil_rb = rb;
+		break;
 	default:
 		GL_ERR(GL_INVALID_ENUM);
 	}
@@ -630,6 +658,8 @@ GL_API void GL_APIENTRY glGetFramebufferAttachmentParameterivOES(GLenum target, 
 			type = GL_RENDERBUFFER_OES, name = f->depth_rb;
 		break;
 	case GL_STENCIL_ATTACHMENT_OES:
+		if (f->stencil_rb)
+			type = GL_RENDERBUFFER_OES, name = f->stencil_rb;
 		break;
 	default:
 		GL_ERR(GL_INVALID_ENUM);

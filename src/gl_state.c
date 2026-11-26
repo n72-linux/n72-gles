@@ -81,6 +81,10 @@ void gl_context_init(struct gl_context *c)
 	c->shade_model = GL_SMOOTH;
 	c->depth_func = GL_LESS;
 	c->depth_mask = GL_TRUE;
+	c->stencil_func = GL_ALWAYS;
+	c->stencil_val_mask = ~0u;
+	c->stencil_writemask = ~0u;
+	c->stencil_fail = c->stencil_zfail = c->stencil_zpass = GL_KEEP;
 	c->color_mask[0] = c->color_mask[1] = c->color_mask[2] = c->color_mask[3] = GL_TRUE;
 	c->blend_src = GL_ONE;
 	c->blend_dst = GL_ZERO;
@@ -207,6 +211,21 @@ void gl_end_frame(struct gl_context *c, int wait)
 		gl_gpu_sync(c);
 }
 
+static uint8_t stencil_op_code(GLenum op)
+{
+	switch (op) {
+	case GL_KEEP: return 0;
+	case GL_ZERO: return 1;
+	case GL_REPLACE: return 2;
+	case GL_INCR: return 3;
+	case GL_DECR: return 4;
+	case GL_INVERT: return 5;
+	case GL_INCR_WRAP_OES: return 6;
+	case GL_DECR_WRAP_OES: return 7;
+	default: return 0;
+	}
+}
+
 /* Rebuild the backend state from the GL state. */
 void gl_update_bstate(struct gl_context *c)
 {
@@ -214,15 +233,10 @@ void gl_update_bstate(struct gl_context *c)
 	int u = 0;
 	struct gl_texture *t;
 
-	ns.flags = 0;
-	ns.alpha_func = 0;
-	ns.alpha_ref = 0;
-	ns.tex_env = 0;
-	ns.poly_offset = 0;
-	ns.env_color = 0;
-	ns.tex = NULL;
-	ns.tex_gen = 0;
-	ns.scissor_x = ns.scissor_y = ns.scissor_w = ns.scissor_h = 0;
+	memset(&ns, 0, sizeof(ns));
+	ns.stencil_func = 7;
+	ns.stencil_val_mask = 0xff;
+	ns.stencil_writemask = 0xff;
 
 	if (c->en_depth && c->target && c->target->depth_cpu) {
 		ns.flags |= BE_DEPTH_TEST;
@@ -233,6 +247,16 @@ void gl_update_bstate(struct gl_context *c)
 	/* GL disables depth writes whenever depth testing is disabled. */
 	if (c->en_depth && c->depth_mask && c->target && c->target->depth_cpu)
 		ns.flags |= BE_DEPTH_WRITE;
+	if (c->en_stencil && c->target && c->target->stencil_cpu) {
+		ns.flags |= BE_STENCIL;
+		ns.stencil_func = (uint8_t)(c->stencil_func - GL_NEVER);
+		ns.stencil_ref = (uint8_t)(c->stencil_ref < 0 ? 0 : c->stencil_ref > 255 ? 255 : c->stencil_ref);
+		ns.stencil_val_mask = (uint8_t)(c->stencil_val_mask & 0xffu);
+		ns.stencil_writemask = (uint8_t)(c->stencil_writemask & 0xffu);
+		ns.stencil_fail = stencil_op_code(c->stencil_fail);
+		ns.stencil_zfail = stencil_op_code(c->stencil_zfail);
+		ns.stencil_zpass = stencil_op_code(c->stencil_zpass);
+	}
 	if (c->en_blend && !(c->blend_src == GL_ONE && c->blend_dst == GL_ZERO)) {
 		ns.flags |= BE_BLEND;
 		ns.blend_src = c->blend_src >= 0x300 ? c->blend_src - 0x300 + 2 : c->blend_src;
@@ -332,11 +356,7 @@ void gl_update_bstate(struct gl_context *c)
 	c->bstate_en_tex0 = c->en_tex[0];
 	c->state_dirty = 0;
 	/* Only bump bstate_gen when the derived backend state actually changed (e.g. a disable/enable pair that netted to nothing). */
-	if (ns.flags != s->flags || ns.tex != s->tex || ns.tex_gen != s->tex_gen ||
-	    ns.depth_func != s->depth_func || ns.blend_src != s->blend_src || ns.blend_dst != s->blend_dst ||
-	    ns.alpha_func != s->alpha_func || ns.alpha_ref != s->alpha_ref || ns.tex_env != s->tex_env ||
-	    ns.poly_offset != s->poly_offset || ns.env_color != s->env_color || ns.scissor_w != s->scissor_w ||
-	    (ns.scissor_w > 0 && (ns.scissor_x != s->scissor_x || ns.scissor_y != s->scissor_y || ns.scissor_h != s->scissor_h))) {
+	if (memcmp(&ns, s, sizeof(ns)) != 0) {
 		*s = ns;
 		c->bstate_gen++;
 	}
@@ -439,7 +459,7 @@ static inline GLboolean *enable_slot(struct gl_context *c, GLenum cap)
 	case GL_SAMPLE_COVERAGE: return &c->en_sample_coverage;
 	case GL_POINT_SPRITE_OES: return &c->en_point_sprite;
 	case GL_COLOR_LOGIC_OP: return &c->en_logic_op;
-	case GL_STENCIL_TEST: return &c->en_stencil;	/* no stencil buffer: state tracked, ignored at render */
+	case GL_STENCIL_TEST: return &c->en_stencil;
 	default:
 		if (cap >= GL_LIGHT0 && cap < GL_LIGHT0 + GLES_MAX_LIGHTS)
 			return &c->light_on[cap - GL_LIGHT0];
@@ -477,7 +497,8 @@ static void set_enable(GLenum cap, GLboolean v)
 	}
 	if (*p != v) {
 		*p = v;
-		if (cap == GL_DEPTH_TEST || cap == GL_ALPHA_TEST || cap == GL_SCISSOR_TEST || cap == GL_POLYGON_OFFSET_FILL)
+		if (cap == GL_DEPTH_TEST || cap == GL_ALPHA_TEST || cap == GL_SCISSOR_TEST ||
+		    cap == GL_POLYGON_OFFSET_FILL || cap == GL_STENCIL_TEST)
 			c->state_dirty |= 2;
 	}
 }
@@ -522,6 +543,7 @@ GL_API const GLubyte *GL_APIENTRY glGetString(GLenum name)
 	case GL_VERSION: return (const GLubyte *)"OpenGL ES-CM 1.1";
 	case GL_EXTENSIONS: return (const GLubyte *)"GL_OES_read_format GL_OES_point_size_array "
 						"GL_OES_framebuffer_object GL_OES_rgb8_rgba8 GL_OES_depth24 "
+						"GL_OES_stencil_wrap GL_OES_stencil8 "
 						"GL_EXT_texture_format_BGRA8888 GL_EXT_discard_framebuffer GL_EXT_unpack_subimage "
 						"GL_IMG_texture_compression_pvrtc";
 	default: GL_ERR_RET(GL_INVALID_ENUM, NULL);
@@ -555,6 +577,11 @@ GL_API void GL_APIENTRY glClear(GLbitfield mask)
 		m |= GL_COLOR_BUFFER_BIT;
 	if ((mask & GL_DEPTH_BUFFER_BIT) && c->depth_mask && c->target->depth_cpu)
 		m |= GL_DEPTH_BUFFER_BIT;
+	if ((mask & GL_STENCIL_BUFFER_BIT) && c->target->stencil_cpu && (c->stencil_writemask & 0xffu)) {
+		m |= GL_STENCIL_BUFFER_BIT;
+		c->be->clear_stencil = (uint8_t)(c->clear_stencil & 0xff);
+		c->be->clear_stencil_mask = (uint8_t)(c->stencil_writemask & 0xffu);
+	}
 	if (!m)
 		return;
 	x = 0; y = 0; w = c->target->width; h = c->target->height;
@@ -782,9 +809,46 @@ GL_API void GL_APIENTRY glPixelStorei(GLenum pname, GLint param)
 		GL_ERR(GL_INVALID_ENUM);
 }
 
-GL_API void GL_APIENTRY glStencilFunc(GLenum f, GLint r, GLuint m) { (void)f; (void)r; (void)m; }
-GL_API void GL_APIENTRY glStencilMask(GLuint m) { (void)m; }
-GL_API void GL_APIENTRY glStencilOp(GLenum a, GLenum b, GLenum c) { (void)a; (void)b; (void)c; }
+static int stencil_op_valid(GLenum op)
+{
+	switch (op) {
+	case GL_KEEP: case GL_ZERO: case GL_REPLACE: case GL_INCR: case GL_DECR:
+	case GL_INVERT: case GL_INCR_WRAP_OES: case GL_DECR_WRAP_OES:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
+GL_API void GL_APIENTRY glStencilFunc(GLenum f, GLint r, GLuint m)
+{
+	struct gl_context *c = gl_cur;
+
+	if (f < GL_NEVER || f > GL_ALWAYS)
+		GL_ERR(GL_INVALID_ENUM);
+	c->stencil_func = f;
+	c->stencil_ref = r;
+	c->stencil_val_mask = m;
+	c->state_dirty |= 2;
+}
+
+GL_API void GL_APIENTRY glStencilMask(GLuint m)
+{
+	gl_cur->stencil_writemask = m;
+	gl_cur->state_dirty |= 2;
+}
+
+GL_API void GL_APIENTRY glStencilOp(GLenum fail, GLenum zfail, GLenum zpass)
+{
+	struct gl_context *c = gl_cur;
+
+	if (!stencil_op_valid(fail) || !stencil_op_valid(zfail) || !stencil_op_valid(zpass))
+		GL_ERR(GL_INVALID_ENUM);
+	c->stencil_fail = fail;
+	c->stencil_zfail = zfail;
+	c->stencil_zpass = zpass;
+	c->state_dirty |= 2;
+}
 
 GL_API void GL_APIENTRY glClipPlanef(GLenum plane, const GLfloat *eq)
 {
@@ -952,6 +1016,13 @@ static int get_float(struct gl_context *c, GLenum pname, float *v, int *is_int)
 	case GL_ALPHA_TEST_REF: *is_int = 0; v[0] = c->alpha_ref; return 1;
 	case GL_SCISSOR_BOX: v[0] = c->sc_x; v[1] = c->sc_y; v[2] = c->sc_w; v[3] = c->sc_h; return 4;
 	case GL_STENCIL_CLEAR_VALUE: v[0] = c->clear_stencil; return 1;
+	case GL_STENCIL_FUNC: v[0] = c->stencil_func; return 1;
+	case GL_STENCIL_VALUE_MASK: v[0] = (float)c->stencil_val_mask; return 1;
+	case GL_STENCIL_REF: v[0] = (float)c->stencil_ref; return 1;
+	case GL_STENCIL_FAIL: v[0] = c->stencil_fail; return 1;
+	case GL_STENCIL_PASS_DEPTH_FAIL: v[0] = c->stencil_zfail; return 1;
+	case GL_STENCIL_PASS_DEPTH_PASS: v[0] = c->stencil_zpass; return 1;
+	case GL_STENCIL_WRITEMASK: v[0] = (float)c->stencil_writemask; return 1;
 	case GL_LOGIC_OP_MODE: v[0] = c->logic_op; return 1;
 	case GL_POLYGON_OFFSET_FACTOR: *is_int = 0; v[0] = c->poly_factor; return 1;
 	case GL_POLYGON_OFFSET_UNITS: *is_int = 0; v[0] = c->poly_units; return 1;
@@ -1011,9 +1082,9 @@ static int get_float(struct gl_context *c, GLenum pname, float *v, int *is_int)
 	case GL_MAX_VIEWPORT_DIMS: v[0] = GLES_MAX_VIEWPORT; v[1] = GLES_MAX_VIEWPORT; return 2;
 	case GL_SUBPIXEL_BITS: v[0] = 4; return 1;
 	case GL_RED_BITS: case GL_GREEN_BITS: case GL_BLUE_BITS: v[0] = 8; return 1;
-	case GL_ALPHA_BITS: v[0] = 8; return 1;
+	case GL_ALPHA_BITS: v[0] = (c->target && c->target->no_alpha) ? 0 : 8; return 1;
 	case GL_DEPTH_BITS: v[0] = c->target && c->target->depth_cpu ? 24 : 0; return 1;
-	case GL_STENCIL_BITS: v[0] = 0; return 1;
+	case GL_STENCIL_BITS: v[0] = (c->target && c->target->stencil_cpu) ? 8 : 0; return 1;
 	case GL_SAMPLE_BUFFERS: v[0] = 0; return 1;
 	case GL_SAMPLES: v[0] = 0; return 1;
 	case GL_ALIASED_POINT_SIZE_RANGE: *is_int = 0; v[0] = 1; v[1] = 64; return 2;
@@ -1095,6 +1166,8 @@ static int is_enum_pname(GLenum pname)
 	switch (pname) {
 	case GL_MATRIX_MODE: case GL_CULL_FACE_MODE: case GL_FRONT_FACE: case GL_SHADE_MODEL:
 	case GL_DEPTH_FUNC: case GL_BLEND_SRC: case GL_BLEND_DST: case GL_ALPHA_TEST_FUNC:
+	case GL_STENCIL_FUNC: case GL_STENCIL_FAIL: case GL_STENCIL_PASS_DEPTH_FAIL:
+	case GL_STENCIL_PASS_DEPTH_PASS:
 	case GL_LOGIC_OP_MODE: case GL_PERSPECTIVE_CORRECTION_HINT: case GL_POINT_SMOOTH_HINT:
 	case GL_LINE_SMOOTH_HINT: case GL_FOG_HINT: case GL_GENERATE_MIPMAP_HINT:
 	case GL_FOG_MODE: case GL_ACTIVE_TEXTURE: case GL_CLIENT_ACTIVE_TEXTURE:

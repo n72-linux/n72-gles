@@ -301,6 +301,43 @@ int main(void)
 		glDeleteTextures(1, &mt);
 	}
 
+	/* Destination alpha (EGL_ALPHA_SIZE = 8) */
+	{
+		EGLint aa[] = { EGL_RED_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_NONE };
+		EGLint apb[] = { EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE };
+		EGLConfig acfg;
+		EGLint an = 0;
+		EGLSurface as;
+		EGLContext ac;
+
+		eglChooseConfig(d, aa, &acfg, 1, &an);
+		as = an ? eglCreatePbufferSurface(d, acfg, apb) : EGL_NO_SURFACE;
+		ac = an ? eglCreateContext(d, acfg, EGL_NO_CONTEXT, NULL) : EGL_NO_CONTEXT;
+		if (as && ac && eglMakeCurrent(d, as, as, ac)) {
+			GLint abits = 0;
+			glGetIntegerv(GL_ALPHA_BITS, &abits);
+			check(abits == 8, "EGL_ALPHA_SIZE=8 gives GL_ALPHA_BITS==8", (unsigned)abits);
+			ortho(16, 16);
+			glClearColor(0, 0, 0, 0.5f);
+			glClear(GL_COLOR_BUFFER_BIT);
+			glEnable(GL_BLEND);
+			glBlendFunc(GL_DST_ALPHA, GL_ZERO);
+			glColor4f(1, 0, 0, 1);
+			quad(0, 0, 16, 16, 0);
+			glDisable(GL_BLEND);
+			{
+				unsigned dp = pixel(8, 8);
+				check(abs((int)(dp & 0xff) - 128) <= 6, "HW GL_DST_ALPHA blend against 0.5 alpha", dp);
+			}
+			eglMakeCurrent(d, s, s, ctx);
+			eglDestroySurface(d, as);
+			eglDestroyContext(d, ac);
+		} else {
+			check(0, "EGL_ALPHA_SIZE=8 config/context", 0);
+		}
+		ortho(W, H);
+	}
+
 	glDeleteFramebuffersOES(1, &fb);
 	glDeleteRenderbuffersOES(2, rb);
 	glDeleteTextures(1, &tex);

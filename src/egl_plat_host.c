@@ -70,6 +70,20 @@ void egl_plat_depth_free(struct egl_display_plat *p, struct be_target *t)
 	t->depth_gpu = 0;
 }
 
+int egl_plat_stencil_alloc(struct egl_display_plat *p, struct be_target *t)
+{
+	(void)p;
+	t->stencil_cpu = calloc(1, (size_t)t->width * t->height);
+	return t->stencil_cpu ? 0 : -1;
+}
+
+void egl_plat_stencil_free(struct egl_display_plat *p, struct be_target *t)
+{
+	(void)p;
+	free(t->stencil_cpu);
+	t->stencil_cpu = NULL;
+}
+
 const struct present_ops *egl_plat_present(struct egl_display_plat *p, uint32_t flags)
 {
 	(void)p; (void)flags;
