@@ -49,9 +49,11 @@ HOSTCC    ?= cc
 
 # OPT: the optimisation level of the target build. LTO=1: the shared library's C files are
 # optimised together at link time (results of both on the device: pgo/README).
+# GCC 16 inherits Alpine's -fstack-protector-strong; -O2 -fno-stack-protector without LTO
+# measured -17.0%/-14.6% on ARM1176 sprites (-O3 and LTO thrash the 16 KiB I-cache).
 OPT       ?= -O2
 DBGFLAGS   = $(if $(N72_GLES_DEBUG),-DN72_GLES_DEBUG)
-ARMFLAGS   = $(OPT) -mcpu=arm1176jzf-s -mfpu=vfpv2 -mfloat-abi=hard -ffunction-sections -fdata-sections \
+ARMFLAGS   = $(OPT) -fno-stack-protector -mcpu=arm1176jzf-s -mfpu=vfpv2 -mfloat-abi=hard -ffunction-sections -fdata-sections \
              -Wall -Wextra -Wno-unused-parameter -std=gnu11 -Iinclude -Isrc -idirafter $(KHDR) -idirafter $(UAPI) $(DBGFLAGS)
 # -ffp-contract=off: the ARM1176's VFPv2 has no fused multiply-add, so the host rounds as the iPod does
 HOSTFLAGS  = -O2 -g -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -std=gnu11 -Iinclude -Isrc -Ihost \
