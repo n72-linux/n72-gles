@@ -193,11 +193,11 @@ $(B)/host/bin/es1gbm:
 
 $(B)/host/bin/%: demos/%.c $(B)/host/libGLESv1_CM_host.a
 	@mkdir -p $(B)/host/bin
-	$(HOSTCC) $(HOSTFLAGS) -o $@ $< $(B)/host/libGLESv1_CM_host.a -lm
+	$(HOSTCC) $(HOSTFLAGS) -o $@ $< $(B)/host/libGLESv1_CM_host.a -lm -lpthread
 
 $(B)/host/bin/n72gles_test: tests/test_main.c $(B)/host/libGLESv1_CM_host.a
 	@mkdir -p $(B)/host/bin
-	$(HOSTCC) $(HOSTFLAGS) -o $@ $< $(B)/host/libGLESv1_CM_host.a -lm
+	$(HOSTCC) $(HOSTFLAGS) -o $@ $< $(B)/host/libGLESv1_CM_host.a -lm -lpthread
 
 test: $(B)/host/bin/n72gles_test
 	./$(B)/host/bin/n72gles_test

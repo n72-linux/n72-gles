@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -14,15 +15,19 @@
  * number: mbx_open() resets the slot of the fd it returns, which may be
  * that of a closed one.
  */
+static pthread_mutex_t fd_info_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct fd_info { int fd, async; } fds[8];
 
 static struct fd_info *info(int fd)
 {
 	unsigned int i, free_slot = 8;
 
+	pthread_mutex_lock(&fd_info_lock);
 	for (i = 0; i < 8; i++) {
-		if (fds[i].fd == fd + 1)
+		if (fds[i].fd == fd + 1) {
+			pthread_mutex_unlock(&fd_info_lock);
 			return &fds[i];
+		}
 		if (!fds[i].fd && free_slot == 8)
 			free_slot = i;
 	}
@@ -30,6 +35,7 @@ static struct fd_info *info(int fd)
 		free_slot = (unsigned int)fd & 7;	/* reuse: fds are few */
 	fds[free_slot].fd = fd + 1;
 	fds[free_slot].async = 0;
+	pthread_mutex_unlock(&fd_info_lock);
 	return &fds[free_slot];
 }
 

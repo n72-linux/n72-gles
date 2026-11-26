@@ -10,6 +10,7 @@
  * render into its buffers, and the client shows them with KMS
  * (gbm_surface_lock_front_buffer + drmModePageFlip), like on Mesa.
  */
+#include <pthread.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -56,8 +57,6 @@ struct egl_display {
 	uint32_t magic;
 	int initialized;
 	struct egl_display_plat plat;
-	struct backend *be;
-	int be_users;
 	void *gbm;		/* struct gbm_device * of a GBM-platform display */
 };
 
@@ -91,9 +90,10 @@ struct egl_context {
 };
 
 static struct egl_display the_display = { .magic = N72_EGL_MAGIC_DPY };
+static pthread_mutex_t egl_lock = PTHREAD_MUTEX_INITIALIZER;
 int egl_plat_user_fd = -1;
-static EGLint egl_error = EGL_SUCCESS;
-static struct egl_context *cur_ctx;
+static _Thread_local EGLint egl_error = EGL_SUCCESS;
+static _Thread_local struct egl_context *cur_ctx;
 
 static EGLBoolean fail(EGLint e)
 {
@@ -207,12 +207,16 @@ EGLAPI EGLDisplay EGLAPIENTRY eglGetPlatformDisplay(EGLenum platform, void *nati
 	return eglGetPlatformDisplayEXT(platform, native_display, NULL);
 }
 
+static EGLBoolean make_current_locked(struct egl_display *dp, EGLSurface draw, EGLSurface read,
+					EGLContext context);
+
 EGLAPI EGLBoolean EGLAPIENTRY eglInitialize(EGLDisplay d, EGLint *major, EGLint *minor)
 {
 	struct egl_display *dp = dpy_of(d, 0);
 
 	if (!dp)
 		return EGL_FALSE;
+	pthread_mutex_lock(&egl_lock);
 	if (!dp->initialized) {
 		int user_fd = egl_plat_user_fd, r;
 
@@ -220,15 +224,13 @@ EGLAPI EGLBoolean EGLAPIENTRY eglInitialize(EGLDisplay d, EGLint *major, EGLint 
 			egl_plat_user_fd = n72_gbm_gpu_fd(dp->gbm);	/* the bos' GPU fd */
 		r = egl_plat_open(&dp->plat);
 		egl_plat_user_fd = user_fd;
-		if (r)
-			return fail(EGL_NOT_INITIALIZED);
-		dp->be = egl_plat_backend(&dp->plat);
-		if (!dp->be) {
-			egl_plat_close(&dp->plat);
+		if (r) {
+			pthread_mutex_unlock(&egl_lock);
 			return fail(EGL_NOT_INITIALIZED);
 		}
 		dp->initialized = 1;
 	}
+	pthread_mutex_unlock(&egl_lock);
 	if (major) *major = 1;
 	if (minor) *minor = 4;
 	return EGL_TRUE;
@@ -240,15 +242,15 @@ EGLAPI EGLBoolean EGLAPIENTRY eglTerminate(EGLDisplay d)
 
 	if (!dp)
 		return EGL_FALSE;
+	pthread_mutex_lock(&egl_lock);
 	if (dp->initialized) {
 		if (cur_ctx)
-			eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-		dp->be->ops->destroy(dp->be);
-		dp->be = NULL;
+			make_current_locked(dp, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 		egl_plat_close(&dp->plat);
 		dp->initialized = 0;
 	}
 	dp->gbm = NULL;
+	pthread_mutex_unlock(&egl_lock);
 	return EGL_TRUE;
 }
 
@@ -281,7 +283,14 @@ EGLAPI EGLBoolean EGLAPIENTRY eglBindAPI(EGLenum api)
 }
 
 EGLAPI EGLenum EGLAPIENTRY eglQueryAPI(void) { return EGL_OPENGL_ES_API; }
-EGLAPI EGLBoolean EGLAPIENTRY eglReleaseThread(void) { return EGL_TRUE; }
+EGLAPI EGLBoolean EGLAPIENTRY eglReleaseThread(void)
+{
+	if (cur_ctx)
+		eglMakeCurrent(&the_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+	gl_release_thread();
+	egl_error = EGL_SUCCESS;
+	return EGL_TRUE;
+}
 
 /* ------------------------------------------------------------- configs */
 
@@ -526,7 +535,7 @@ static int surface_prepare(struct be_target *t)
 		return -1;	/* the client holds every buffer: this frame is not drawn */
 	surface_set_buffer(s, idx);
 	s->need_buffer = 0;
-	gl_window_gen += 2;	/* window-backed renderbuffers follow the new buffer */
+	__atomic_add_fetch(&gl_window_gen, 2u, __ATOMIC_RELAXED);	/* window-backed renderbuffers follow the new buffer */
 	return 0;
 }
 
@@ -801,10 +810,11 @@ EGLAPI EGLBoolean EGLAPIENTRY eglDestroySurface(EGLDisplay d, EGLSurface surface
 
 	if (!dp || !(s = surf_of(surface)))
 		return EGL_FALSE;
+	pthread_mutex_lock(&egl_lock);
 	if (s->ctx) {
 		/* current: destroyed when released (keep it simple: release now) */
 		if (cur_ctx == s->ctx)
-			eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+			make_current_locked(dp, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 	}
 	if (s->msaa_target.depth_cpu)
 		egl_plat_depth_free(&dp->plat, &s->msaa_target);
@@ -820,6 +830,7 @@ EGLAPI EGLBoolean EGLAPIENTRY eglDestroySurface(EGLDisplay d, EGLSurface surface
 		egl_plat_depth_free(&dp->plat, &s->target);
 	s->magic = 0;
 	free(s);
+	pthread_mutex_unlock(&egl_lock);
 	return EGL_TRUE;
 }
 
@@ -966,45 +977,59 @@ EGLAPI EGLContext EGLAPIENTRY eglCreateContext(EGLDisplay d, EGLConfig config, E
 		egl_error = EGL_BAD_ALLOC;
 		return EGL_NO_CONTEXT;
 	}
+	pthread_mutex_lock(&egl_lock);
 	c->magic = N72_EGL_MAGIC_CTX;
 	c->dpy = dp;
 	c->cfg = cfg;
 	gl_context_init(&c->gl);
 	c->gl.rt_ops = &egl_rt_ops;	/* framebuffer object storage */
 	c->gl.rt_opaque = &dp->plat;
-	c->gl.be = dp->be;
-	/* share texture and buffer objects (EGL 1.4 share_context) */
-	if (share != EGL_NO_CONTEXT && gl_context_share(&c->gl, &ctx_of(share)->gl)) {
+	c->gl.be = egl_plat_backend(&dp->plat);
+	if (!c->gl.be) {
+		pthread_mutex_unlock(&egl_lock);
 		gl_context_destroy(&c->gl);
 		free(c);
 		egl_error = EGL_BAD_ALLOC;
 		return EGL_NO_CONTEXT;
 	}
+	/* share texture and buffer objects (EGL 1.4 share_context) */
+	if (share != EGL_NO_CONTEXT && gl_context_share(&c->gl, &ctx_of(share)->gl)) {
+		pthread_mutex_unlock(&egl_lock);
+		c->gl.be->ops->destroy(c->gl.be);
+		gl_context_destroy(&c->gl);
+		free(c);
+		egl_error = EGL_BAD_ALLOC;
+		return EGL_NO_CONTEXT;
+	}
+	pthread_mutex_unlock(&egl_lock);
 	return c;
 }
 
 EGLAPI EGLBoolean EGLAPIENTRY eglDestroyContext(EGLDisplay d, EGLContext context)
 {
+	struct egl_display *dp = dpy_of(d, 1);
 	struct egl_context *c;
 
-	if (!dpy_of(d, 1) || !(c = ctx_of(context)))
+	if (!dp || !(c = ctx_of(context)))
 		return EGL_FALSE;
+	pthread_mutex_lock(&egl_lock);
 	if (cur_ctx == c)
-		eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+		make_current_locked(dp, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 	gl_context_destroy(&c->gl);
+	if (c->gl.be)
+		c->gl.be->ops->destroy(c->gl.be);
+	c->gl.be = NULL;
 	c->magic = 0;
 	free(c);
+	pthread_mutex_unlock(&egl_lock);
 	return EGL_TRUE;
 }
 
-EGLAPI EGLBoolean EGLAPIENTRY eglMakeCurrent(EGLDisplay d, EGLSurface draw, EGLSurface read, EGLContext context)
+static EGLBoolean make_current_locked(struct egl_display *dp, EGLSurface draw, EGLSurface read, EGLContext context)
 {
-	struct egl_display *dp = dpy_of(d, 0);
 	struct egl_context *c = NULL;
 	struct egl_surface *s = NULL;
 
-	if (!dp)
-		return EGL_FALSE;
 	if (context != EGL_NO_CONTEXT) {
 		if (!dp->initialized)
 			return fail(EGL_NOT_INITIALIZED);
@@ -1059,6 +1084,19 @@ EGLAPI EGLBoolean EGLAPIENTRY eglMakeCurrent(EGLDisplay d, EGLSurface draw, EGLS
 		gl_make_none_current();
 	}
 	return EGL_TRUE;
+}
+
+EGLAPI EGLBoolean EGLAPIENTRY eglMakeCurrent(EGLDisplay d, EGLSurface draw, EGLSurface read, EGLContext context)
+{
+	struct egl_display *dp = dpy_of(d, 0);
+	EGLBoolean ok;
+
+	if (!dp)
+		return EGL_FALSE;
+	pthread_mutex_lock(&egl_lock);
+	ok = make_current_locked(dp, draw, read, context);
+	pthread_mutex_unlock(&egl_lock);
+	return ok;
 }
 
 EGLAPI EGLContext EGLAPIENTRY eglGetCurrentContext(void)
@@ -1133,7 +1171,7 @@ EGLAPI EGLBoolean EGLAPIENTRY eglSwapBuffers(EGLDisplay d, EGLSurface surface)
 			s->need_buffer = 1;	/* taken when the next frame begins (surface_prepare) */
 		} else {
 			surface_set_buffer(s, s->present.ops->acquire(&s->present));
-			gl_window_gen += 2;	/* window-backed renderbuffers follow the new buffer */
+			__atomic_add_fetch(&gl_window_gen, 2u, __ATOMIC_RELAXED);	/* window-backed renderbuffers follow the new buffer */
 		}
 	} else if (s->cfg->samples > 0 && s->msaa_target.cpu && s->ctx->gl.be && s->ctx->gl.be->ops->resolve_msaa) {
 		s->ctx->gl.be->ops->resolve_msaa(s->ctx->gl.be, &s->msaa_target, &s->target);

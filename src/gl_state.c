@@ -7,14 +7,16 @@
 #include <time.h>
 #include "gl_context.h"
 
-struct gl_context *gl_cur;
-struct gl_context *gl_cur_int;
+_Thread_local struct gl_context *gl_cur = NULL;
+_Thread_local struct gl_context *gl_cur_int = NULL;
 
-static struct gl_context null_ctx;	/* GL calls without a current context go here */
+static struct gl_context fallback_null_ctx;	/* read-only fallback before a thread ever binds a context */
+static _Thread_local struct gl_context tls_null_ctx;
+static _Thread_local int tls_null_init;
 
 void gl_set_error(GLenum e)
 {
-	if (gl_cur->error == GL_NO_ERROR)
+	if (gl_cur && gl_cur != &fallback_null_ctx && gl_cur->error == GL_NO_ERROR)
 		gl_cur->error = e;
 }
 
@@ -83,6 +85,7 @@ void gl_context_init(struct gl_context *c)
 	c->client_active_texture = c->active_texture = GL_TEXTURE0;
 	c->sh = calloc(1, sizeof(*c->sh));
 	if (c->sh) {
+		pthread_mutex_init(&c->sh->lock, NULL);
 		c->sh->refs = 1;
 		c->sh->next_buffer_name = 1;
 		c->sh->next_tex_name = 1;
@@ -138,35 +141,54 @@ static void share_leave(struct gl_context *c)
 
 int gl_context_share(struct gl_context *c, struct gl_context *with)
 {
-	struct gl_shared *own = c->sh;
+	struct gl_shared *own = c->sh, *dst = with->sh;
 
-	if (!with->sh || with->sh->nmembers >= GLES_MAX_SHARE_MEMBERS)
+	if (!dst)
 		return -1;
+	pthread_mutex_lock(&dst->lock);
+	if (dst->nmembers >= GLES_MAX_SHARE_MEMBERS) {
+		pthread_mutex_unlock(&dst->lock);
+		return -1;
+	}
 	/* a new context: its own group is still empty */
 	share_leave(c);
+	pthread_mutex_destroy(&own->lock);
 	free(own);
-	c->sh = with->sh;
-	c->sh->refs++;
-	c->sh->members[c->sh->nmembers++] = c;
+	c->sh = dst;
+	dst->refs++;
+	dst->members[dst->nmembers++] = c;
+	pthread_mutex_unlock(&dst->lock);
 	return 0;
 }
 
 void gl_context_destroy(struct gl_context *c)
 {
-	gl_fbo_destroy_all(c);
-	if (c->sh && c->sh->refs > 1) {
-		/* other contexts keep the objects; drop only this one's bindings */
-		int u;
+	struct gl_shared *sh = c->sh;
+	int drop = 0;
 
-		for (u = 0; u < GLES_MAX_TEX_UNITS; u++)
-			c->bound[u] = NULL;
-		share_leave(c);
-		c->sh->refs--;
-		c->sh = NULL;
-	} else if (c->sh) {
+	gl_fbo_destroy_all(c);
+	if (sh) {
+		pthread_mutex_lock(&sh->lock);
+		if (sh->refs > 1) {
+			/* other contexts keep the objects; drop only this one's bindings */
+			int u;
+
+			for (u = 0; u < GLES_MAX_TEX_UNITS; u++)
+				c->bound[u] = NULL;
+			share_leave(c);
+			sh->refs--;
+			c->sh = NULL;
+			pthread_mutex_unlock(&sh->lock);
+		} else {
+			drop = 1;
+			pthread_mutex_unlock(&sh->lock);
+		}
+	}
+	if (drop) {
 		gl_tex_destroy_all(c);
 		gl_buffers_destroy_all(c);
-		free(c->sh);
+		pthread_mutex_destroy(&sh->lock);
+		free(sh);
 		c->sh = NULL;
 	}
 	free(c->xv);
@@ -319,6 +341,7 @@ void gl_update_bstate(struct gl_context *c)
 	int en0, en1;
 
 	memset(&ns, 0, sizeof(ns));
+	ns.scissor_x = ns.scissor_y = ns.scissor_w = ns.scissor_h = 0;
 	ns.stencil_func = 7;
 	ns.stencil_val_mask = 0xff;
 	ns.stencil_writemask = 0xff;
@@ -573,7 +596,7 @@ static inline GLboolean *enable_slot(struct gl_context *c, GLenum cap)
 	case GL_SAMPLE_COVERAGE: return &c->en_sample_coverage;
 	case GL_POINT_SPRITE_OES: return &c->en_point_sprite;
 	case GL_COLOR_LOGIC_OP: return &c->en_logic_op;
-	case GL_STENCIL_TEST: return &c->en_stencil;
+	case GL_STENCIL_TEST: return &c->en_stencil;	/* no stencil buffer: state tracked, ignored at render */
 	default:
 		if (cap >= GL_LIGHT0 && cap < GL_LIGHT0 + GLES_MAX_LIGHTS)
 			return &c->light_on[cap - GL_LIGHT0];
@@ -1384,13 +1407,24 @@ GL_API void GL_APIENTRY glGetClipPlanex(GLenum p, GLfixed *eq)
 /* the "no context" context: errors are swallowed, nothing draws */
 void gl_make_none_current(void)
 {
-	if (null_ctx.sh)
-		gl_context_destroy(&null_ctx);
-	gl_context_init(&null_ctx);
-	gl_set_cur(&null_ctx);
+	if (tls_null_init && tls_null_ctx.sh)
+		gl_context_destroy(&tls_null_ctx);
+	gl_context_init(&tls_null_ctx);
+	tls_null_init = 1;
+	gl_set_cur(&tls_null_ctx);
+}
+
+void gl_release_thread(void)
+{
+	if (tls_null_init) {
+		gl_context_destroy(&tls_null_ctx);
+		tls_null_init = 0;
+	}
+	gl_set_cur(&fallback_null_ctx);
 }
 
 __attribute__((constructor)) static void init_null_ctx(void)
 {
+	gl_context_init(&fallback_null_ctx);
 	gl_make_none_current();
 }

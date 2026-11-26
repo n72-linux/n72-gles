@@ -1043,32 +1043,16 @@ static int tl_setup(struct mbx_backend *m, const struct be_tl *tl, uint32_t key,
  * strip builder checks every step itself, so no order can draw a triangle
  * wrongly, twice or turned over.
  */
-#define TL_MESH_MIN	600		/* vertices; shorter lists: the windows */
-#define TL_MESH_MAX	16384
-#define TL_MESH_SLOTS	4
-
-struct tl_mesh {
-	int count, first, ns;		/* what it was made for */
-	uint32_t stride[5], bytes[5];
-	uint16_t *rep;			/* [count]: the first vertex equal to vertex i (i: none before) */
-	uint16_t *idx;			/* the triangles in strip order, three elements each */
-	int nidx;			/* 0: not worth it (too few shared vertices) */
-	uint32_t used, skipped;
-};
-
-static struct tl_mesh tl_meshes[TL_MESH_SLOTS];
-static uint32_t tl_mesh_clock, tl_mesh_draws, tl_mesh_builds, tl_mesh_off;
-
-void mbx_tl_meshes_free(void)
+void mbx_tl_meshes_free(struct mbx_backend *m)
 {
 	int i;
 
 	for (i = 0; i < TL_MESH_SLOTS; i++) {
-		free(tl_meshes[i].rep);
-		free(tl_meshes[i].idx);
+		free(m->tl_meshes[i].rep);
+		free(m->tl_meshes[i].idx);
 	}
-	memset(tl_meshes, 0, sizeof(tl_meshes));
-	tl_mesh_clock = tl_mesh_draws = tl_mesh_builds = tl_mesh_off = 0;
+	memset(m->tl_meshes, 0, sizeof(m->tl_meshes));
+	m->tl_mesh_clock = m->tl_mesh_draws = m->tl_mesh_builds = m->tl_mesh_off = 0;
 }
 
 static int tl_mesh_valid(const struct tl_mesh *me, const struct tl_src *s, int ns, int words_ok)
@@ -1288,24 +1272,28 @@ out:
 }
 
 /* The index list for this draw's arrays, or NULL: the windows take it. */
-static __attribute__((noinline)) const struct tl_mesh *tl_mesh_get(const struct tl_src *s, int ns, int words_ok, int first, int count)
+#define TL_MESH_MIN	600		/* vertices; shorter lists: the windows */
+#define TL_MESH_MAX	16384
+
+static __attribute__((noinline)) const struct tl_mesh *tl_mesh_get(struct mbx_backend *m, const struct tl_src *s,
+								    int ns, int words_ok, int first, int count)
 {
-	struct tl_mesh *me, *victim = &tl_meshes[0];
+	struct tl_mesh *me, *victim = &m->tl_meshes[0];
 	int i, k;
 
-	if (tl_mesh_off) {
-		tl_mesh_off--;
+	if (m->tl_mesh_off) {
+		m->tl_mesh_off--;
 		return NULL;
 	}
-	if (++tl_mesh_draws >= 64) {
+	if (++m->tl_mesh_draws >= 64) {
 		/* laid out anew again and again: these arrays do not keep a mesh */
-		if (tl_mesh_builds > 8)
-			tl_mesh_off = 2048;
-		tl_mesh_draws = tl_mesh_builds = 0;
+		if (m->tl_mesh_builds > 8)
+			m->tl_mesh_off = 2048;
+		m->tl_mesh_draws = m->tl_mesh_builds = 0;
 	}
-	tl_mesh_clock++;
+	m->tl_mesh_clock++;
 	for (i = 0; i < TL_MESH_SLOTS; i++) {
-		me = &tl_meshes[i];
+		me = &m->tl_meshes[i];
 		if (me->used < victim->used)
 			victim = me;
 		if (!me->rep || me->count != count || me->first != first || me->ns != ns)
@@ -1318,20 +1306,20 @@ static __attribute__((noinline)) const struct tl_mesh *tl_mesh_get(const struct 
 		if (!me->nidx) {
 			/* nothing to gain last time: look again now and then */
 			if (++me->skipped < 512) {
-				me->used = tl_mesh_clock;
+				me->used = m->tl_mesh_clock;
 				return NULL;
 			}
 			victim = me;
 			break;
 		}
 		if (tl_mesh_valid(me, s, ns, words_ok)) {
-			me->used = tl_mesh_clock;
+			me->used = m->tl_mesh_clock;
 			return me;
 		}
 	}
-	tl_mesh_builds++;
+	m->tl_mesh_builds++;
 	tl_mesh_build(victim, s, ns, words_ok, first, count);
-	victim->used = tl_mesh_clock;
+	victim->used = m->tl_mesh_clock;
 	return victim->nidx ? victim : NULL;
 }
 
@@ -1453,7 +1441,7 @@ int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 
 		if (m->opt_tl_mesh && count >= TL_MESH_MIN && count <= TL_MESH_MAX && tl->first >= 0 &&
 		    tl->first + count <= 65535)
-			me = tl_mesh_get(src, nattr, aligned, tl->first, count);
+			me = tl_mesh_get(m, src, nattr, aligned, tl->first, count);
 		/* a list of quads: the same, with indices made here */
 		if (me) {
 			/* a mesh: its own index list, in strip order */

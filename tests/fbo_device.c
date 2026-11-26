@@ -7,6 +7,7 @@
  *
  *   fbo_device            prints PASS/FAIL lines, exit status = failures
  */
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +23,37 @@ static void check(int ok, const char *what, unsigned v)
 {
 	printf("%s  %s (%08x)\n", ok ? "PASS" : "FAIL", what, v);
 	fails += !ok;
+}
+
+struct mt_dev_arg {
+	EGLDisplay d;
+	EGLConfig cfg;
+	float r, g, b;
+	int er, eg, eb;
+	int ok;
+};
+
+static void *mt_dev_worker(void *arg)
+{
+	struct mt_dev_arg *m = arg;
+	EGLint pb[] = { EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE };
+	EGLSurface s = eglCreatePbufferSurface(m->d, m->cfg, pb);
+	EGLContext c = eglCreateContext(m->d, m->cfg, EGL_NO_CONTEXT, NULL);
+	unsigned char px[4];
+
+	m->ok = 0;
+	if (!s || !c || !eglMakeCurrent(m->d, s, s, c))
+		return NULL;
+	glViewport(0, 0, 16, 16);
+	glClearColor(m->r, m->g, m->b, 1.0f);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glReadPixels(8, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+	m->ok = abs((int)px[0] - m->er) <= 2 && abs((int)px[1] - m->eg) <= 2 && abs((int)px[2] - m->eb) <= 2;
+	eglMakeCurrent(m->d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+	eglDestroySurface(m->d, s);
+	eglDestroyContext(m->d, c);
+	eglReleaseThread();
+	return NULL;
 }
 
 static unsigned pixel(int x, int y)
@@ -684,6 +716,20 @@ int main(void)
 		check(near(px_off, 204, 102, 51), "two-sided off: back face +Z normal still faces light", px_off);
 		/* With two-sided lighting on and clockwise winding, normal is flipped to (0,0,-1), away from +Z light */
 		check(near(px_on, 0, 0, 0), "two-sided on: flipped back-face normal faces away -> dark", px_on);
+	}
+
+	/* Multi-threaded contexts */
+	{
+		pthread_t th[2];
+		struct mt_dev_arg ma[2] = {
+			{ d, cfg, 1, 0, 0, 255, 0, 0, 0 },
+			{ d, cfg, 0, 1, 1, 0, 255, 255, 0 },
+		};
+		pthread_create(&th[0], NULL, mt_dev_worker, &ma[0]);
+		pthread_create(&th[1], NULL, mt_dev_worker, &ma[1]);
+		pthread_join(th[0], NULL);
+		pthread_join(th[1], NULL);
+		check(ma[0].ok && ma[1].ok, "multi-threaded contexts + eglReleaseThread", ((unsigned)ma[0].ok << 1) | (unsigned)ma[1].ok);
 	}
 
 	glDeleteFramebuffersOES(1, &fb);

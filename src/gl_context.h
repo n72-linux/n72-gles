@@ -11,6 +11,7 @@
 #define GL_CONTEXT_H
 
 #include <limits.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stddef.h>
 #ifndef GL_GLEXT_PROTOTYPES
@@ -189,8 +190,8 @@ struct be_tl_light {
 #define BE_TL_CULL_CW		(1u << 5)	/* cull triangles that are clockwise in the target */
 #define BE_TL_CULL_CCW		(1u << 6)
 #define BE_TL_TEX_PLAIN		(1u << 7)	/* identity tex matrix and 1:1 storage scale (skip tex_rows) */
-#define BE_TL_TEX1		(1u << 8)	/* texture coordinates for unit 1 */
-#define BE_TL_TEX1_PLAIN	(1u << 9)	/* identity tex1 matrix and 1:1 storage scale */
+#define BE_TL_TEX1		(1u << 8)	/* texture coordinates for stage 1 */
+#define BE_TL_TEX1_PLAIN	(1u << 9)	/* stage 1 identity tex matrix and 1:1 scale */
 #define BE_TL_CLIP0		(1u << 10)	/* user clip plane 0 in object space */
 #define BE_TL_FOG_LINEAR	(1u << 11)
 #define BE_TL_FOG_EXP		(1u << 12)
@@ -204,7 +205,7 @@ struct be_tl {
 	float vp[6];			/* window transform: x offset, x scale, y offset, y scale, z offset, z scale */
 	float color[4];			/* unlit without a colour array */
 	float tex_rows[8];		/* u = row 0 . (s t r q), v = row 1 . (s t r q); storage scale included */
-	float tex1_rows[8];		/* unit 1 texture coordinate transform rows */
+	float tex1_rows[8];		/* stage 1 tex_rows */
 	float clip_plane0[4];		/* user clip plane 0 in object space */
 	float mv_z[4];			/* modelview row 2 for eye_z = mv_z . (x y z 1) */
 	float fog_params[4];		/* [0]=end/(end-start), [1]=-1/(end-start), [2]=dens*log2e, [3]=dens*sqrt(log2e) */
@@ -406,6 +407,7 @@ struct gl_framebuffer {
  * bindings to it. */
 #define GLES_MAX_SHARE_MEMBERS 8
 struct gl_shared {
+	pthread_mutex_t lock;
 	int refs;
 	struct gl_texture *tex_hash[64];
 	GLuint next_tex_name;		/* the lowest name that may be free (glGenTextures) */
@@ -564,7 +566,7 @@ struct xvert {
 };
 
 GL_API void GL_APIENTRY glRenderbufferWindowBackedN72(GLuint name, GLboolean on);
-extern struct gl_context *gl_cur;	/* current context (for device tests and static links); internal code reads gl_cur_int */
+extern _Thread_local struct gl_context *gl_cur;	/* current context (for device tests and static links); internal code reads gl_cur_int */
 
 /*
  * Hidden: internal symbols of the shared library are not interposable,
@@ -572,7 +574,7 @@ extern struct gl_context *gl_cur;	/* current context (for device tests and stati
  */
 #pragma GCC visibility push(hidden)
 
-extern struct gl_context *gl_cur_int;
+extern _Thread_local struct gl_context *gl_cur_int;
 static inline void gl_set_cur(struct gl_context *c)
 {
 	gl_cur = gl_cur_int = c;
@@ -585,6 +587,7 @@ static inline int target_sy(const struct be_target *t)
 {
 	return (t && t->scale_y > 1) ? t->scale_y : 1;
 }
+void gl_release_thread(void);
 
 /* gl_state.c */
 void gl_set_error(GLenum e);

@@ -29,13 +29,25 @@ struct gl_texture *gl_tex_lookup(struct gl_context *c, GLuint name)
 {
 	struct gl_texture *t;
 
+	pthread_mutex_lock(&c->sh->lock);
+	for (t = c->sh->tex_hash[name & 63]; t; t = t->next)
+		if (t->name == name)
+			break;
+	pthread_mutex_unlock(&c->sh->lock);
+	return t;
+}
+
+static struct gl_texture *tex_lookup_locked(struct gl_context *c, GLuint name)
+{
+	struct gl_texture *t;
+
 	for (t = c->sh->tex_hash[name & 63]; t; t = t->next)
 		if (t->name == name)
 			return t;
 	return NULL;
 }
 
-static struct gl_texture *tex_create(struct gl_context *c, GLuint name)
+static struct gl_texture *tex_create_locked(struct gl_context *c, GLuint name)
 {
 	struct gl_texture *t = calloc(1, sizeof(*t));
 
@@ -82,34 +94,37 @@ static void tex_release_store(struct gl_context *c, struct gl_texture *t)
 	t->gen++;
 }
 
-static void tex_destroy(struct gl_context *c, struct gl_texture *t)
+static void tex_unlink_locked(struct gl_context *c, struct gl_texture *t)
 {
 	struct gl_texture **pp = &c->sh->tex_hash[t->name & 63];
-	int u;
+	int u, m;
 
 	for (; *pp && *pp != t; pp = &(*pp)->next)
 		;
 	if (*pp)
 		*pp = t->next;
-	{
-		int m;
+	/* every context of the share group may have it bound or attached */
+	for (m = 0; m < c->sh->nmembers; m++) {
+		struct gl_context *o = c->sh->members[m];
 
-		/* every context of the share group may have it bound or attached */
-		for (m = 0; m < c->sh->nmembers; m++) {
-			struct gl_context *o = c->sh->members[m];
-
-			for (u = 0; u < GLES_MAX_TEX_UNITS; u++)
-				if (o->bound[u] == t) {
-					o->bound[u] = NULL;
-					o->state_dirty |= 2;
-				}
-		}
-		tex_release_store(c, t);
-		for (m = 0; m < c->sh->nmembers; m++)
-			gl_fbo_texture_deleted(c->sh->members[m], t);
+		for (u = 0; u < GLES_MAX_TEX_UNITS; u++)
+			if (o->bound[u] == t) {
+				o->bound[u] = NULL;
+				o->state_dirty |= 2;
+			}
 	}
+	for (m = 0; m < c->sh->nmembers; m++)
+		gl_fbo_texture_deleted(c->sh->members[m], t);
 	if (t->name < c->sh->next_tex_name)
 		c->sh->next_tex_name = t->name;	/* free again: the next glGenTextures gives it out */
+}
+
+static void tex_destroy(struct gl_context *c, struct gl_texture *t)
+{
+	pthread_mutex_lock(&c->sh->lock);
+	tex_unlink_locked(c, t);
+	pthread_mutex_unlock(&c->sh->lock);
+	tex_release_store(c, t);
 	free(t);
 	c->state_dirty |= 2;
 }
@@ -200,38 +215,28 @@ void gl_tex_units_prepare(struct gl_context *c)
 
 GL_API void GL_APIENTRY glGenTextures(GLsizei n, GLuint *names)
 {
+	struct gl_context *c = gl_cur;
 	int i;
 
 	if (n < 0)
 		GL_ERR(GL_INVALID_VALUE);
-	/*
-	 * The lowest free names, like the implementations applications were
-	 * written against (iPhone OS, desktop OpenGL): a name that was deleted
-	 * is given out again. The specification leaves the choice open and
-	 * this used to count upwards, but programs depend on the reuse:
-	 * Galaxy on Fire 1.1.5 deletes all its textures between two screens,
-	 * loads them again in the same order and goes on using the names it
-	 * remembered (its font; every glyph was a white quad).
-	 *
-	 * A generated name is taken at once (its object is made here, not at
-	 * the first bind), so two calls never return the same one;
-	 * glIsTexture says no until it has been bound, as the specification
-	 * wants. next_tex_name is the lowest name that may be free.
-	 */
+	pthread_mutex_lock(&c->sh->lock);
 	for (i = 0; i < n; i++) {
-		struct gl_context *c = gl_cur;
 		GLuint name = c->sh->next_tex_name;
 		struct gl_texture *t;
 
-		while (gl_tex_lookup(c, name))
+		while (tex_lookup_locked(c, name))
 			name++;
-		t = tex_create(c, name);
-		if (!t)
+		t = tex_create_locked(c, name);
+		if (!t) {
+			pthread_mutex_unlock(&c->sh->lock);
 			GL_ERR(GL_OUT_OF_MEMORY);
+		}
 		t->gen_only = 1;
 		c->sh->next_tex_name = name + 1;
 		names[i] = name;
 	}
+	pthread_mutex_unlock(&c->sh->lock);
 }
 
 GL_API GLboolean GL_APIENTRY glIsTexture(GLuint name)
@@ -252,13 +257,15 @@ GL_API void GL_APIENTRY glBindTexture(GLenum target, GLuint name)
 	if (name) {
 		if (c->bound[u] && c->bound[u]->name == name)
 			return;
-		t = gl_tex_lookup(c, name);
-		if (!t) {
-			t = tex_create(c, name);
-			if (!t)
-				GL_ERR(GL_OUT_OF_MEMORY);
-		}
-		t->gen_only = 0;
+		pthread_mutex_lock(&c->sh->lock);
+		t = tex_lookup_locked(c, name);
+		if (!t)
+			t = tex_create_locked(c, name);
+		if (t)
+			t->gen_only = 0;
+		pthread_mutex_unlock(&c->sh->lock);
+		if (!t)
+			GL_ERR(GL_OUT_OF_MEMORY);
 	} else {
 		t = &c->default_tex[u];
 		if (c->bound[u] == t)

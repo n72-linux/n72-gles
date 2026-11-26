@@ -6,6 +6,7 @@
  * layout, clears, terminate).
  */
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -4425,6 +4426,93 @@ static void test_egl_preserved(void)
 	teardown();
 }
 
+struct mt_arg {
+	EGLConfig cfg;
+	EGLContext shared;
+	GLuint tex;
+	int idx;
+	int ok;
+};
+
+static void *mt_worker(void *arg)
+{
+	struct mt_arg *m = arg;
+	EGLint pattr[] = { EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE };
+	EGLSurface s = eglCreatePbufferSurface(dpy, m->cfg, pattr);
+	EGLContext c = eglCreateContext(dpy, m->cfg, m->shared, NULL);
+	uint8_t px[4];
+	int iter;
+
+	m->ok = 0;
+	if (!s || !c || !eglMakeCurrent(dpy, s, s, c))
+		return NULL;
+	glViewport(0, 0, 16, 16);
+	glMatrixMode(GL_PROJECTION);
+	glLoadIdentity();
+	glOrthof(0, 16, 0, 16, -1, 1);
+	glMatrixMode(GL_MODELVIEW);
+	glLoadIdentity();
+	glBindTexture(GL_TEXTURE_2D, m->tex);
+	glEnable(GL_TEXTURE_2D);
+	glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+	for (iter = 0; iter < 15; iter++) {
+		static const GLfloat q[] = { 0, 0, 16, 0, 16, 16, 0, 16 };
+		static const GLfloat tc[] = { 0, 0, 1, 0, 1, 1, 0, 1 };
+
+		glClearColor(0, 0, 0, 1);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glEnableClientState(GL_VERTEX_ARRAY);
+		glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+		glVertexPointer(2, GL_FLOAT, 0, q);
+		glTexCoordPointer(2, GL_FLOAT, 0, tc);
+		glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+		glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+		glDisableClientState(GL_VERTEX_ARRAY);
+		glReadPixels(8, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+		if (px[0] != 25 || px[1] != 210 || px[2] != 90)
+			goto out;
+	}
+	m->ok = 1;
+out:
+	eglReleaseThread();
+	eglDestroySurface(dpy, s);
+	eglDestroyContext(dpy, c);
+	return NULL;
+}
+
+static void test_multithread(void)
+{
+	EGLint attr[] = { EGL_RED_SIZE, 8, EGL_NONE }, n = 0;
+	EGLConfig cfg;
+	GLuint tex;
+	uint8_t img[8 * 8 * 4];
+	struct mt_arg a[2];
+	pthread_t th[2];
+
+	printf("multi-threaded contexts\n");
+	setup(0);
+	eglChooseConfig(dpy, attr, &cfg, 1, &n);
+	for (int i = 0; i < 64; i++) {
+		img[i * 4 + 0] = 25; img[i * 4 + 1] = 210; img[i * 4 + 2] = 90; img[i * 4 + 3] = 255;
+	}
+	glGenTextures(1, &tex);
+	glBindTexture(GL_TEXTURE_2D, tex);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, img);
+	glFinish();
+
+	for (int k = 0; k < 2; k++) {
+		a[k].cfg = cfg; a[k].shared = ctx; a[k].tex = tex; a[k].idx = k; a[k].ok = 0;
+		pthread_create(&th[k], NULL, mt_worker, &a[k]);
+	}
+	pthread_join(th[0], NULL);
+	pthread_join(th[1], NULL);
+	CHECK(a[0].ok && a[1].ok, "two threads rendered concurrently with shared texture (%d %d)", a[0].ok, a[1].ok);
+	glDeleteTextures(1, &tex);
+	teardown();
+}
+
 int main(void)
 {
 	test_pixmap();
@@ -4502,6 +4590,7 @@ int main(void)
 	test_multitex_combine();
 	test_msaa();
 	test_egl_preserved();
+	test_multithread();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures != 0;
 }

@@ -38,6 +38,7 @@
  */
 #include <errno.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -336,6 +337,7 @@ static void mbx_tex_free(struct backend *b, struct gl_texture *t)
  * target reads, glFinish and presenting (mbx_gpu_sync). One render runs at
  * a time for the whole process (one GPU), hence process-wide state.
  */
+static pthread_mutex_t mbx_submit_lock = PTHREAD_MUTEX_INITIALIZER;
 static int async_fd = -1;
 static uint32_t async_seq;	/* the job still rendering, 0: none */
 /*
@@ -394,7 +396,7 @@ static void tline_frame(void)
 }
 #endif
 
-static void mbx_gpu_sync(void)
+static void mbx_gpu_sync_locked(void)
 {
 	struct mbx_wait w = { 0 };
 #ifdef N72_GLES_DEBUG
@@ -419,6 +421,13 @@ static void mbx_gpu_sync(void)
 	memset(async_frames, 0, sizeof(async_frames));
 }
 
+static void mbx_gpu_sync(void)
+{
+	pthread_mutex_lock(&mbx_submit_lock);
+	mbx_gpu_sync_locked();
+	pthread_mutex_unlock(&mbx_submit_lock);
+}
+
 /*
  * Frame ids are unique in the process (textures of a share group record
  * the frame that used them, whichever backend drew it), never 0.
@@ -426,10 +435,11 @@ static void mbx_gpu_sync(void)
 static uint32_t next_frame_id(void)
 {
 	static uint32_t ctr;
+	uint32_t id = __atomic_add_fetch(&ctr, 1u, __ATOMIC_RELAXED);
 
-	if (!++ctr)
-		ctr = 1;
-	return ctr;
+	if (!id)
+		id = __atomic_add_fetch(&ctr, 1u, __ATOMIC_RELAXED);
+	return id;
 }
 
 /*
@@ -445,17 +455,19 @@ static void mbx_tex_sync(struct backend *b, struct gl_texture *t)
 	unsigned i;
 
 	(void)b;
-	if (!async_seq)
-		return;
-	if (t->rt) {
-		mbx_gpu_sync();
-		return;
-	}
-	for (i = 0; i < ASYNC_FRAMES; i++)
-		if (async_frames[i] && async_frames[i] == t->used_frame) {
-			mbx_gpu_sync();
-			return;
+	pthread_mutex_lock(&mbx_submit_lock);
+	if (async_seq) {
+		if (t->rt) {
+			mbx_gpu_sync_locked();
+		} else {
+			for (i = 0; i < ASYNC_FRAMES; i++)
+				if (async_frames[i] && async_frames[i] == t->used_frame) {
+					mbx_gpu_sync_locked();
+					break;
+				}
 		}
+	}
+	pthread_mutex_unlock(&mbx_submit_lock);
 }
 
 /*
@@ -466,9 +478,10 @@ static void mbx_tex_sync(struct backend *b, struct gl_texture *t)
 static void mbx_be_sync_scanout(struct backend *b, uint32_t gpu)
 {
 	(void)b;
-	if (async_seq && async_fenced_gpu && async_fenced_gpu == gpu)
-		return;
-	mbx_gpu_sync();
+	pthread_mutex_lock(&mbx_submit_lock);
+	if (!(async_seq && async_fenced_gpu && async_fenced_gpu == gpu))
+		mbx_gpu_sync_locked();
+	pthread_mutex_unlock(&mbx_submit_lock);
 }
 
 static void mbx_target_cpu_read(struct backend *b, struct be_target *t)
@@ -720,7 +733,6 @@ static void build_words(struct mbx_backend *m, const struct be_state *s, uint32_
 	int passes = 0, blend = (s->flags & BE_BLEND) != 0, use_env0 = 0, use_env1 = 0;
 
 	*ntex = 0;
-
 	if (s->flags & BE_SMOOTH)
 		w |= 0x400000;
 	if (blend) {
@@ -1261,7 +1273,15 @@ static int mbx_be_flush(struct backend *b)
 #ifdef N72_GLES_DEBUG
 	t_sub = m->opt_stats || tline_on() ? mbx_now_us() : 0;
 #endif
+	pthread_mutex_lock(&mbx_submit_lock);
 	ret = mbx_ta_submit(m->fd, &fr);
+	if (!ret && (fr.flags & MBX_TA_ASYNC)) {
+		async_fd = m->fd;
+		async_seq = fr.seq;
+		async_frames[async_frames_at++ % ASYNC_FRAMES] = b->frame_id;
+		async_fenced_gpu = (fr.status & MBX_TA_STATUS_FENCED) ? fr.dst_gpu : 0;
+	}
+	pthread_mutex_unlock(&mbx_submit_lock);
 #ifdef N72_GLES_DEBUG
 	if (tline.on > 0) {
 		tline.ioctl_us += mbx_now_us() - t_sub;
@@ -1310,10 +1330,6 @@ static int mbx_be_flush(struct backend *b)
 	if (!ret && (fr.flags & MBX_TA_ASYNC)) {
 		unsigned next = (m->ta_ring_idx + 1) & (TA_RING_BUFS - 1);
 
-		async_fd = m->fd;
-		async_seq = fr.seq;
-		async_frames[async_frames_at++ % ASYNC_FRAMES] = b->frame_id;
-		async_fenced_gpu = (fr.status & MBX_TA_STATUS_FENCED) ? fr.dst_gpu : 0;
 		m->nwords = 0;
 		if (m->ta_ring[next].cpu || !ta_ring_alloc(m, next, m->cap)) {
 			m->ta_ring_idx = next;
@@ -1462,9 +1478,11 @@ static void mbx_destroy(struct backend *b)
 	struct mbx_backend *m = (struct mbx_backend *)b;
 	unsigned i;
 
+	pthread_mutex_lock(&mbx_submit_lock);
 	if (async_fd == m->fd)
-		mbx_gpu_sync();
-	mbx_tl_meshes_free();
+		mbx_gpu_sync_locked();
+	pthread_mutex_unlock(&mbx_submit_lock);
+	mbx_tl_meshes_free(m);
 	for (i = 0; i < TA_RING_BUFS; i++)
 		mbx_free(m->fd, &m->ta_ring[i]);
 	free(m);

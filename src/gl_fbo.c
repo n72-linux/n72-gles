@@ -158,7 +158,7 @@ static void compose(struct gl_context *c, struct gl_framebuffer *f)
 		t->no_alpha = crb->win->no_alpha;
 		crb->win->undefined = 0;	/* the framebuffer owns the buffer's first scene now */
 		t->y_up = 0;
-		f->win_gen = gl_window_gen | 1;
+		f->win_gen = __atomic_load_n(&gl_window_gen, __ATOMIC_RELAXED) | 1;
 		w = crb->w;
 		h = crb->h;
 	} else if (crb) {
@@ -267,7 +267,7 @@ void gl_fbo_window_check(struct gl_context *c)
 {
 	struct gl_framebuffer *f = c->bound_fb;
 
-	if (f && f->win_gen && f->win_gen != (gl_window_gen | 1)) {
+	if (f && f->win_gen && f->win_gen != (__atomic_load_n(&gl_window_gen, __ATOMIC_RELAXED) | 1)) {
 		f->dirty = 1;
 		gl_fbo_validate(c);
 	}

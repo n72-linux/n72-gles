@@ -49,7 +49,7 @@ those ways (see `pgo/README`).
 
 Host (macOS/Linux, software backend): `make host` builds
 `build/host/bin/{es1tri,es1cube,es1gears,es1pixmap,es1blendz,n72gles_test}`; `make test` runs the
-test suite (668 checks: transforms, clipping, lighting maths, textures,
+test suite (716 checks: transforms, clipping, lighting maths, textures,
 blending, scissor/viewport, VBOs, queries, and the exact TA words the MBX
 backend emits for known scenes). Host demos write frames when
 `N72_EGL_DUMP=/path/frame.ppm` is set (`N72_EGL_DUMP_EVERY=N` for a series).
@@ -151,15 +151,19 @@ client arrays, vertex program, matrices, and light constants are streamed to the
 hardware, which transforms, lights, clips, and culls them. Everything else uses
 the CPU front-end path automatically per draw.
 
-- **Goes to VGPLite**: triangles, strips and fans; smooth shading or one
-  colour; float / fixed / short positions, normals and texture coordinates;
-  ubyte / float / fixed colours; an affine texture matrix on unit 0; up to
-  eight directional lights with ambient, diffuse and specular, colour
-  material, NORMALIZE and RESCALE_NORMAL; back face culling; depth range;
-  viewport/scissor draw masks where cheap.
-- **Stays on the CPU**: points and lines, fog, the user clip plane, flat
-  shading with varying colours, positional and spot lights, byte arrays,
-  projective texture coordinates.
+- **Goes to VGPLite**: triangles, strips and fans; native hardware lines
+  (`GL_LINES`/`GL_LINE_STRIP`/`GL_LINE_LOOP`) and non-sprite/non-attenuated
+  points (`GL_POINTS`); smooth shading or one colour; float / fixed / short
+  positions, normals and texture coordinates (both unit 0 and unit 1);
+  ubyte / float / fixed colours; affine texture matrices; up to eight
+  directional lights with ambient, diffuse and specular, colour material,
+  NORMALIZE and RESCALE_NORMAL; back face culling; depth range; hardware fog
+  (`GL_LINEAR`/`GL_EXP`/`GL_EXP2` via `OD1.w` and ISP fog LUT);
+  `GL_CLIP_PLANE0` (`OCLIP.z`); viewport/scissor draw masks where cheap.
+- **Stays on the CPU**: two-sided lighting, point sprites / point size arrays /
+  distance attenuation, projective modelview with fog, flat shading with
+  varying colours, positional and spot lights, byte arrays, projective
+  texture coordinates.
 - Textures and colours are interpolated perspective-correct on VGPLite
   (hardware receives `w`); CPU passthrough vertices are affine.
 
@@ -257,8 +261,19 @@ Limits (the hardware and this driver, not the API):
 - **No client isolation**: the render node does not keep one program's GPU
   memory from another's, nor recover a hung GPU per client; the kernel's
   watchdog resets the whole core.
-- **No destination alpha** (`EGL_ALPHA_SIZE` 0 even for the ARGB visuals),
-  no stencil, no MSAA, one thread.
+- **MBX Lite hardware silicon limits**: `MBXGLEngine` RE on iOS 4.2.1 confirmed
+  MBX Lite has no hardware stencil unit (`GL_STENCIL_TEST` / `GL_STENCIL_INDEX8_OES`
+  / `GL_DEPTH24_STENCIL8_OES` absent from the Apple driver, `_glClear_Exec`
+  ignores `GL_STENCIL_BUFFER_BIT`). Stencil state/queries and an 8-bit
+  software stencil buffer (`be_sw`) are supported; hardware MBX stencil is a
+  silicon omission.
+- **Supported EGL & GLES extensions**: 12 EGL configs (`XRGB8888`/`ARGB8888` with
+  `EGL_ALPHA_SIZE` 0 or 8, with/without depth, and 0x/2x/4x supersampled MSAA),
+  `EGL_BUFFER_PRESERVED` (`EGL_SWAP_BEHAVIOR`), multi-threaded contexts (`_Thread_local`
+  current context + per-context backend + mutexes), two texture units, full
+  `GL_COMBINE` + `DOT3_RGB`/`DOT3_RGBA`, `GL_APPLE_framebuffer_multisample`
+  (hardware bilinear resolve), `GL_OES_compressed_paletted_texture`,
+  `GL_OES_draw_texture`, `GL_LIGHT_MODEL_TWO_SIDE`, PVRTC, and hardware mipmaps.
 - **musl** (Alpine armhf): built and linked against the toolchain's musl
   sysroot; it needs only libc and libm.
 - Programs that link `-lgbm` or `-lEGL` against these libraries record the
@@ -333,60 +348,19 @@ GLES 1.1 Common profile entry points, float and fixed-point variants:
 
 ## What is not implemented, and why
 
-### Hardware limits of the PowerVR MBX Lite
-
-- **GLES 2 / fragment shaders**: the MBX Lite is a fixed-function pixel core
-  with a small vertex program processor (VGPLite, `vgp.bin` microcode); there
-  are no programmable fragment programs. `eglCreateContext` with
-  `EGL_CONTEXT_CLIENT_VERSION 2` fails with `EGL_BAD_CONFIG`.
-- **3D bitwise logic ops (`glLogicOp`)**: the 3D TSP blend unit only performs
-  arithmetic blending (bitwise ROPs exist only in the 2D engine); `glLogicOp`
-  is accepted and ignored.
-- **Native per-channel colour masks**: ISP only has a single "disable all
-  colour writes" bit (bit 8); arbitrary per-channel masks would require a
-  multi-pass/dummy-texture workaround. Only all-channels-off is honoured.
-- **Native textures smaller than 8x8**: hardware texture size fields encode
-  `log2(dim) - 3` (minimum 8 px), so `< 8 px` textures are replicated to 8x8
-  storage and `CLAMP_TO_EDGE` clamps at the replica's edge (coordinates beyond
-  `[0, 1]` show the replica).
-
-### Supported by MBX Lite / VGPLite hardware (or driver-feasible), not yet in `n72-gles`
-
-- **Second texture unit (multitexturing)**: MBX Lite supports multi-pass
-  texturing (ISP bits `[19:17]`, extra texture words, two-UV vertex format
-  `0x22503`, and `VGP_OT1` in `vgp_asm.h`). `n72-gles` keeps state for two
-  units (`GL_MAX_TEXTURE_UNITS = 2`) but emits only unit 0.
-- **Texture combine (`GL_COMBINE`, including `DOT3`)**: MBX Lite's TSP word 3 is
-  a programmable texture combiner; `n72-gles` maps the 5 standard
-  `GL_TEX_ENV_MODE` modes and treats `GL_COMBINE` as `MODULATE`.
-- **Hardware stencil buffer**: MBX Lite's ISP has an on-chip 8-bit tile
-  stencil buffer alongside 24-bit depth, but neither `apple-mbx-ta.c` nor
-  `be_mbx.c` configures stencil storage/ISP words (`GL_STENCIL_TEST` is
-  tracked and ignored).
-- **Hardware fog**: MBX Lite has native hardware fog (ISP bits `[24:23]` plus
-  VGPLite fog output); `n72-gles` currently falls back to CPU T&L and uses a
-  second blended pass for textured fog.
-- **Hardware MSAA (on-chip tile FSAA)**: MBX Lite supports on-chip tile
-  supersampling/FSAA in hardware, not yet wired in the kernel/userspace TA path.
-- **Hardware lines & points**: TA supports native line-strip (`0x68020000` +
-  half width) and point (`0xe8020000` + half size) headers; `n72-gles`
-  expands lines and points into quads on the CPU.
-- **User clip planes on VGPLite**: VGPLite supports hardware user clip planes
-  (`VGP_OCLIP` and `vgp_enables(..., user_clip_planes)`), though `GL_CLIP_PLANE0`
-  currently falls back to CPU clipping.
-- **Destination alpha (`EGL_ALPHA_SIZE`)**: MBX Lite supports `ARGB8888` render
-  targets and `DST_ALPHA`/`ONE_MINUS_DST_ALPHA` blend factors, but EGL configs
-  currently report `EGL_ALPHA_SIZE = 0`.
-- **Affine texturing on CPU-fallback draws**: the default VGPLite hardware T&L
-  path already performs **perspective-correct** texturing and colour
-  interpolation (passing `w`); only draws that fall back to the CPU passthrough
-  vertex format (`0, x, y, z, colour, u, v`) are affine (matching `be_sw` for
-  host parity).
-- **Software/driver-only omissions**: GLES 1.1 paletted compressed textures
-  (`GL_PALETTE*_OES`, typically CPU-unpacked at upload — hardware PVRTC
-  2bpp/4bpp *is* implemented), two-sided lighting, `glDrawTexOES`,
-  `EGL_BUFFER_PRESERVED` across `eglSwapBuffers` (`EGL_BUFFER_DESTROYED` is
-  reported), and multi-threaded GL contexts.
+- **GLES 2 / shaders**: the MBX Lite is a fixed-function core with a small
+  vertex program processor (VGP) for which only Apple's microcode exists; no
+  fragment programs. `eglCreateContext` with `EGL_CONTEXT_CLIENT_VERSION 2`
+  fails with `EGL_BAD_CONFIG`.
+- **Hardware stencil**: MBX Lite silicon omits the tile stencil buffer
+  (confirmed by iOS 4.2.1 `MBXGLEngine` RE). All GLES 1.1 stencil state,
+  queries, `GL_STENCIL_INDEX8_OES`, `GL_OES_stencil_wrap`, and rasterization
+  work on the host software backend (`be_sw`); `be_mbx` leaves stencil no-op.
+- **Logic ops**: accepted in GL state queries and ignored at rasterization.
+- **Partial colour masks**: only all-channels-off vs colour-write-on is
+  honoured natively (ISP bit 8); mixed channel masks are treated as colour-on.
+- `CLAMP_TO_EDGE` on images smaller than 8 px clamps at the replicated
+  storage's edge (coordinates beyond [0,1] show the replica).
 
 ## Design notes
 

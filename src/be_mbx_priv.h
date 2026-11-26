@@ -59,6 +59,16 @@
 #define TL_C_FOG	0x14		/* fog parameters */
 #define TL_C_LIGHT	0x30		/* 4 per light: direction, half vector, diffuse, specular */
 #define TL_WIN		96		/* vertices per non-indexed quad window */
+#define TL_MESH_SLOTS	4
+
+struct tl_mesh {
+	int count, first, ns;		/* what it was made for */
+	uint32_t stride[5], bytes[5];
+	uint16_t *rep;			/* [count]: the first vertex equal to vertex i (i: none before) */
+	uint16_t *idx;			/* the triangles in strip order, three elements each */
+	int nidx;			/* 0: not worth it (too few shared vertices) */
+	uint32_t used, skipped;
+};
 
 /* a program for the vertex processor (tl_build): position independent, no jumps */
 struct tl_prog {
@@ -137,6 +147,8 @@ struct mbx_backend {
 	uint16_t tl_win0[TL_WIN];	/* scratch for a single-window non-indexed quad list */
 	int opt_tl_strips;
 	int opt_tl_quads, opt_tl_mesh;
+	struct tl_mesh tl_meshes[TL_MESH_SLOTS];
+	uint32_t tl_mesh_clock, tl_mesh_draws, tl_mesh_builds, tl_mesh_off;
 	int sc_x, sc_y, sc_w, sc_h, sc_sent;
 	/* options */
 	int opt_quad_strips, block_strip;
@@ -203,7 +215,7 @@ void mbx_state(struct backend *b, const struct be_state *s);
 
 /* be_mbx_tnl.c */
 int mbx_draw_tl(struct backend *b, const struct be_tl *tl);
-void mbx_tl_meshes_free(void);
+void mbx_tl_meshes_free(struct mbx_backend *m);
 
 #pragma GCC visibility pop
 
