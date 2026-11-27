@@ -4645,6 +4645,9 @@ static void test_stitched_strips(void)
 	static const GLushort idx_pad[] = { 0, 0, 1, 2, 3, 3, 4, 4 };
 	/* 4: all degenerate (6 -> 0 prims) */
 	static const GLushort idx_degen[] = { 0, 0, 1, 1, 2, 2 };
+	/* 5: short strips (n < 6 passes unsplit) and consecutive restarts */
+	static const GLushort idx_short[] = { 0, 1, 2, 3 };
+	static const GLushort idx_multi[] = { 0, 1, 2, 3,  3, 3, 4, 4,  4, 5, 6, 7 };
 	GLfloat light_col[4] = { 1, 1, 1, 1 };
 
 	printf("stitched GL_TRIANGLE_STRIP and interleaved vertex paths\n");
@@ -4663,32 +4666,50 @@ static void test_stitched_strips(void)
 	glDrawElements(GL_TRIANGLE_STRIP, 10, GL_UNSIGNED_SHORT, idx_even);
 	glFinish();
 	ta_walk(&s);
-	CHECK(!s.parse_error && s.vgp_prims == 1 && s.vgp_verts == 8 && s.bad == 0,
-	      "even stitch strip split (err %d prims %d verts %d)", s.parse_error, s.vgp_prims, s.vgp_verts);
+	CHECK(!s.parse_error && s.vgp_prims == 1 && s.vgp_verts == 8 && s.nv == 12 && s.bad == 0 &&
+	      s.v[0].x < s.v[1].x && s.v[6].x > s.v[1].x,
+	      "even stitch strip split + vertex order (err %d prims %d verts %d nv %d)",
+	      s.parse_error, s.vgp_prims, s.vgp_verts, s.nv);
 
 	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 	host_ta_log_count = 0;
 	glDrawElements(GL_TRIANGLE_STRIP, 8, GL_UNSIGNED_SHORT, idx_odd);
 	glFinish();
 	ta_walk(&s);
-	CHECK(!s.parse_error && s.vgp_prims == 1 && s.vgp_verts == 7 && s.bad == 0,
-	      "odd stitch strip split preserves winding (err %d prims %d verts %d)", s.parse_error, s.vgp_prims, s.vgp_verts);
+	/* First tri (0,1,2) in v[0..2]; restart emits (3,3,4,5) -> dummy (3,3,4) in v[3..5] + odd-parity (4,3,5) in v[6..8] */
+	CHECK(!s.parse_error && s.vgp_prims == 1 && s.vgp_verts == 7 && s.nv == 9 && s.bad == 0 &&
+	      s.v[0].x < s.v[1].x && s.v[6].x > s.v[7].x && fabsf(s.v[6].x - s.v[7].x) > 10.f,
+	      "odd stitch strip split preserves winding (err %d prims %d verts %d nv %d)",
+	      s.parse_error, s.vgp_prims, s.vgp_verts, s.nv);
 
 	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 	host_ta_log_count = 0;
 	glDrawElements(GL_TRIANGLE_STRIP, 8, GL_UNSIGNED_SHORT, idx_pad);
 	glFinish();
 	ta_walk(&s);
-	CHECK(!s.parse_error && s.vgp_prims == 1 && s.vgp_verts == 5 && s.bad == 0,
-	      "leading/trailing degenerate trimmed (err %d prims %d verts %d)", s.parse_error, s.vgp_prims, s.vgp_verts);
+	/* Trimmed to (0,0,1,2,3): dummy (0,0,1) in v[0..2], then odd-parity (1,0,2) in v[3..5] + even (1,2,3) in v[6..8] */
+	CHECK(!s.parse_error && s.vgp_prims == 1 && s.vgp_verts == 5 && s.nv == 9 && s.bad == 0 &&
+	      s.v[3].x > s.v[4].x && s.v[6].x > s.v[7].x,
+	      "leading/trailing degenerate trimmed + winding (err %d prims %d verts %d nv %d)",
+	      s.parse_error, s.vgp_prims, s.vgp_verts, s.nv);
 
 	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 	host_ta_log_count = 0;
 	glDrawElements(GL_TRIANGLE_STRIP, 6, GL_UNSIGNED_SHORT, idx_degen);
 	glFinish();
 	ta_walk(&s);
-	CHECK(!s.parse_error && s.vgp_prims == 0 && s.bad == 0,
-	      "all-degenerate strip omitted cleanly (err %d prims %d)", s.parse_error, s.vgp_prims);
+	CHECK(!s.parse_error && s.vgp_prims == 0 && s.nv == 0 && s.bad == 0,
+	      "all-degenerate strip omitted cleanly (err %d prims %d nv %d)", s.parse_error, s.vgp_prims, s.nv);
+
+	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+	host_ta_log_count = 0;
+	glDrawElements(GL_TRIANGLE_STRIP, 4, GL_UNSIGNED_SHORT, idx_short);
+	glDrawElements(GL_TRIANGLE_STRIP, 12, GL_UNSIGNED_SHORT, idx_multi);
+	glFinish();
+	ta_walk(&s);
+	CHECK(!s.parse_error && s.vgp_prims == 2 && s.vgp_verts == 12 && s.nv == 18 && s.bad == 0,
+	      "short unsplit + consecutive restarts (err %d prims %d verts %d nv %d)",
+	      s.parse_error, s.vgp_prims, s.vgp_verts, s.nv);
 
 	/* non-contiguous interleaved V3F+N3F+T2F+C4UB */
 	glEnable(GL_LIGHTING);

@@ -1666,9 +1666,9 @@ static uint32_t *tl_emit_idx16_a(uint32_t *w, const struct tl_src *s, int ns, in
 	if (same_stride) {
 		struct tl_interleave iv = {
 			s[0].ptr, s[0].stride,
-			ns > 1 ? s[1].ptr - s[0].ptr : 0,
-			ns > 2 ? s[2].ptr - s[0].ptr : 0,
-			ns > 3 ? s[3].ptr - s[0].ptr : 0,
+			ns > 1 ? (ptrdiff_t)((uintptr_t)s[1].ptr - (uintptr_t)s[0].ptr) : 0,
+			ns > 2 ? (ptrdiff_t)((uintptr_t)s[2].ptr - (uintptr_t)s[0].ptr) : 0,
+			ns > 3 ? (ptrdiff_t)((uintptr_t)s[3].ptr - (uintptr_t)s[0].ptr) : 0,
 		};
 
 		if (ns == 4 && s[0].words == 3 && s[1].words == 3 && s[2].words == 1 && s[3].words == 2)
