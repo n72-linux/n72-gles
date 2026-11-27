@@ -4517,6 +4517,101 @@ static void test_multithread(void)
 	teardown();
 }
 
+static void test_rotated_window_backed(void)
+{
+	const int pw = 48, ph = 64;	/* physical portrait surface; app uses logical 64x48 */
+	const int lw = 64, lh = 48;
+	const EGLint pattr[] = { EGL_WIDTH, pw, EGL_HEIGHT, ph, EGL_NONE };
+	const EGLint cattr[] = { EGL_RED_SIZE, 8, EGL_DEPTH_SIZE, 0, EGL_NONE };
+	EGLConfig cfg;
+	EGLint nc = 0;
+	GLuint fb, rb, drb, tex;
+	GLint rw, rh;
+	static const uint32_t tex_px[4] = {
+		0xff0000ffu, 0xff00ff00u,	/* row 0 (y=0): red, green */
+		0xffff0000u, 0xffffffffu,	/* row 1 (y=1): blue, white */
+	};
+	GLboolean b1 = 0x55, guard[4] = { 0x55, 0x55, 0x55, 0x55 };
+
+	printf("rotated window-backed + clip plane query\n");
+	setup(0);
+	eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+	eglChooseConfig(dpy, cattr, &cfg, 1, &nc);
+	eglDestroySurface(dpy, surf);
+	surf = eglCreatePbufferSurface(dpy, cfg, pattr);
+	eglMakeCurrent(dpy, surf, surf, ctx);
+
+	/* GL_CLIP_PLANE0 query returns 1 boolean, never overflowing caller buffer */
+	glEnable(GL_CLIP_PLANE0);
+	glGetBooleanv(GL_CLIP_PLANE0, &b1);
+	CHECK(b1 == GL_TRUE, "GL_CLIP_PLANE0 enabled query returns GL_TRUE");
+	glDisable(GL_CLIP_PLANE0);
+	glGetBooleanv(GL_CLIP_PLANE0, guard);
+	CHECK(guard[0] == GL_FALSE && guard[1] == 0x55 && guard[2] == 0x55 && guard[3] == 0x55,
+	      "glGetBooleanv(GL_CLIP_PLANE0) writes only 1 byte (%02x %02x)", guard[0], guard[1]);
+
+	glGenFramebuffersOES(1, &fb);
+	glGenRenderbuffersOES(1, &rb);
+	glGenRenderbuffersOES(1, &drb);
+	glBindFramebufferOES(GL_FRAMEBUFFER_OES, fb);
+	glBindRenderbufferOES(GL_RENDERBUFFER_OES, rb);
+	glRenderbufferStorageOES(GL_RENDERBUFFER_OES, GL_RGBA8_OES, lw, lh);
+	glFramebufferRenderbufferOES(GL_FRAMEBUFFER_OES, GL_COLOR_ATTACHMENT0_OES, GL_RENDERBUFFER_OES, rb);
+	glBindRenderbufferOES(GL_RENDERBUFFER_OES, drb);
+	glRenderbufferStorageOES(GL_RENDERBUFFER_OES, GL_DEPTH_COMPONENT16_OES, lw, lh);
+	glFramebufferRenderbufferOES(GL_FRAMEBUFFER_OES, GL_DEPTH_ATTACHMENT_OES, GL_RENDERBUFFER_OES, drb);
+
+	glRenderbufferWindowBackedRotatedN72(rb, 0);
+	CHECK(glGetError() == GL_INVALID_OPERATION, "rot 0 rejected when win size != rb size");
+	glRenderbufferWindowBackedRotatedN72(rb, 1);	/* 90 CW: win 48x64 matches rb 64x48 */
+	CHECK(glGetError() == GL_NO_ERROR, "rotated 90 CW enabled");
+	CHECK(glCheckFramebufferStatusOES(GL_FRAMEBUFFER_OES) == GL_FRAMEBUFFER_COMPLETE_OES, "rotated FBO complete");
+
+	/* Logical viewport 64x48: draw logical top-left quadrant red via ortho */
+	glViewport(0, 0, lw, lh);
+	glMatrixMode(GL_PROJECTION);
+	glLoadIdentity();
+	glOrthof(0.f, (float)lw, 0.f, (float)lh, -1.f, 1.f);
+	glMatrixMode(GL_MODELVIEW);
+	glLoadIdentity();
+	glClearColor(0, 0, 1, 1);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glColor4f(1, 0, 0, 1);
+	draw_quad(0, lh - 8, 8, lh, 0);	/* logical GL top-left */
+	CHECK(near_rgb(pixel(4, lh - 4), 255, 0, 0, 1), "logical top-left red via rotated ReadPixels %08x", pixel(4, lh - 4));
+
+	glBindFramebufferOES(GL_FRAMEBUFFER_OES, 0);
+	/* On physical 48x64 (y up in read_target): logical top-left (lx=4, ly=lh-4) -> px=lh-4=44, py_down=4 -> py_up=ph-1-4=59 */
+	CHECK(near_rgb(pixel(lh - 4, ph - 5), 255, 0, 0, 1), "surface rotated 90 CW at expected physical pixel %08x", pixel(lh - 4, ph - 5));
+
+	glBindFramebufferOES(GL_FRAMEBUFFER_OES, fb);
+	glGenTextures(1, &tex);
+	glBindTexture(GL_TEXTURE_2D, tex);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, tex_px);
+	{
+		static const GLint crop[4] = { 0, 0, 2, 2 };
+		glTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_CROP_RECT_OES, crop);
+	}
+	glEnable(GL_TEXTURE_2D);
+	glColor4f(1, 1, 1, 1);
+	glDrawTexfOES(0.f, 0.f, 0.f, 8.f, 8.f);	/* logical bottom-left: (0,0) -> (u=0, v=0) red texel */
+	CHECK(near_rgb(pixel(1, 1), 255, 0, 0, 1), "DrawTex rotated 90 CW texel %08x", pixel(1, 1));
+	glDisable(GL_TEXTURE_2D);
+
+	glGetRenderbufferParameterivOES(GL_RENDERBUFFER_OES, GL_RENDERBUFFER_WIDTH_OES, &rw);
+	glGetRenderbufferParameterivOES(GL_RENDERBUFFER_OES, GL_RENDERBUFFER_HEIGHT_OES, &rh);
+	CHECK(rw == lw && rh == lh, "renderbuffer reports logical dims (%d %d)", rw, rh);
+
+	glRenderbufferWindowBackedRotatedN72(rb, -1);
+	glDeleteTextures(1, &tex);
+	glDeleteFramebuffersOES(1, &fb);
+	glDeleteRenderbuffersOES(1, &rb);
+	glDeleteRenderbuffersOES(1, &drb);
+	teardown();
+}
+
 int main(void)
 {
 	test_pixmap();
@@ -4594,6 +4689,7 @@ int main(void)
 	test_multitex_combine();
 	test_msaa();
 	test_egl_preserved();
+	test_rotated_window_backed();
 	test_multithread();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures != 0;

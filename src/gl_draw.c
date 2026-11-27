@@ -702,8 +702,9 @@ static void setup_planes(struct draw_env *e)
 		{ 1, 0, 0, 1 }, { -1, 0, 0, 1 }, { 0, 1, 0, 1 }, { 0, -1, 0, 1 }, { 0, 0, 1, 1 }, { 0, 0, -1, 1 },
 	};
 	int full_vp = c->target && c->vp_x <= 0 && c->vp_y <= 0 &&
-		      (c->vp_x + c->vp_w) * target_sx(c->target) >= (int)c->target->width &&
-		      (c->vp_y + c->vp_h) * target_sy(c->target) >= (int)c->target->height;
+		      (c->vp_x + c->vp_w) * target_sx(c->target) >= (int)target_logical_w(c->target) &&
+		      (c->vp_y + c->vp_h) * target_sy(c->target) >= (int)target_logical_h(c->target);
+	uint8_t rot = c->target ? c->target->rot : 0;
 
 	memcpy(e->planes, frustum, sizeof(frustum));
 	e->nplanes = 6;
@@ -784,6 +785,24 @@ noplane:
 			e->reject_mask |= 1u << e->nplanes;
 			e->clip_mask |= 1u << e->nplanes;
 			e->nplanes++;
+		}
+	}
+	if (rot && e->nplanes > 6) {
+		int pi;
+
+		for (pi = 6; pi < e->nplanes; pi++) {
+			float a = e->planes[pi].a, b = e->planes[pi].b;
+
+			if (rot == 1) {
+				e->planes[pi].a = b;
+				e->planes[pi].b = -a;
+			} else if (rot == 2) {
+				e->planes[pi].a = -a;
+				e->planes[pi].b = -b;
+			} else {
+				e->planes[pi].a = -b;
+				e->planes[pi].b = a;
+			}
 		}
 	}
 }
@@ -1090,13 +1109,13 @@ static int sprite_quad(struct gl_context *c, GLenum mode, GLint first, GLsizei c
 	    (va->size != 2 && va->size != 3) || !(vbytes = sp_elem_bytes(va->type)))
 		return 0;
 	sc_full = c->sc_x <= 0 && c->sc_y <= 0 &&
-		  (c->sc_x + c->sc_w) * target_sx(c->target) >= (int)c->target->width &&
-		  (c->sc_y + c->sc_h) * target_sy(c->target) >= (int)c->target->height;
+		  (c->sc_x + c->sc_w) * target_sx(c->target) >= (int)target_logical_w(c->target) &&
+		  (c->sc_y + c->sc_h) * target_sy(c->target) >= (int)target_logical_h(c->target);
 	if (c->en_scissor && !sc_full && !(c->be->ops->draw_tl && c->bstate.scissor_w > 0))
 		return 0;
 	vp_full = c->vp_x <= 0 && c->vp_y <= 0 &&
-		  (c->vp_x + c->vp_w) * target_sx(c->target) >= (int)c->target->width &&
-		  (c->vp_y + c->vp_h) * target_sy(c->target) >= (int)c->target->height;
+		  (c->vp_x + c->vp_w) * target_sx(c->target) >= (int)target_logical_w(c->target) &&
+		  (c->vp_y + c->vp_h) * target_sy(c->target) >= (int)target_logical_h(c->target);
 	lim = vp_full ? c->guard_band : 1.f;
 	alpha_noop = (c->bstate.flags & BE_BLEND) && !(c->bstate.flags & BE_DEPTH_WRITE) &&
 		     c->bstate.blend_src == 4 && (c->bstate.blend_dst == 5 || c->bstate.blend_dst == 1) &&
@@ -1356,14 +1375,15 @@ static int sprite_quad(struct gl_context *c, GLenum mode, GLint first, GLsizei c
 	cx0 = 0.f; cx1 = (float)c->target->width;
 	cy0 = 0.f; cy1 = (float)c->target->height;
 	if (c->en_scissor) {
-		float sx0 = (float)c->sc_x, sx1 = (float)(c->sc_x + c->sc_w);
-		float sy0 = (float)(c->target->y_up ? c->sc_y : (int)c->target->height - (c->sc_y + c->sc_h));
-		float sy1 = (float)(c->target->y_up ? c->sc_y + c->sc_h : (int)c->target->height - c->sc_y);
+		int sx0 = c->sc_x, sx1 = c->sc_x + c->sc_w;
+		int sy0 = c->sc_y, sy1 = c->sc_y + c->sc_h;
+		int px0, py0, px1, py1;
 
-		if (sx0 > cx0) cx0 = sx0;
-		if (sx1 < cx1) cx1 = sx1;
-		if (sy0 > cy0) cy0 = sy0;
-		if (sy1 < cy1) cy1 = sy1;
+		target_map_rect(c->target, sx0, sy0, sx1, sy1, &px0, &py0, &px1, &py1);
+		if ((float)px0 > cx0) cx0 = (float)px0;
+		if ((float)px1 < cx1) cx1 = (float)px1;
+		if ((float)py0 > cy0) cy0 = (float)py0;
+		if ((float)py1 < cy1) cy1 = (float)py1;
 	}
 	minx = maxx = q[0].x;
 	miny = maxy = q[0].y;
@@ -1594,7 +1614,8 @@ static void draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 			idx16 = indices;
 	}
 
-	if (c->mv_dirty || c->proj_dirty || c->tex_identity[0] < 0 || c->tex_identity[1] < 0)
+	if (c->mv_dirty || c->proj_dirty || c->mvp_rot != (c->target ? c->target->rot : 0) ||
+	    c->tex_identity[0] < 0 || c->tex_identity[1] < 0)
 		gl_update_matrices(c);
 	if ((c->en_tex[0] && (!c->bound[0] || c->bound[0]->dirty)) ||
 	    (c->en_tex[1] && (!c->bound[1] || c->bound[1]->dirty)))
@@ -1699,7 +1720,7 @@ static void draw_tex(GLfloat x, GLfloat y, GLfloat z, GLfloat w, GLfloat h)
 	}
 	/* clip against target bounds [0, width] x [0, height] (and scissor when CPU-clipped) */
 	{
-		float cx0 = 0.f, cy0 = 0.f, cx1 = (float)c->target->width, cy1 = (float)c->target->height;
+		float cx0 = 0.f, cy0 = 0.f, cx1 = (float)target_logical_w(c->target), cy1 = (float)target_logical_h(c->target);
 		float dw = gx1 - gx0, dh = gy1 - gy0, du = u1 - u0, dv = v1 - v0, ds = s1 - s0, dt = t1 - t0;
 
 		if (c->en_scissor && !gl_hw_scissor(c)) {
@@ -1719,17 +1740,31 @@ static void draw_tex(GLfloat x, GLfloat y, GLfloat z, GLfloat w, GLfloat h)
 	zw = clampf(zw, 0.f, 1.f);
 	abgr = pack_abgr(c->color[0], c->color[1], c->color[2], c->color[3]);
 	th = (float)c->target->height;
-	if (c->target->y_up) {
-		q[0] = (struct be_vertex){ gx0, gy0, zw, abgr, u0, v0, s0, t0 };
-		q[1] = (struct be_vertex){ gx1, gy0, zw, abgr, u1, v0, s1, t0 };
-		q[2] = (struct be_vertex){ gx0, gy1, zw, abgr, u0, v1, s0, t1 };
-		q[3] = (struct be_vertex){ gx1, gy1, zw, abgr, u1, v1, s1, t1 };
-	} else {
-		/* y down: GL bottom gy0 is target y = th - gy0, GL top gy1 is target y = th - gy1 */
-		q[0] = (struct be_vertex){ gx0, th - gy1, zw, abgr, u0, v1, s0, t1 };
-		q[1] = (struct be_vertex){ gx1, th - gy1, zw, abgr, u1, v1, s1, t1 };
-		q[2] = (struct be_vertex){ gx0, th - gy0, zw, abgr, u0, v0, s0, t0 };
-		q[3] = (struct be_vertex){ gx1, th - gy0, zw, abgr, u1, v0, s1, t0 };
+	{
+		float tw = (float)c->target->width;
+		uint8_t rot = c->target->rot;
+		int y_up = c->target->y_up;
+		struct be_vertex c00, c10, c01, c11;
+
+#define DT_VERT(dst, lx, ly, U, V, S, T) do { \
+	float _px, _py; \
+	if (rot == 1) { _px = (ly); _py = (lx); } \
+	else if (rot == 2) { _px = tw - (lx); _py = (ly); } \
+	else if (rot == 3) { _px = tw - (ly); _py = th - (lx); } \
+	else { _px = (lx); _py = y_up ? (ly) : th - (ly); } \
+	(dst) = (struct be_vertex){ _px, _py, zw, abgr, (U), (V), (S), (T) }; \
+} while (0)
+		DT_VERT(c00, gx0, gy0, u0, v0, s0, t0);
+		DT_VERT(c10, gx1, gy0, u1, v0, s1, t0);
+		DT_VERT(c01, gx0, gy1, u0, v1, s0, t1);
+		DT_VERT(c11, gx1, gy1, u1, v1, s1, t1);
+#undef DT_VERT
+		if (y_up) {
+			q[0] = c00; q[1] = c10; q[2] = c01; q[3] = c11;
+		} else {
+			/* y down (rot preserves det +1): top row first, bottom row second */
+			q[0] = c01; q[1] = c11; q[2] = c00; q[3] = c10;
+		}
 	}
 	if ((c->bstate.flags & BE_TEXTURE) && !(c->bstate.flags & BE_TEXTURE1) &&
 	    c->bstate.tex && c->bstate.tex->levels == 1 &&

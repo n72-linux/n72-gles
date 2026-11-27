@@ -285,8 +285,8 @@ int gl_vgp_draw(struct gl_context *c, GLenum mode, GLint first, GLsizei count,
 		CPU(R_TWO_SIDE);
 	/* the hardware clips to the target, GL to the viewport (viewport scissor mask handles smaller viewports) */
 	if (!gl_vp_scissor(c) && (c->vp_x > 0 || c->vp_y > 0 ||
-				   (c->vp_x + c->vp_w) * target_sx(c->target) < (int)c->target->width ||
-				   (c->vp_y + c->vp_h) * target_sy(c->target) < (int)c->target->height))
+				   (c->vp_x + c->vp_w) * target_sx(c->target) < (int)target_logical_w(c->target) ||
+				   (c->vp_y + c->vp_h) * target_sy(c->target) < (int)target_logical_h(c->target)))
 		CPU(R_VIEWPORT);
 	if (is_tri && c->en_cull && c->cull_face == GL_FRONT_AND_BACK)
 		return 1;	/* nothing to draw */

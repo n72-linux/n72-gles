@@ -149,6 +149,7 @@ struct be_target {
 	int samples;		/* 0, 2, or 4 (hardware MSAA backing size scale_x * width x scale_y * height) */
 	int scale_x, scale_y;	/* 1, 1 normally; 2, 1 for 2x MSAA; 2, 2 for 4x MSAA */
 	int y_up;		/* framebuffer objects: row 0 is the bottom (GL order), not the top */
+	uint8_t rot;		/* 0: identity, 1: 90 CW, 2: 180, 3: 90 CCW (target orientation relative to app) */
 	int cached;		/* colour buffer mapped CPU-cached: flush before the CPU reads it */
 	int undefined;		/* colour contents undefined (swapped, discarded, new): the next scene need not load them */
 	int sync;		/* submit synchronously: an external pixmap its owner reads back at once */
@@ -311,9 +312,11 @@ struct gl_texture {
 	int complete;
 	/* storage */
 	void *store;			/* pixels, backend layout */
+	void *cpu_backup;		/* host RAM copy while evicted from MBX MMU */
 	uint32_t store_size;		/* bytes */
 	uint32_t level_off[11];		/* byte offset of each level */
 	uint32_t gpu, handle;		/* MBX */
+	uint32_t lru_seq;		/* monotonic use sequence for LRU residency */
 	int twiddled;
 	int has_alpha;			/* some texel uploaded so far is not fully opaque (or unknown: render targets) */
 	int rt;				/* attached to a framebuffer object: linear ARGB8888, uncached */
@@ -322,6 +325,7 @@ struct gl_texture {
 	int uploads;			/* level-0 re-uploads into the same storage (streamed textures) */
 	uint32_t used_frame;		/* backend frame number that last referenced it */
 	uint32_t gen;			/* bumped on parameter/storage changes (detected by gl_update_bstate) */
+	uint8_t evicted;		/* 1: resident in cpu_backup instead of GPU storage */
 	int dirty;
 	struct gl_texture *next;	/* hash chain */
 };
@@ -385,6 +389,7 @@ struct gl_renderbuffer {
 	int samples, scale_x, scale_y;
 	struct be_target store;		/* colour: cpu/gpu/handle/stride; depth: depth_* */
 	struct be_target *win;		/* n72 window-backed: draws go to this window surface's current buffer */
+	uint8_t win_rot;		/* 0: identity, 1: 90 CW, 2: 180, 3: 90 CCW */
 	struct gl_renderbuffer *next;
 };
 
@@ -412,6 +417,7 @@ struct gl_shared {
 	int shared;			/* non-zero once more than one context joined */
 	struct gl_texture *tex_hash[64];
 	GLuint next_tex_name;		/* the lowest name that may be free (glGenTextures) */
+	uint32_t lru_seq;		/* monotonic texture use counter */
 	struct gl_buffer *buffers[64];	/* hash */
 	GLuint next_buffer_name;	/* the same for buffers */
 	struct gl_context *members[GLES_MAX_SHARE_MEMBERS];
@@ -443,6 +449,7 @@ struct gl_context {
 	mat4 tex[GLES_MAX_TEX_UNITS][GLES_TEX_STACK];
 	int mv_sp, proj_sp, tex_sp[GLES_MAX_TEX_UNITS];
 	int mv_dirty, proj_dirty;
+	uint8_t mvp_rot;		/* target->rot baked into mvp */
 	int mv_derived_dirty;		/* mv_inv3, mv_scale and mv_identity are stale: gl_mv_derived() before reading them */
 	int proj_scale_only;		/* the projection is a scale and a translation (glOrthof): cheap products */
 	mat4 mvp;			/* derived */
@@ -567,6 +574,7 @@ struct xvert {
 };
 
 GL_API void GL_APIENTRY glRenderbufferWindowBackedN72(GLuint name, GLboolean on);
+GL_API void GL_APIENTRY glRenderbufferWindowBackedRotatedN72(GLuint name, GLint rotation);
 extern _Thread_local struct gl_context *gl_cur;	/* current context (for device tests and static links); internal code reads gl_cur_int */
 
 /*
@@ -587,6 +595,42 @@ static inline int target_sx(const struct be_target *t)
 static inline int target_sy(const struct be_target *t)
 {
 	return (t && t->scale_y > 1) ? t->scale_y : 1;
+}
+static inline uint32_t target_logical_w(const struct be_target *t)
+{
+	return !t ? 0 : (t->rot & 1) ? t->height : t->width;
+}
+static inline uint32_t target_logical_h(const struct be_target *t)
+{
+	return !t ? 0 : (t->rot & 1) ? t->width : t->height;
+}
+static inline void target_map_rect(const struct be_target *t, int x0, int y0, int x1, int y1,
+				   int *px0, int *py0, int *px1, int *py1)
+{
+	int tw = (int)t->width, th = (int)t->height;
+
+	switch (t->rot) {
+	case 1:
+		*px0 = y0; *px1 = y1;
+		*py0 = x0; *py1 = x1;
+		break;
+	case 2:
+		*px0 = tw - x1; *px1 = tw - x0;
+		*py0 = y0; *py1 = y1;
+		break;
+	case 3:
+		*px0 = tw - y1; *px1 = tw - y0;
+		*py0 = th - x1; *py1 = th - x0;
+		break;
+	default:
+		*px0 = x0; *px1 = x1;
+		if (t->y_up) {
+			*py0 = y0; *py1 = y1;
+		} else {
+			*py0 = th - y1; *py1 = th - y0;
+		}
+		break;
+	}
 }
 void gl_release_thread(void);
 
@@ -639,8 +683,8 @@ static inline int gl_scissor_clips(const struct gl_context *c)
 
 	return c->en_scissor && c->target &&
 	       (c->sc_x > 0 || c->sc_y > 0 ||
-		c->sc_x * sx + c->sc_w * sx < (int)c->target->width ||
-		c->sc_y * sy + c->sc_h * sy < (int)c->target->height);
+		c->sc_x * sx + c->sc_w * sx < (int)target_logical_w(c->target) ||
+		c->sc_y * sy + c->sc_h * sy < (int)target_logical_h(c->target));
 }
 
 /*

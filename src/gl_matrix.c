@@ -113,7 +113,9 @@ void gl_update_mv_derived(struct gl_context *c)
  */
 void gl_update_matrices(struct gl_context *c)
 {
-	if (c->mv_dirty || c->proj_dirty) {
+	uint8_t rot = c->target ? c->target->rot : 0;
+
+	if (c->mv_dirty || c->proj_dirty || c->mvp_rot != rot) {
 		const float *p = c->proj[c->proj_sp], *m = c->mv[c->mv_sp];
 
 		if (c->proj_dirty)
@@ -135,9 +137,29 @@ void gl_update_matrices(struct gl_context *c)
 		} else {
 			mat4_mul_noalias(c->mvp, p, m);
 		}
+		if (rot) {
+			float *o = c->mvp;
+			int i;
+
+			for (i = 0; i < 16; i += 4) {
+				float x = o[i], y = o[i + 1];
+
+				if (rot == 1) {
+					o[i] = y;
+					o[i + 1] = -x;
+				} else if (rot == 2) {
+					o[i] = -x;
+					o[i + 1] = -y;
+				} else {
+					o[i] = -y;
+					o[i + 1] = x;
+				}
+			}
+		}
 		if (c->mv_dirty)
 			c->mv_derived_dirty = 1;
 		c->mv_dirty = c->proj_dirty = 0;
+		c->mvp_rot = rot;
 	}
 	if (c->tex_identity[0] < 0)
 		c->tex_identity[0] = mat4_is_identity(c->tex[0][c->tex_sp[0]]);

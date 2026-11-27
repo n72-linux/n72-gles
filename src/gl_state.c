@@ -198,20 +198,39 @@ void gl_context_destroy(struct gl_context *c)
 	c->out = NULL;
 }
 
-/* window transform: GL window y up -> target y down (y up for framebuffer objects) */
+/* window transform: GL window y up -> target space (physical y down unless y_up) */
 void gl_viewport_update(struct gl_context *c)
 {
 	int sx = target_sx(c->target), sy = target_sy(c->target);
+	uint8_t rot = c->target ? c->target->rot : 0;
+	float W = c->target ? (float)c->target->width : (float)(c->vp_w * sx);
 	float H = c->target ? (float)c->target->height : (float)(c->vp_h * sy);
 
-	c->vp_sx = c->vp_w * sx * 0.5f;
-	c->vp_ox = c->vp_x * sx + c->vp_w * sx * 0.5f;
-	if (c->target && c->target->y_up) {
-		c->vp_sy = c->vp_h * sy * 0.5f;
-		c->vp_oy = c->vp_y * sy + c->vp_h * sy * 0.5f;
-	} else {
+	if (rot == 1) {
+		c->vp_sx = c->vp_h * sy * 0.5f;
+		c->vp_ox = c->vp_y * sy + c->vp_sx;
+		c->vp_sy = -c->vp_w * sx * 0.5f;
+		c->vp_oy = c->vp_x * sx + c->vp_w * sx * 0.5f;
+	} else if (rot == 2) {
+		c->vp_sx = c->vp_w * sx * 0.5f;
+		c->vp_ox = W - (c->vp_x * sx + c->vp_sx);
 		c->vp_sy = -c->vp_h * sy * 0.5f;
-		c->vp_oy = H - (c->vp_y * sy + c->vp_h * sy * 0.5f);
+		c->vp_oy = c->vp_y * sy + c->vp_h * sy * 0.5f;
+	} else if (rot == 3) {
+		c->vp_sx = c->vp_h * sy * 0.5f;
+		c->vp_ox = W - (c->vp_y * sy + c->vp_sx);
+		c->vp_sy = -c->vp_w * sx * 0.5f;
+		c->vp_oy = H - (c->vp_x * sx + c->vp_w * sx * 0.5f);
+	} else {
+		c->vp_sx = c->vp_w * sx * 0.5f;
+		c->vp_ox = c->vp_x * sx + c->vp_w * sx * 0.5f;
+		if (c->target && c->target->y_up) {
+			c->vp_sy = c->vp_h * sy * 0.5f;
+			c->vp_oy = c->vp_y * sy + c->vp_h * sy * 0.5f;
+		} else {
+			c->vp_sy = -c->vp_h * sy * 0.5f;
+			c->vp_oy = H - (c->vp_y * sy + c->vp_h * sy * 0.5f);
+		}
 	}
 	c->vp_sz = (c->depth_far - c->depth_near) * 0.5f;
 	c->vp_oz = (c->depth_far + c->depth_near) * 0.5f;
@@ -433,18 +452,20 @@ void gl_update_bstate(struct gl_context *c)
 		/* where draws can land (be->ext_w/h): the viewport, and the scissor box inside it */
 		int sx = target_sx(c->target), sy = target_sy(c->target);
 		int tw = (int)c->target->width, th = (int)c->target->height;
-		int x1 = (c->vp_x + c->vp_w) * sx, gy0 = c->vp_y * sy, gy1 = (c->vp_y + c->vp_h) * sy, y1;
-
-		if (c->en_scissor) {
-			if ((c->sc_x + c->sc_w) * sx < x1) x1 = (c->sc_x + c->sc_w) * sx;
-			if (c->sc_y * sy > gy0) gy0 = c->sc_y * sy;
-			if ((c->sc_y + c->sc_h) * sy < gy1) gy1 = (c->sc_y + c->sc_h) * sy;
-		}
+		int lx0 = c->vp_x * sx, lx1 = (c->vp_x + c->vp_w) * sx;
+		int ly0 = c->vp_y * sy, ly1 = (c->vp_y + c->vp_h) * sy;
+		int px0, py0, px1, py1;
 		uint32_t ew, eh;
 
-		y1 = c->target->y_up ? gy1 : th - gy0;
-		ew = x1 < 1 ? 1 : x1 > tw ? (uint32_t)tw : (uint32_t)x1;
-		eh = y1 < 1 ? 1 : y1 > th ? (uint32_t)th : (uint32_t)y1;
+		if (c->en_scissor) {
+			if (c->sc_x * sx > lx0) lx0 = c->sc_x * sx;
+			if (c->sc_y * sy > ly0) ly0 = c->sc_y * sy;
+			if ((c->sc_x + c->sc_w) * sx < lx1) lx1 = (c->sc_x + c->sc_w) * sx;
+			if ((c->sc_y + c->sc_h) * sy < ly1) ly1 = (c->sc_y + c->sc_h) * sy;
+		}
+		target_map_rect(c->target, lx0, ly0, lx1, ly1, &px0, &py0, &px1, &py1);
+		ew = px1 < 1 ? 1 : px1 > tw ? (uint32_t)tw : (uint32_t)px1;
+		eh = py1 < 1 ? 1 : py1 > th ? (uint32_t)th : (uint32_t)py1;
 		if (ew != c->be->ext_w || eh != c->be->ext_h) {
 			gl_draw_flush_out(c);	/* triangles still held back were clipped to the old box */
 			c->be->ext_w = ew;
@@ -466,7 +487,9 @@ void gl_update_bstate(struct gl_context *c)
 		 */
 		int sx = target_sx(c->target), sy = target_sy(c->target);
 		int tw = (int)c->target->width, th = (int)c->target->height;
-		int x0 = 0, y0 = 0, x1 = tw, y1 = th;	/* target window coordinates */
+		int lw = (int)target_logical_w(c->target), lh = (int)target_logical_h(c->target);
+		int x0 = 0, y0 = 0, x1 = lw, y1 = lh;	/* logical target coordinates */
+		int px0, py0, px1, py1;
 
 		if (gl_hw_scissor(c) && c->en_scissor) {
 			if (c->sc_x * sx > x0) x0 = c->sc_x * sx;
@@ -482,11 +505,14 @@ void gl_update_bstate(struct gl_context *c)
 		}
 		if (x1 <= x0 || y1 <= y0) {
 			c->scissor_empty = 1;
-		} else if (x0 > 0 || y0 > 0 || x1 < tw || y1 < th) {
-			ns.scissor_x = x0;
-			ns.scissor_y = c->target->y_up ? y0 : th - y1;
-			ns.scissor_w = x1 - x0;
-			ns.scissor_h = y1 - y0;
+		} else {
+			target_map_rect(c->target, x0, y0, x1, y1, &px0, &py0, &px1, &py1);
+			if (px0 > 0 || py0 > 0 || px1 < tw || py1 < th) {
+				ns.scissor_x = px0;
+				ns.scissor_y = py0;
+				ns.scissor_w = px1 - px0;
+				ns.scissor_h = py1 - py0;
+			}
 		}
 	}
 	c->bstate_en_blend = c->en_blend;
@@ -725,16 +751,18 @@ GL_API void GL_APIENTRY glClear(GLbitfield mask)
 	x = 0; y = 0; w = c->target->width; h = c->target->height;
 	if (c->en_scissor) {
 		int sx = target_sx(c->target), sy = target_sy(c->target);
+		int lw = (int)target_logical_w(c->target), lh = (int)target_logical_h(c->target);
 		int x0 = c->sc_x * sx < 0 ? 0 : c->sc_x * sx, x1 = (c->sc_x + c->sc_w) * sx;
 		int gy0 = c->sc_y * sy < 0 ? 0 : c->sc_y * sy, gy1 = (c->sc_y + c->sc_h) * sy;
+		int px0, py0, px1, py1;
 
-		if (x1 > w) x1 = w;
-		if (gy1 > h) gy1 = h;
+		if (x1 > lw) x1 = lw;
+		if (gy1 > lh) gy1 = lh;
 		if (x1 <= x0 || gy1 <= gy0)
 			return;
-		x = x0; w = x1 - x0;
-		y = c->target->y_up ? gy0 : h - gy1;
-		h = gy1 - gy0;
+		target_map_rect(c->target, x0, gy0, x1, gy1, &px0, &py0, &px1, &py1);
+		x = px0; y = py0;
+		w = px1 - px0; h = py1 - py0;
 	}
 	if ((m & GL_COLOR_BUFFER_BIT) &&
 	    !(c->color_mask[0] && c->color_mask[1] && c->color_mask[2] && c->color_mask[3]))
@@ -1252,9 +1280,6 @@ static int get_float(struct gl_context *c, GLenum pname, float *v, int *is_int)
 	case GL_IMPLEMENTATION_COLOR_READ_TYPE_OES: v[0] = GL_UNSIGNED_BYTE; return 1;
 	case GL_IMPLEMENTATION_COLOR_READ_FORMAT_OES: v[0] = GL_RGBA; return 1;
 	default:
-		if (pname == GL_CLIP_PLANE0) {
-			*is_int = 0; memcpy(v, c->clip_plane[0], 16); return 4;
-		}
 		{
 			GLboolean *e = enable_slot(c, pname);
 

@@ -147,7 +147,9 @@ static void compose(struct gl_context *c, struct gl_framebuffer *f)
 		return;
 	}
 	if (crb && crb->win && crb->format && crb->win->cpu &&
-	    crb->win->width == (uint32_t)crb->w && crb->win->height == (uint32_t)crb->h) {
+	    ((crb->win_rot & 1)
+		 ? (crb->win->width == (uint32_t)crb->h && crb->win->height == (uint32_t)crb->w)
+		 : (crb->win->width == (uint32_t)crb->w && crb->win->height == (uint32_t)crb->h))) {
 		/* window-backed: the window's current buffer, in its (y down) order */
 		t->cpu = crb->win->cpu;
 		t->gpu = crb->win->gpu;
@@ -158,6 +160,7 @@ static void compose(struct gl_context *c, struct gl_framebuffer *f)
 		t->no_alpha = crb->win->no_alpha;
 		crb->win->undefined = 0;	/* the framebuffer owns the buffer's first scene now */
 		t->y_up = 0;
+		t->rot = crb->win_rot;
 		f->win_gen = __atomic_load_n(&gl_window_gen, __ATOMIC_RELAXED) | 1;
 		w = crb->w;
 		h = crb->h;
@@ -178,7 +181,7 @@ static void compose(struct gl_context *c, struct gl_framebuffer *f)
 		sx = crb->scale_x > 1 ? crb->scale_x : 1;
 		sy = crb->scale_y > 1 ? crb->scale_y : 1;
 	} else {
-		if (!tex->store || !tex->w || !tex->h || f->color_level != 0) {
+		if (!(tex->store || tex->evicted) || !tex->w || !tex->h || f->color_level != 0) {
 			f->status = GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT_OES;
 			return;
 		}
@@ -198,8 +201,13 @@ static void compose(struct gl_context *c, struct gl_framebuffer *f)
 	t->samples = samples;
 	t->scale_x = sx;
 	t->scale_y = sy;
-	t->width = (uint32_t)w * (uint32_t)sx;
-	t->height = (uint32_t)h * (uint32_t)sy;
+	if (t->rot & 1) {
+		t->width = (uint32_t)h * (uint32_t)sy;
+		t->height = (uint32_t)w * (uint32_t)sx;
+	} else {
+		t->width = (uint32_t)w * (uint32_t)sx;
+		t->height = (uint32_t)h * (uint32_t)sy;
+	}
 	if (drb) {
 		if (!drb->format || !drb->store.depth_cpu) {
 			f->status = GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT_OES;
@@ -212,6 +220,14 @@ static void compose(struct gl_context *c, struct gl_framebuffer *f)
 		if (drb->samples != samples) {
 			f->status = GL_FRAMEBUFFER_INCOMPLETE_MULTISAMPLE_APPLE;
 			return;
+		}
+		if (t->rot & 1) {
+			uint32_t need = ((t->width + 15) / 16 * 2) * ((t->height + 15) / 16) * 512;
+
+			if (drb->store.depth_size < need) {
+				f->status = GL_FRAMEBUFFER_UNSUPPORTED_OES;
+				return;
+			}
 		}
 		t->depth_cpu = drb->store.depth_cpu;
 		t->depth_gpu = drb->store.depth_gpu;
@@ -845,24 +861,44 @@ GL_API void GL_APIENTRY glDiscardFramebufferEXT(GLenum target, GLsizei n, const 
  * full-screen draw. The renderbuffer keeps its storage for when it is turned
  * off; its contents are undefined across a switch.
  */
-GL_API void GL_APIENTRY glRenderbufferWindowBackedN72(GLuint name, GLboolean on)
+GL_API void GL_APIENTRY glRenderbufferWindowBackedRotatedN72(GLuint name, GLint rotation)
 {
 	struct gl_context *c = gl_cur;
 	struct gl_renderbuffer *r;
+	struct be_target *wt;
+	uint8_t rot;
 
 	if (!c)
 		return;
+	if (rotation < -1 || rotation > 3)
+		GL_ERR(GL_INVALID_VALUE);
 	r = rb_lookup(c, name);
 	if (!r || !is_color_format(r->format))
 		GL_ERR(GL_INVALID_OPERATION);
-	if (on && (!c->win_target || c->win_target->width != (uint32_t)r->w ||
-		   c->win_target->height != (uint32_t)r->h))
-		GL_ERR(GL_INVALID_OPERATION);
-	if ((on ? c->win_target : NULL) == r->win)
+	if (rotation >= 0) {
+		uint32_t ew = (rotation & 1) ? (uint32_t)r->h : (uint32_t)r->w;
+		uint32_t eh = (rotation & 1) ? (uint32_t)r->w : (uint32_t)r->h;
+
+		if (r->samples != 0 || !c->win_target ||
+		    c->win_target->width != ew || c->win_target->height != eh)
+			GL_ERR(GL_INVALID_OPERATION);
+		wt = c->win_target;
+		rot = (uint8_t)rotation;
+	} else {
+		wt = NULL;
+		rot = 0;
+	}
+	if (wt == r->win && (!wt || rot == r->win_rot))
 		return;
 	if (c->bound_fb && c->bound_fb->color_rb == r->name)
 		settle(c);
-	r->win = on ? c->win_target : NULL;
+	r->win = wt;
+	r->win_rot = rot;
 	mark_fbs_using(c, r->name, 0);
 	gl_fbo_validate(c);
+}
+
+GL_API void GL_APIENTRY glRenderbufferWindowBackedN72(GLuint name, GLboolean on)
+{
+	glRenderbufferWindowBackedRotatedN72(name, on ? 0 : -1);
 }

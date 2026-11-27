@@ -83,7 +83,12 @@ static void tex_release_store(struct gl_context *c, struct gl_texture *t)
 		tex_sync(c, t);
 		c->be->ops->tex_free(c->be, t);
 	}
+	free(t->cpu_backup);
+	t->cpu_backup = NULL;
+	t->evicted = 0;
 	t->store = NULL;
+	t->gpu = 0;
+	t->handle = 0;
 	t->store_size = 0;
 	t->levels = 0;
 	t->mip_mask = 0;
@@ -163,12 +168,145 @@ static int mip_filter(GLenum f)
 
 static void tex_check_complete(struct gl_texture *t)
 {
+	int has_data = t->store != NULL || t->evicted;
 	int need = mip_filter(t->min_filter) ? log2i(t->sw > t->sh ? t->sw : t->sh) + 1 : 1;
 
-	t->complete = t->store && t->w && t->h && t->levels >= need;
+	t->complete = has_data && t->w && t->h && t->levels >= need;
 	/* a mipmapped filter with only level 0: still usable, without mips */
-	if (!t->complete && t->store && t->levels >= 1)
+	if (!t->complete && has_data && t->levels >= 1)
 		t->complete = 1;
+}
+
+static uint32_t tex_lru_next(struct gl_context *c)
+{
+	if (!c || !c->sh)
+		return 0;
+	if (__atomic_load_n(&c->sh->shared, __ATOMIC_RELAXED))
+		return __atomic_add_fetch(&c->sh->lru_seq, 1u, __ATOMIC_RELAXED);
+	return ++c->sh->lru_seq;
+}
+
+static int tex_is_bound_any(const struct gl_context *c, const struct gl_texture *t, const struct gl_texture *skip)
+{
+	int m, u;
+
+	if (t == skip)
+		return 1;
+	if (!c->sh)
+		return 0;
+	for (m = 0; m < c->sh->nmembers; m++) {
+		const struct gl_context *o = c->sh->members[m];
+
+		for (u = 0; u < GLES_MAX_TEX_UNITS; u++)
+			if (o->bound[u] == t)
+				return 1;
+	}
+	return 0;
+}
+
+/*
+ * Evict the least-recently-used resident non-RT texture into host RAM
+ * (cpu_backup) so its GPU MMU pages are freed cleanly. Never evicts a bound
+ * texture or one used in the still-open frame unless allow_open_frame is set.
+ */
+static int tex_evict_one(struct gl_context *c, const struct gl_texture *skip, int allow_open_frame,
+			 uint32_t *freed_out)
+{
+	struct gl_texture *best = NULL;
+	void *bak;
+	int i, shared;
+	uint32_t cur_frame = (c->frame_open && c->be) ? c->be->frame_id : 0;
+
+	if (!c || !c->sh || !c->be)
+		return -1;
+	shared = __atomic_load_n(&c->sh->shared, __ATOMIC_ACQUIRE) != 0;
+	if (shared)
+		pthread_mutex_lock(&c->sh->lock);
+	for (i = 0; i < 64; i++) {
+		struct gl_texture *t;
+
+		for (t = c->sh->tex_hash[i]; t; t = t->next) {
+			if (!t->store || t->evicted || t->rt || !t->store_size)
+				continue;
+			if (!allow_open_frame && cur_frame && t->used_frame == cur_frame)
+				continue;
+			if (tex_is_bound_any(c, t, skip))
+				continue;
+			if (!best || t->lru_seq < best->lru_seq)
+				best = t;
+		}
+	}
+	if (shared)
+		pthread_mutex_unlock(&c->sh->lock);
+	if (!best)
+		return -1;
+	bak = malloc(best->store_size);
+	if (!bak)
+		return -1;
+	tex_sync(c, best);
+	memcpy(bak, best->store, best->store_size);
+	c->be->ops->tex_free(c->be, best);
+	best->store = NULL;
+	best->gpu = 0;
+	best->handle = 0;
+	best->cpu_backup = bak;
+	best->evicted = 1;
+	best->dirty = 1;
+	best->gen++;
+	if (freed_out)
+		*freed_out = best->store_size;
+	return 0;
+}
+
+static int tex_alloc_evict(struct gl_context *c, struct gl_texture *t)
+{
+	int pass, flushed = 0;
+
+	if (!c || !c->be)
+		return -1;
+	if (c->be->ops->tex_alloc(c->be, t) == 0) {
+		t->lru_seq = tex_lru_next(c);
+		return 0;
+	}
+	for (pass = 0; pass < 128; pass++) {
+		if (tex_evict_one(c, t, flushed, NULL)) {
+			if (!flushed && c->frame_open) {
+				gl_draw_flush_out(c);
+				c->be->ops->finish(c->be);
+				flushed = 1;
+				continue;
+			}
+			return -1;
+		}
+		if (c->be->ops->tex_alloc(c->be, t) == 0) {
+			t->lru_seq = tex_lru_next(c);
+			return 0;
+		}
+	}
+	return -1;
+}
+
+static int tex_ensure_resident(struct gl_context *c, struct gl_texture *t)
+{
+	void *bak;
+	uint32_t bak_size;
+
+	if (!t->evicted)
+		return t->store ? 0 : -1;
+	if (!c->be || !t->cpu_backup || !t->store_size)
+		return -1;
+	bak = t->cpu_backup;
+	bak_size = t->store_size;
+	if (tex_alloc_evict(c, t))
+		return -1;
+	memcpy(t->store, bak, bak_size < t->store_size ? bak_size : t->store_size);
+	free(bak);
+	t->cpu_backup = NULL;
+	t->evicted = 0;
+	t->dirty = 1;
+	t->gen++;
+	c->state_dirty |= 2;
+	return 0;
 }
 
 /*
@@ -188,7 +326,7 @@ static void tex_before_modify(struct gl_context *c, struct gl_texture *t)
 	t->ext.valid = 0;	/* (as a render target: no longer what the scenes left) */
 }
 
-/* Textures of enabled units are about to be used: push pending CPU writes. */
+/* Textures of enabled units are about to be used: make resident and push pending CPU writes. */
 void gl_tex_units_prepare(struct gl_context *c)
 {
 	int u;
@@ -204,6 +342,13 @@ void gl_tex_units_prepare(struct gl_context *c)
 			c->bound[u] = t;
 			c->state_dirty |= 2;
 		}
+		if (t->evicted && tex_ensure_resident(c, t)) {
+			t->complete = 0;
+			c->state_dirty |= 2;
+			continue;
+		}
+		if (t->name)
+			t->lru_seq = tex_lru_next(c);
 		if (t->dirty && t->store) {
 			c->be->ops->tex_dirty(c->be, t);
 			t->dirty = 0;
@@ -255,8 +400,10 @@ GL_API void GL_APIENTRY glBindTexture(GLenum target, GLuint name)
 	if (target != GL_TEXTURE_2D)
 		GL_ERR(GL_INVALID_ENUM);
 	if (name) {
-		if (c->bound[u] && c->bound[u]->name == name)
+		if (c->bound[u] && c->bound[u]->name == name) {
+			c->bound[u]->lru_seq = tex_lru_next(c);
 			return;
+		}
 		t = NULL;
 		if (!__atomic_load_n(&c->sh->shared, __ATOMIC_ACQUIRE))
 			t = tex_lookup_locked(c, name);
@@ -273,6 +420,7 @@ GL_API void GL_APIENTRY glBindTexture(GLenum target, GLuint name)
 			if (!t)
 				GL_ERR(GL_OUT_OF_MEMORY);
 		}
+		t->lru_seq = tex_lru_next(c);
 	} else {
 		t = &c->default_tex[u];
 		if (c->bound[u] == t)
@@ -799,6 +947,8 @@ static int tex_grow_mips(struct gl_context *c, struct gl_texture *t)
 	uint32_t keep_size;
 	void *keep;
 
+	if (t->evicted && tex_ensure_resident(c, t))
+		return -1;
 	if (!t->store || t->levels > 1)
 		return 0;
 	if (t->rt || t->sw != t->w || t->sh != t->h)
@@ -811,7 +961,7 @@ static int tex_grow_mips(struct gl_context *c, struct gl_texture *t)
 	c->be->ops->tex_free(c->be, t);
 	t->store = NULL;
 	t->levels = (t->lw > t->lh ? t->lw : t->lh) + 1;
-	if (c->be->ops->tex_alloc(c->be, t)) {
+	if (tex_alloc_evict(c, t)) {
 		free(keep);
 		t->complete = 0;
 		return -1;
@@ -863,8 +1013,11 @@ GL_API void GL_APIENTRY glTexImage2D(GLenum target, GLint level, GLint internalf
 		int sw = pow2_at_least(w < 8 ? 8 : w), sh = pow2_at_least(h < 8 ? 8 : h), i;
 
 		tex_before_modify(c, t);
-		if (t->store && (t->w != w || t->h != h || (t->fmt != fmt && !(t->rt && w && h))))
+		if ((t->store || t->evicted) &&
+		    (t->w != w || t->h != h || (t->fmt != fmt && !(t->rt && w && h))))
 			tex_release_store(c, t);
+		else if (t->evicted && tex_ensure_resident(c, t))
+			GL_ERR(GL_OUT_OF_MEMORY);
 		if (!t->store) {
 			realloced = 1;
 			t->w = w; t->h = h;
@@ -877,8 +1030,10 @@ GL_API void GL_APIENTRY glTexImage2D(GLenum target, GLint level, GLint internalf
 			maxlevels = (t->lw > t->lh ? t->lw : t->lh) + 1;
 			t->levels = t->generate_mipmap && sw == w && sh == h ? maxlevels : 1;
 			/* the backend lays the levels out (linear or twiddled) and allocates the store */
-			if (c->be->ops->tex_alloc(c->be, t))
+			if (tex_alloc_evict(c, t))
 				GL_ERR(GL_OUT_OF_MEMORY);
+		} else if (t->name) {
+			t->lru_seq = tex_lru_next(c);
 		}
 		/* a texture re-specified again and again at one size is a stream of
 		 * frames (touchHLE's composition, video): keep it linear so each
@@ -910,10 +1065,15 @@ GL_API void GL_APIENTRY glTexImage2D(GLenum target, GLint level, GLint internalf
 		return;
 	}
 	/* a mip level: must match level 0's chain */
-	if (!t->store || (fmt != t->fmt && !t->rt) || w != (t->w >> level ? t->w >> level : 1) ||
+	if (!(t->store || t->evicted) || (fmt != t->fmt && !t->rt) ||
+	    w != (t->w >> level ? t->w >> level : 1) ||
 	    h != (t->h >> level ? t->h >> level : 1))
 		GL_ERR(GL_INVALID_OPERATION);
 	tex_before_modify(c, t);
+	if (t->evicted && tex_ensure_resident(c, t))
+		GL_ERR(GL_OUT_OF_MEMORY);
+	if (t->name)
+		t->lru_seq = tex_lru_next(c);
 	if (level >= t->levels) {
 		if (tex_grow_mips(c, t))
 			GL_ERR(GL_OUT_OF_MEMORY);
@@ -942,7 +1102,7 @@ GL_API void GL_APIENTRY glTexSubImage2D(GLenum target, GLint level, GLint x, GLi
 		GL_ERR(GL_INVALID_ENUM);
 	if (format_of(format, type, &fmt))
 		GL_ERR(GL_INVALID_ENUM);
-	if (!t->store || level < 0 || level >= 11)
+	if (!(t->store || t->evicted) || level < 0 || level >= 11)
 		GL_ERR(GL_INVALID_OPERATION);
 	if (fmt != t->fmt)
 		GL_ERR(GL_INVALID_OPERATION);
@@ -953,6 +1113,10 @@ GL_API void GL_APIENTRY glTexSubImage2D(GLenum target, GLint level, GLint x, GLi
 	if (level >= t->levels || !pixels)
 		return;
 	tex_before_modify(c, t);
+	if (t->evicted && tex_ensure_resident(c, t))
+		GL_ERR(GL_OUT_OF_MEMORY);
+	if (t->name)
+		t->lru_seq = tex_lru_next(c);
 	store_rect(c, t, level, x, y, w, h, format, type, pixels);
 	if (t->generate_mipmap && level == 0) {
 		int i;
@@ -1097,8 +1261,10 @@ GL_API void GL_APIENTRY glCompressedTexImage2D(GLenum target, GLint level, GLenu
 		sw = pow2_at_least(w < 8 ? 8 : w);
 		sh = pow2_at_least(h < 8 ? 8 : h);
 		tex_before_modify(c, t);
-		if (t->store && (t->w != w || t->h != h || t->fmt != fmt || t->rt))
+		if ((t->store || t->evicted) && (t->w != w || t->h != h || t->fmt != fmt || t->rt))
 			tex_release_store(c, t);
+		else if (t->evicted && tex_ensure_resident(c, t))
+			GL_ERR(GL_OUT_OF_MEMORY);
 		maxlevels = (log2i(sw) > log2i(sh) ? log2i(sw) : log2i(sh)) + 1;
 		if (!t->store) {
 			realloced = 1;
@@ -1110,10 +1276,13 @@ GL_API void GL_APIENTRY glCompressedTexImage2D(GLenum target, GLint level, GLenu
 			t->fmt = fmt;
 			t->gl_format = gl_format;
 			t->levels = (nlevels > 1 || t->generate_mipmap) && sw == w && sh == h ? maxlevels : 1;
-			if (c->be->ops->tex_alloc(c->be, t))
+			if (tex_alloc_evict(c, t))
 				GL_ERR(GL_OUT_OF_MEMORY);
-		} else if (nlevels > 1 && t->levels == 1 && tex_grow_mips(c, t)) {
-			GL_ERR(GL_OUT_OF_MEMORY);
+		} else {
+			if (t->name)
+				t->lru_seq = tex_lru_next(c);
+			if (nlevels > 1 && t->levels == 1 && tex_grow_mips(c, t))
+				GL_ERR(GL_OUT_OF_MEMORY);
 		}
 		t->texclass = texclass;
 		t->gl_format = gl_format;
@@ -1179,8 +1348,10 @@ GL_API void GL_APIENTRY glCompressedTexImage2D(GLenum target, GLint level, GLenu
 		if (w < 8 || h < 8)
 			GL_ERR(GL_INVALID_VALUE);
 		tex_before_modify(c, t);
-		if (t->store && (t->w != w || t->h != h || t->fmt != fmt || t->rt))
+		if ((t->store || t->evicted) && (t->w != w || t->h != h || t->fmt != fmt || t->rt))
 			tex_release_store(c, t);
+		else if (t->evicted && tex_ensure_resident(c, t))
+			GL_ERR(GL_OUT_OF_MEMORY);
 		if (!t->store) {
 			realloced = 1;
 			t->w = w; t->h = h;
@@ -1191,8 +1362,10 @@ GL_API void GL_APIENTRY glCompressedTexImage2D(GLenum target, GLint level, GLenu
 			t->fmt = fmt;
 			t->gl_format = gl_format;
 			t->levels = 1;
-			if (c->be->ops->tex_alloc(c->be, t))
+			if (tex_alloc_evict(c, t))
 				GL_ERR(GL_OUT_OF_MEMORY);
+		} else if (t->name) {
+			t->lru_seq = tex_lru_next(c);
 		}
 		t->texclass = texclass;
 		t->gl_format = gl_format;
@@ -1210,10 +1383,14 @@ GL_API void GL_APIENTRY glCompressedTexImage2D(GLenum target, GLint level, GLenu
 		return;
 	}
 	/* mip level: must match level 0's format and dimensions */
-	if (!t->store || t->fmt != fmt || t->texclass != texclass ||
+	if (!(t->store || t->evicted) || t->fmt != fmt || t->texclass != texclass ||
 	    w != (t->w >> level ? t->w >> level : 1) || h != (t->h >> level ? t->h >> level : 1))
 		GL_ERR(GL_INVALID_OPERATION);
 	tex_before_modify(c, t);
+	if (t->evicted && tex_ensure_resident(c, t))
+		GL_ERR(GL_OUT_OF_MEMORY);
+	if (t->name)
+		t->lru_seq = tex_lru_next(c);
 	if (level >= t->levels) {
 		if (tex_grow_mips(c, t))
 			GL_ERR(GL_OUT_OF_MEMORY);
@@ -1246,7 +1423,7 @@ GL_API void GL_APIENTRY glCompressedTexSubImage2D(GLenum target, GLint level, GL
 		GL_ERR(GL_INVALID_OPERATION);
 	if (pvrtc_format_of(fmt, &be_fmt, &texclass, &gl_format))
 		GL_ERR(GL_INVALID_ENUM);
-	if (!t->store || level < 0 || level >= 11 || t->fmt != be_fmt || t->texclass != texclass)
+	if (!(t->store || t->evicted) || level < 0 || level >= 11 || t->fmt != be_fmt || t->texclass != texclass)
 		GL_ERR(GL_INVALID_OPERATION);
 	lw = t->w >> level ? t->w >> level : 1;
 	lh = t->h >> level ? t->h >> level : 1;
@@ -1259,6 +1436,10 @@ GL_API void GL_APIENTRY glCompressedTexSubImage2D(GLenum target, GLint level, GL
 	if (level >= t->levels || !data)
 		return;
 	tex_before_modify(c, t);
+	if (t->evicted && tex_ensure_resident(c, t))
+		GL_ERR(GL_OUT_OF_MEMORY);
+	if (t->name)
+		t->lru_seq = tex_lru_next(c);
 	memcpy((uint8_t *)t->store + t->level_off[level], data, expected);
 	t->dirty = 1;
 	t->ext.valid = 0;
@@ -1268,9 +1449,11 @@ void gl_tex_generate_mipmap(struct gl_context *c, struct gl_texture *t)
 {
 	int i;
 
-	if (!t->store || pixfmt_is_pvrtc(t->fmt))
+	if (!(t->store || t->evicted) || pixfmt_is_pvrtc(t->fmt))
 		return;
 	tex_before_modify(c, t);
+	if (t->evicted && tex_ensure_resident(c, t))
+		GL_ERR(GL_OUT_OF_MEMORY);
 	if (t->levels == 1 && tex_grow_mips(c, t))
 		GL_ERR(GL_OUT_OF_MEMORY);
 	t->mip_mask |= 1u;
@@ -1296,12 +1479,16 @@ int gl_tex_make_rt(struct gl_context *c, struct gl_texture *t)
 	uint32_t *keep;
 	int x, y, bpp, oldclass = t->texclass;
 
-	if (!c->be || !t->store || pixfmt_is_pvrtc(t->fmt))
+	if (!c->be || !(t->store || t->evicted) || pixfmt_is_pvrtc(t->fmt))
 		return -1;
 	if (t->rt)
-		return 0;
+		return t->evicted ? -1 : 0;
 	ops = c->be->ops;
 	tex_before_modify(c, t);
+	if (t->evicted && tex_ensure_resident(c, t))
+		return -1;
+	if (t->name)
+		t->lru_seq = tex_lru_next(c);
 	keep = malloc((size_t)t->sw * t->sh * 4);
 	if (!keep)
 		return -1;
@@ -1317,7 +1504,7 @@ int gl_tex_make_rt(struct gl_context *c, struct gl_texture *t)
 	t->mip_mask = 1u;
 	t->rt = 1;
 	t->has_alpha = 1;	/* whatever gets rendered into it */
-	if (ops->tex_alloc(c->be, t)) {
+	if (tex_alloc_evict(c, t)) {
 		free(keep);
 		t->store = NULL;
 		t->rt = 0;
@@ -1359,8 +1546,31 @@ static int read_target(struct gl_context *c, int x, int y, int w, int h, uint32_
 		c->be->ops->target_cpu_read(c->be, t);
 	sx = target_sx(t);
 	sy = target_sy(t);
-	lw = (int)t->width / sx;
-	lh = (int)t->height / sy;
+	lw = (int)target_logical_w(t) / sx;
+	lh = (int)target_logical_h(t) / sy;
+	if (t->rot) {
+		int tw = (int)t->width, th = (int)t->height;
+
+		for (j = 0; j < h; j++) {
+			int ly = y + j;
+
+			for (i = 0; i < w; i++) {
+				int lx = x + i, px, py;
+				uint32_t v;
+
+				if (lx < 0 || lx >= lw || ly < 0 || ly >= lh) {
+					out[(size_t)j * w + i] = 0;
+					continue;
+				}
+				if (t->rot == 1) { px = ly; py = lx; }
+				else if (t->rot == 2) { px = tw - 1 - lx; py = ly; }
+				else { px = tw - 1 - ly; py = th - 1 - lx; }
+				v = ((const uint32_t *)((const uint8_t *)t->cpu + (size_t)py * t->stride))[px];
+				out[(size_t)j * w + i] = (v & 0xff00ff00u) | (v & 0xff) << 16 | (v >> 16 & 0xff);
+			}
+		}
+		return 0;
+	}
 	for (j = 0; j < h; j++) {
 		int ty = t->y_up ? y + j : lh - 1 - (y + j);
 
