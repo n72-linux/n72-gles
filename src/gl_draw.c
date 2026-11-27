@@ -1444,9 +1444,9 @@ static __attribute__((noinline)) int array_warn_bad(struct gl_context *c, const 
 {
 	static unsigned warned;
 	unsigned bit = (unsigned)name[0] & 31;
+	unsigned mask = 1u << bit;
 
-	if (!(warned & 1u << bit)) {
-		warned |= 1u << bit;
+	if (!(__atomic_fetch_or(&warned, mask, __ATOMIC_RELAXED) & mask)) {
 		fprintf(stderr, "n72-gles: draw refused: %s array at %p (pointer %p, buffer %u, "
 			"array buffer bound %u)\n", name, p, a->ptr, a->buffer, c->array_buffer);
 	}

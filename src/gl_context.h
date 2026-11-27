@@ -414,7 +414,12 @@ struct gl_framebuffer {
 struct gl_shared {
 	pthread_mutex_t lock;
 	int refs;
-	int shared;			/* non-zero once more than one context joined */
+	/*
+	 * Sticky once a second context joins in gl_context_share() (release store):
+	 * hot-path lookups skip sh->lock while 0, assuming sharing is wired up
+	 * before concurrent object mutations across threads.
+	 */
+	int shared;
 	struct gl_texture *tex_hash[64];
 	GLuint next_tex_name;		/* the lowest name that may be free (glGenTextures) */
 	uint32_t lru_seq;		/* monotonic texture use counter */
