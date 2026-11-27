@@ -118,18 +118,6 @@ GL_API void GL_APIENTRY glClientActiveTexture(GLenum t)
 
 /* ------------------------------------------------------------- buffers */
 
-struct gl_buffer *gl_buffer_lookup(struct gl_context *c, GLuint name)
-{
-	struct gl_buffer *b;
-
-	pthread_mutex_lock(&c->sh->lock);
-	for (b = c->sh->buffers[name & 63]; b; b = b->next)
-		if (b->name == name)
-			break;
-	pthread_mutex_unlock(&c->sh->lock);
-	return b;
-}
-
 static struct gl_buffer *buffer_lookup_locked(struct gl_context *c, GLuint name)
 {
 	struct gl_buffer *b;
@@ -138,6 +126,18 @@ static struct gl_buffer *buffer_lookup_locked(struct gl_context *c, GLuint name)
 		if (b->name == name)
 			return b;
 	return NULL;
+}
+
+struct gl_buffer *gl_buffer_lookup(struct gl_context *c, GLuint name)
+{
+	struct gl_buffer *b;
+
+	if (!__atomic_load_n(&c->sh->shared, __ATOMIC_ACQUIRE))
+		return buffer_lookup_locked(c, name);
+	pthread_mutex_lock(&c->sh->lock);
+	b = buffer_lookup_locked(c, name);
+	pthread_mutex_unlock(&c->sh->lock);
+	return b;
 }
 
 /* Resolve an array's pointer when backed by a VBO (a->buffer != 0). */
@@ -219,17 +219,23 @@ GL_API void GL_APIENTRY glBindBuffer(GLenum target, GLuint name)
 	if (target != GL_ARRAY_BUFFER && target != GL_ELEMENT_ARRAY_BUFFER)
 		GL_ERR(GL_INVALID_ENUM);
 	if (name) {
-		struct gl_buffer *b;
+		struct gl_buffer *b = NULL;
 
-		pthread_mutex_lock(&c->sh->lock);
-		b = buffer_lookup_locked(c, name);
-		if (!b)
-			b = buffer_create(c, name);
-		if (b)
+		if (!__atomic_load_n(&c->sh->shared, __ATOMIC_ACQUIRE))
+			b = buffer_lookup_locked(c, name);
+		if (b) {
 			b->gen_only = 0;
-		pthread_mutex_unlock(&c->sh->lock);
-		if (!b)
-			GL_ERR(GL_OUT_OF_MEMORY);
+		} else {
+			pthread_mutex_lock(&c->sh->lock);
+			b = buffer_lookup_locked(c, name);
+			if (!b)
+				b = buffer_create(c, name);
+			if (b)
+				b->gen_only = 0;
+			pthread_mutex_unlock(&c->sh->lock);
+			if (!b)
+				GL_ERR(GL_OUT_OF_MEMORY);
+		}
 	}
 	if (target == GL_ARRAY_BUFFER)
 		c->array_buffer = name;

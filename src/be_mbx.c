@@ -416,13 +416,15 @@ static void mbx_gpu_sync_locked(void)
 	if (t0)
 		tline.sync_us += mbx_now_us() - t0;
 #endif
-	async_seq = 0;
+	__atomic_store_n(&async_seq, 0u, __ATOMIC_RELEASE);
 	async_fenced_gpu = 0;
 	memset(async_frames, 0, sizeof(async_frames));
 }
 
 static void mbx_gpu_sync(void)
 {
+	if (!__atomic_load_n(&async_seq, __ATOMIC_ACQUIRE))
+		return;
 	pthread_mutex_lock(&mbx_submit_lock);
 	mbx_gpu_sync_locked();
 	pthread_mutex_unlock(&mbx_submit_lock);
@@ -455,6 +457,8 @@ static void mbx_tex_sync(struct backend *b, struct gl_texture *t)
 	unsigned i;
 
 	(void)b;
+	if (!__atomic_load_n(&async_seq, __ATOMIC_ACQUIRE))
+		return;
 	pthread_mutex_lock(&mbx_submit_lock);
 	if (async_seq) {
 		if (t->rt) {
@@ -478,6 +482,8 @@ static void mbx_tex_sync(struct backend *b, struct gl_texture *t)
 static void mbx_be_sync_scanout(struct backend *b, uint32_t gpu)
 {
 	(void)b;
+	if (!__atomic_load_n(&async_seq, __ATOMIC_ACQUIRE))
+		return;
 	pthread_mutex_lock(&mbx_submit_lock);
 	if (!(async_seq && async_fenced_gpu && async_fenced_gpu == gpu))
 		mbx_gpu_sync_locked();
@@ -1277,9 +1283,9 @@ static int mbx_be_flush(struct backend *b)
 	ret = mbx_ta_submit(m->fd, &fr);
 	if (!ret && (fr.flags & MBX_TA_ASYNC)) {
 		async_fd = m->fd;
-		async_seq = fr.seq;
 		async_frames[async_frames_at++ % ASYNC_FRAMES] = b->frame_id;
 		async_fenced_gpu = (fr.status & MBX_TA_STATUS_FENCED) ? fr.dst_gpu : 0;
+		__atomic_store_n(&async_seq, fr.seq, __ATOMIC_RELEASE);
 	}
 	pthread_mutex_unlock(&mbx_submit_lock);
 #ifdef N72_GLES_DEBUG

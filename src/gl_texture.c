@@ -25,18 +25,6 @@ static int log2i(int v)
 	return l;
 }
 
-struct gl_texture *gl_tex_lookup(struct gl_context *c, GLuint name)
-{
-	struct gl_texture *t;
-
-	pthread_mutex_lock(&c->sh->lock);
-	for (t = c->sh->tex_hash[name & 63]; t; t = t->next)
-		if (t->name == name)
-			break;
-	pthread_mutex_unlock(&c->sh->lock);
-	return t;
-}
-
 static struct gl_texture *tex_lookup_locked(struct gl_context *c, GLuint name)
 {
 	struct gl_texture *t;
@@ -45,6 +33,18 @@ static struct gl_texture *tex_lookup_locked(struct gl_context *c, GLuint name)
 		if (t->name == name)
 			return t;
 	return NULL;
+}
+
+struct gl_texture *gl_tex_lookup(struct gl_context *c, GLuint name)
+{
+	struct gl_texture *t;
+
+	if (!__atomic_load_n(&c->sh->shared, __ATOMIC_ACQUIRE))
+		return tex_lookup_locked(c, name);
+	pthread_mutex_lock(&c->sh->lock);
+	t = tex_lookup_locked(c, name);
+	pthread_mutex_unlock(&c->sh->lock);
+	return t;
 }
 
 static struct gl_texture *tex_create_locked(struct gl_context *c, GLuint name)
@@ -257,15 +257,22 @@ GL_API void GL_APIENTRY glBindTexture(GLenum target, GLuint name)
 	if (name) {
 		if (c->bound[u] && c->bound[u]->name == name)
 			return;
-		pthread_mutex_lock(&c->sh->lock);
-		t = tex_lookup_locked(c, name);
-		if (!t)
-			t = tex_create_locked(c, name);
-		if (t)
+		t = NULL;
+		if (!__atomic_load_n(&c->sh->shared, __ATOMIC_ACQUIRE))
+			t = tex_lookup_locked(c, name);
+		if (t) {
 			t->gen_only = 0;
-		pthread_mutex_unlock(&c->sh->lock);
-		if (!t)
-			GL_ERR(GL_OUT_OF_MEMORY);
+		} else {
+			pthread_mutex_lock(&c->sh->lock);
+			t = tex_lookup_locked(c, name);
+			if (!t)
+				t = tex_create_locked(c, name);
+			if (t)
+				t->gen_only = 0;
+			pthread_mutex_unlock(&c->sh->lock);
+			if (!t)
+				GL_ERR(GL_OUT_OF_MEMORY);
+		}
 	} else {
 		t = &c->default_tex[u];
 		if (c->bound[u] == t)

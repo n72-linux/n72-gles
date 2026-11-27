@@ -157,6 +157,7 @@ int gl_context_share(struct gl_context *c, struct gl_context *with)
 	c->sh = dst;
 	dst->refs++;
 	dst->members[dst->nmembers++] = c;
+	__atomic_store_n(&dst->shared, 1, __ATOMIC_RELEASE);
 	pthread_mutex_unlock(&dst->lock);
 	return 0;
 }
