@@ -135,7 +135,7 @@ the MBX hardware:
 | `./es1cube -N` | GL_NEAREST (word 2 bit 31 clear) | blocky checker edges |
 | `N72_GLES_TWIDDLE=0 ./es1cube` *(debug build)* | linear texture layout instead of default twiddled (Morton) layout | identical picture (slower texture fetches) |
 | `./es1cube -m` | mip chain (levels concatenated after level 0, twiddled), Word 1 max-level `[12:9]`, filter bits 30:29, `D_ADJUST` 9 (7 trilinear), 2 passes for `*_MIPMAP_LINEAR` (`N72_GLES_MIPMAP=0` disables in debug builds) | smoother checkerboard at a distance |
-| `./es1cube -w` / `-p` | lines / points (expanded to screen quads on CPU) | red/green edges / dots at corners |
+| `./es1cube -w` / `-p` | lines / points (native hardware lines and points on VGPLite; CPU quad expansion fallback for point sprites, point size arrays, or distance attenuation) | red/green edges / dots at corners |
 | `N72_GLES_HW_SCISSOR=1` *(debug build)* + glScissor app | hardware draw-mask objects instead of CPU clipping | covered by host test suite |
 | `N72_GLES_GUARD_PCT=0` *(debug build)* | no guard band: clip every triangle to viewport [25 %] | same picture |
 | `./es1cube -g 160x240` | window smaller than display | cube in top-left quarter |
@@ -227,8 +227,9 @@ Programs written for Mesa's KMS path work unchanged:
 - **EGL GBM platform**: client extensions `EGL_EXT_client_extensions
   EGL_EXT_platform_base EGL_KHR_platform_gbm EGL_MESA_platform_gbm`;
   `eglGetPlatformDisplay(EXT)(EGL_PLATFORM_GBM_KHR, gbm, …)` or
-  `eglGetDisplay(gbm)`. Four configs: XRGB8888 and ARGB8888 visuals
-  (`EGL_NATIVE_VISUAL_ID` = the fourcc), each with and without depth.
+  `eglGetDisplay(gbm)`. Twelve configs: XRGB8888 and ARGB8888 visuals
+  (`EGL_NATIVE_VISUAL_ID` = the fourcc), with/without 24-bit depth, and
+  0x/2x/4x supersampled MSAA.
   `eglCreate(Platform)WindowSurface` on a `gbm_surface` renders into its three
   bos; after `eglSwapBuffers` the program takes the frame with
   `gbm_surface_lock_front_buffer`, flips it itself and gives it back with
@@ -289,8 +290,11 @@ GLES 1.1 Common profile entry points, float and fixed-point variants:
   `glIsEnabled`, `glGetString` (`GL_VERSION` = "OpenGL ES-CM 1.1",
   extensions `GL_OES_read_format GL_OES_point_size_array
   GL_OES_framebuffer_object GL_OES_rgb8_rgba8 GL_OES_depth24
+  GL_OES_compressed_paletted_texture GL_OES_draw_texture
+  GL_OES_stencil_wrap GL_OES_stencil8
   GL_EXT_texture_format_BGRA8888 GL_EXT_discard_framebuffer
-  GL_EXT_unpack_subimage GL_IMG_texture_compression_pvrtc`), `glHint`.
+  GL_EXT_unpack_subimage GL_APPLE_framebuffer_multisample
+  GL_IMG_texture_compression_pvrtc`), `glHint`.
 - Matrix stacks (modelview 16, projection 2, texture 2 per unit), Ortho,
   Frustum, Translate/Rotate/Scale, Load/Mult, Push/Pop; the MVP and the
   normal matrix are cached between draws.
@@ -298,52 +302,56 @@ GLES 1.1 Common profile entry points, float and fixed-point variants:
   colours UNSIGNED_BYTE/FIXED/FLOAT, texcoords, `glPointSizePointerOES`),
   VBOs (`GL_ARRAY_BUFFER`, `GL_ELEMENT_ARRAY_BUFFER`), `glDrawArrays` and
   `glDrawElements` (UNSIGNED_BYTE/SHORT) for all seven primitive modes.
-- Per-vertex transform: VGPLite hardware T&L (`gl_vgp.c` + `be_mbx_tnl.c`) by
-  default for triangles, strips, and fans; CPU fallback (VFP floats) for
-  unsupported draws, clipping in clip space against the 6 frustum planes
-  (with a guard band when the viewport covers the target), the scissor box
-  (as clip planes) and `GL_CLIP_PLANE0`, perspective divide, viewport and
-  depth range, culling, flat shading (provoking vertex colour), and points/lines
-  as screen-space quads.
-- Lighting: up to 8 lights (directional on VGPLite; directional/point/spot on
-  CPU fallback), attenuation, ambient, diffuse, specular (non-local viewer),
-  emission, `GL_COLOR_MATERIAL`, `GL_NORMALIZE`, `GL_RESCALE_NORMAL`,
-  `GL_LIGHT_MODEL_AMBIENT`.
-- Fog (LINEAR/EXP/EXP2) per vertex: for untextured geometry it is folded into
-  the vertex colour (exact per vertex); for textured geometry a second,
-  blended pass with the fog colour is drawn, because the
-  TA passthrough vertex format has no fog slot (fog draws currently fall back
-  to the CPU front end instead of VGPLite).
+- Per-vertex transform via VGPLite by default (with automatic CPU fallback
+  on VFP floats), clipping in clip space against the 6 frustum planes (with
+  a guard band when the viewport covers the target), the scissor box and
+  `GL_CLIP_PLANE0`; perspective divide, viewport and depth range; culling
+  and flat shading; native hardware lines and points on VGP (screen-space
+  quads on CPU fallback).
+- Lighting: up to 8 lights, directional/point/spot, attenuation, ambient,
+  diffuse, specular (non-local viewer), emission, `GL_COLOR_MATERIAL`,
+  `GL_NORMALIZE`, `GL_RESCALE_NORMAL`, `GL_LIGHT_MODEL_AMBIENT`, and
+  `GL_LIGHT_MODEL_TWO_SIDE`.
+- Fog (`GL_LINEAR`/`GL_EXP`/`GL_EXP2`): hardware per-vertex fog via VGP
+  `OD1.w` and the ISP fog LUT on the default VGP path; on the CPU fallback
+  it is folded into vertex colour for untextured geometry or drawn in a
+  second blended pass for textured geometry.
 - Raster state: depth test/func/mask, clears (colour/depth, honouring the
   scissor and the masks; by full-screen or rectangle primitives), blending
   (all `glBlendFunc` factor pairs), alpha test, cull/front face, scissor,
   colour mask (all-or-nothing: partial channel masks are not available
   without a dummy texture pass), polygon offset units, `glLineWidth`,
   `glPointSize`, point parameters.
-- Textures: RGBA8888, RGB888 (stored as ARGB8888), RGB565, RGBA4444,
-  RGBA5551 (stored as ARGB4444 / ARGB1555), PVRTC 2bpp/4bpp RGB/RGBA
-  (`GL_IMG_texture_compression_pvrtc`), LUMINANCE, ALPHA, LUMINANCE_ALPHA;
-  `glTexSubImage2D`, `glCompressedTexImage2D`, `glCopyTex[Sub]Image2D`
-  (through a read-back), REPEAT / CLAMP_TO_EDGE, NEAREST / LINEAR,
-  GL_GENERATE_MIPMAP (levels built on the CPU), env modes
-  MODULATE/DECAL/BLEND/REPLACE/ADD via the combine-word table. Images below
-  8 px are replicated into an 8x8 storage (the hardware's size field starts
-  at 8) and the texture coordinates scaled accordingly. Texture memory is an
-  MBX buffer per texture (CACHED, cleaned before use).
+- Textures: two units (`GL_TEXTURE0`/`GL_TEXTURE1`), RGBA8888, RGB888
+  (stored as ARGB8888), RGB565, RGBA4444, RGBA5551 (stored as ARGB4444 /
+  ARGB1555), LUMINANCE, ALPHA, LUMINANCE_ALPHA, paletted formats
+  (`GL_OES_compressed_paletted_texture`), and PVRTC 2bpp/4bpp
+  (`GL_IMG_texture_compression_pvrtc`); `glTexSubImage2D`,
+  `glCopyTex[Sub]Image2D` (through a read-back), `glDrawTexOES`
+  (`GL_OES_draw_texture`), REPEAT / CLAMP_TO_EDGE, NEAREST / LINEAR,
+  hardware mipmaps (`GL_GENERATE_MIPMAP` built on CPU, 2-pass trilinear for
+  `*_MIPMAP_LINEAR`), env modes MODULATE/DECAL/BLEND/REPLACE/ADD plus full
+  `GL_COMBINE` / `DOT3_RGB` / `DOT3_RGBA` via `mbx_combine_word()`. Images
+  below 8 px are replicated into an 8x8 storage (the hardware's size field
+  starts at 8) and the texture coordinates scaled accordingly. Texture memory
+  is an MBX buffer per texture (CACHED, cleaned before use).
 - `glReadPixels` (RGBA/UNSIGNED_BYTE and the 16-bit formats; finishes the
   frame first), `glFlush`/`glFinish` (submit the scene so far; later draws
   continue in a new scene that loads the colour and depth buffers).
-- Batching: one TA scene per frame. The whole frame's words go into one
-  user buffer (grown as needed, 4 MiB cap) and one TA frame ioctl at
-  `eglSwapBuffers`. State blocks are emitted only when the ISP/TSP/texture
-  words change; triangles go into list blocks of 32 (`BLOCK_TRIS` in be_mbx.c).
-- EGL 1.4 subset: `eglGetDisplay(EGL_DEFAULT_DISPLAY)`, Initialize/Terminate,
-  two configs (XRGB8888 with a 24-bit depth buffer, id 1; without, id 2;
-  `eglChooseConfig` orders by `EGL_DEPTH_SIZE`), GLES 1 contexts,
-  window surfaces (page flips on three contiguous scan-out buffers with a
-  real-time flip thread, like n72-ui; `eglSwapInterval` 0/1), pbuffers,
-  `eglQuerySurface`, `eglGetError`, `eglGetProcAddress` (the platform and
-  framebuffer-object extension functions; NULL for other names),
+- Batching: one TA scene per frame (split at `262144` words). Words go into a
+  4-buffer CACHED CONTIG NO_GPU GEM ring (`MBX_TA_GEM_WORDS`). State blocks are
+  emitted only when ISP/TSP/texture words change; triangles go into strip/list
+  blocks (`BLOCK_TRIS` in `be_mbx.c`).
+- EGL 1.4 subset: `eglGetDisplay(EGL_DEFAULT_DISPLAY)` and GBM displays,
+  Initialize/Terminate, twelve configs (`XRGB8888`/`ARGB8888`, `EGL_ALPHA_SIZE`
+  0 or 8, 24-bit depth on/off, and 0x/2x/4x supersampled MSAA resolved
+  bilinearly via `GL_APPLE_framebuffer_multisample`), GLES 1 contexts,
+  multi-threaded contexts (`_Thread_local` current context, per-context TA
+  backend, share-group/submit mutexes with lock-free fast paths when unshared
+  or idle), window surfaces (`EGL_BUFFER_PRESERVED` / `EGL_SWAP_BEHAVIOR`,
+  triple-buffered KMS page flips on a real-time flip thread, `eglSwapInterval`
+  0/1), pbuffers, `eglQuerySurface`, `eglGetError`, `eglGetProcAddress`
+  (platform, FBO, MSAA, `glDrawTex*`, and stencil-wrap functions),
   `eglQueryString`, Wait*.
 
 ## What is not implemented, and why
@@ -370,21 +378,23 @@ GLES 1.1 Common profile entry points, float and fixed-point variants:
 `draw(prim, be_vertex[], n, size)`, `flush` / `finish` / `end`, plus texture
 storage (`tex_alloc` / `tex_free` / `tex_dirty` / `tex_index`: the backend
 chooses the layout, linear or twiddled, and the front end converts pixels
-into it). `be_vertex` is `x, y (down), z (0..1), ABGR colour, u, v` - exactly
-the TA passthrough vertex. `be_state` is hardware-neutral (flags, GL-ordered
-depth/alpha funcs, factor codes, texture object, env mode). The MBX backend
-turns it into ISP/TSP/texture words; the software backend interprets it.
+into it). `be_vertex` is `x, y (down), z (0..1), ABGR colour, u, v, u1, v1` -
+matching the TA passthrough vertex. `be_state` is hardware-neutral (flags,
+GL-ordered depth/alpha funcs, factor codes, two texture units, combine state).
+The MBX backend turns it into ISP/TSP/texture words; the software backend
+interprets it.
 
 ### Word encodings used by `be_mbx.c`
 
 Hardware TA stream words emitted by `be_mbx.c`:
 
 - State block `0x10000063` (ISP, TSP, format, 0) / `0x10000067` (+3 texture
-  words); scene preamble `0x10000010 0` + the PRN739 dummy triangle; scene end
-  `0xf0000000`.
+  words for unit 0) / `0x1000006f` (+6 texture words for units 0 and 1); scene
+  preamble `0x10000010 0` + the PRN739 dummy triangle; scene end `0xf0000000`.
 - ISP: `[31:29]` src factor, `[28:26]` dst factor (0 ZERO, 1 ONE, 2
   DST_COLOR/SRC_COLOR, 3 one-minus, 4 SRC_ALPHA, 5 1-SRC_ALPHA, 6 DST_ALPHA,
-  7 1-DST_ALPHA), bit 25 blend unit (`0x22000000` = ONE/ZERO + on), bit 22
+  7 1-DST_ALPHA), bit 25 blend unit (`0x22000000` = ONE/ZERO + on),
+  `[24:23]` hardware fog enable (`0x01800000`), bit 22
   Gouraud, 21 always, `[19:17]` texture passes, `[14:13]` object type (01
   translucent, 10 punch-through), `[11:9]` depth func (GL order), 8 no colour
   write, 7 no depth write, 5 SRC_ALPHA_SATURATE.
@@ -395,7 +405,8 @@ Hardware TA stream words emitted by `be_mbx.c`:
   max mip level (`levels - 1`), bit 0 odd 8-pixel stride unit; word 2: bit
   31 bilinear, 30 trilinear (2 passes), 29 mipmap, `[28:25]` `D_ADJUST` LOD
   bias (9 twiddled, 7 linear or trilinear), `[24:18]` linear stride / 16 px
-  (0 = twiddled), `[17:0]` address >> 7; word 3: combine table `[class][env]`.
+  (0 = twiddled), `[17:0]` address >> 7; word 3: `mbx_combine_word()` for
+  `combine_tab[unit][class][env]` and `GL_COMBINE` / `DOT3`.
 - Primitive headers: strip `0x48000000`, list `0x78020000`, line strip
   `0x68020000` + float half width, points `0xe8020000` + float half size, then
   the VGP enables word `0xb00e4000`; bits `[19:18]` cull, `[16:0]` polygon
