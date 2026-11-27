@@ -47,6 +47,8 @@ struct draw_env {
 	int const_col;				/* one colour for every vertex (no array, light or fog) */
 	uint32_t const_abgr;
 	int textured;
+	int tex1;
+	int two_side;
 	int fog_pass;				/* emit a second fogged pass */
 	int cull;				/* 0 none, else cull_face */
 	int front_ccw;
@@ -378,14 +380,6 @@ static inline void to_window(const struct gl_context *c, const struct xvert *v, 
 	o->v1 = v->v1;
 }
 
-static inline void to_window_back(const struct gl_context *c, const struct xvert *v, struct be_vertex *o,
-				  uint32_t flat_abgr, int flat)
-{
-	to_window(c, v, o, flat_abgr, flat);
-	if (!flat)
-		o->abgr = pack_abgr(v->br, v->bg, v->bb, v->ba);
-}
-
 static inline void fog_vertex(const struct gl_context *c, const struct be_vertex *w, float f,
 			      struct be_vertex *o)
 {
@@ -400,7 +394,8 @@ static inline float plane_dist(const struct plane *p, const struct xvert *v)
 	return p->a * v->x + p->b * v->y + p->c * v->z + p->d * v->w;
 }
 
-static void lerp_vert(struct xvert *o, const struct xvert *a, const struct xvert *b, float t)
+static void lerp_vert(struct xvert *o, const struct xvert *a, const struct xvert *b, float t,
+		      int two_side, int tex1)
 {
 	o->x = a->x + (b->x - a->x) * t;
 	o->y = a->y + (b->y - a->y) * t;
@@ -410,14 +405,18 @@ static void lerp_vert(struct xvert *o, const struct xvert *a, const struct xvert
 	o->g = a->g + (b->g - a->g) * t;
 	o->b = a->b + (b->b - a->b) * t;
 	o->a = a->a + (b->a - a->a) * t;
-	o->br = a->br + (b->br - a->br) * t;
-	o->bg = a->bg + (b->bg - a->bg) * t;
-	o->bb = a->bb + (b->bb - a->bb) * t;
-	o->ba = a->ba + (b->ba - a->ba) * t;
+	if (two_side) {
+		o->br = a->br + (b->br - a->br) * t;
+		o->bg = a->bg + (b->bg - a->bg) * t;
+		o->bb = a->bb + (b->bb - a->bb) * t;
+		o->ba = a->ba + (b->ba - a->ba) * t;
+	}
 	o->u = a->u + (b->u - a->u) * t;
 	o->v = a->v + (b->v - a->v) * t;
-	o->u1 = a->u1 + (b->u1 - a->u1) * t;
-	o->v1 = a->v1 + (b->v1 - a->v1) * t;
+	if (tex1) {
+		o->u1 = a->u1 + (b->u1 - a->u1) * t;
+		o->v1 = a->v1 + (b->v1 - a->v1) * t;
+	}
 	o->fog = a->fog + (b->fog - a->fog) * t;
 	o->oc = 0;
 }
@@ -444,11 +443,13 @@ static int clip_polygon(const struct draw_env *e, struct xvert *poly, int n, uin
 
 			if (d >= 0.f) {
 				if (dprev < 0.f && m < MAX_POLY)
-					lerp_vert(&tmp[m++], prev, cur, dprev / (dprev - d));
+					lerp_vert(&tmp[m++], prev, cur, dprev / (dprev - d),
+						  e->two_side, e->tex1);
 				if (m < MAX_POLY)
 					tmp[m++] = *cur;
 			} else if (dprev >= 0.f && m < MAX_POLY) {
-				lerp_vert(&tmp[m++], prev, cur, dprev / (dprev - d));
+				lerp_vert(&tmp[m++], prev, cur, dprev / (dprev - d),
+					  e->two_side, e->tex1);
 			}
 			prev = cur;
 			dprev = d;
@@ -488,8 +489,8 @@ static int clip_segment(const struct draw_env *e, struct xvert *a, struct xvert 
 	}
 	if (t0 > t1)
 		return 0;
-	lerp_vert(&na, a, b, t0);
-	lerp_vert(&nb, a, b, t1);
+	lerp_vert(&na, a, b, t0, e->two_side, e->tex1);
+	lerp_vert(&nb, a, b, t1, e->two_side, e->tex1);
 	*a = na;
 	*b = nb;
 	return 1;
@@ -548,7 +549,7 @@ static void process_tri(struct draw_env *e, const struct xvert *v0, const struct
 	struct gl_context *c = e->c;
 	uint32_t oc_and = v0->oc & v1->oc & v2->oc, oc_or = v0->oc | v1->oc | v2->oc;
 	int flat = e->flat || e->const_col;
-	int two_side = c->en_lighting && c->light_two_side;
+	int two_side = e->two_side;
 	uint32_t flat_abgr = e->const_col ? e->const_abgr : e->flat ? pack_abgr(v2->r, v2->g, v2->b, v2->a) : 0;
 	struct be_vertex w[MAX_POLY];
 	float fog[MAX_POLY];
@@ -568,9 +569,9 @@ static void process_tri(struct draw_env *e, const struct xvert *v0, const struct
 		if (two_side && !is_front_face(e, area)) {
 			uint32_t back_flat = e->flat ? pack_abgr(v2->br, v2->bg, v2->bb, v2->ba) : flat_abgr;
 
-			to_window_back(c, v0, &w[0], back_flat, flat);
-			to_window_back(c, v1, &w[1], back_flat, flat);
-			to_window_back(c, v2, &w[2], back_flat, flat);
+			w[0].abgr = flat ? back_flat : pack_abgr(v0->br, v0->bg, v0->bb, v0->ba);
+			w[1].abgr = flat ? back_flat : pack_abgr(v1->br, v1->bg, v1->bb, v1->ba);
+			w[2].abgr = flat ? back_flat : pack_abgr(v2->br, v2->bg, v2->bb, v2->ba);
 		}
 		fog[0] = v0->fog; fog[1] = v1->fog; fog[2] = v2->fog;
 		emit_tri(e, &w[0], &w[1], &w[2], fog);
@@ -604,7 +605,8 @@ static void process_tri(struct draw_env *e, const struct xvert *v0, const struct
 			uint32_t back_flat = e->flat ? pack_abgr(v2->br, v2->bg, v2->bb, v2->ba) : flat_abgr;
 
 			for (i = 0; i < n; i++)
-				to_window_back(c, &poly[i], &w[i], back_flat, flat);
+				w[i].abgr = flat ? back_flat :
+					    pack_abgr(poly[i].br, poly[i].bg, poly[i].bb, poly[i].ba);
 		}
 		for (i = 1; i + 1 < n; i++) {
 			float f3[3] = { fog[0], fog[i], fog[i + 1] };
@@ -1489,6 +1491,8 @@ static __attribute__((noinline)) void draw_cpu(struct gl_context *c, GLenum mode
 	if (e.const_col)
 		e.const_abgr = pack_abgr(c->color[0], c->color[1], c->color[2], c->color[3]);
 	e.textured = (c->bstate.flags & BE_TEXTURE) != 0;
+	e.tex1 = (c->bstate.flags & BE_TEXTURE1) != 0;
+	e.two_side = c->en_lighting && c->light_two_side;
 	e.fog_pass = c->en_fog && e.textured;
 	e.cull = c->en_cull ? (int)c->cull_face : 0;
 	/* the software cull test assumes the y-down flip; a y-up FBO target
