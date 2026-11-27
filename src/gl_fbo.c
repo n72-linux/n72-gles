@@ -902,3 +902,16 @@ GL_API void GL_APIENTRY glRenderbufferWindowBackedN72(GLuint name, GLboolean on)
 {
 	glRenderbufferWindowBackedRotatedN72(name, on ? 0 : -1);
 }
+
+GL_API GLint GL_APIENTRY glGetRenderbufferWindowBackedRotatedN72(GLuint name)
+{
+	struct gl_context *c = gl_cur;
+	struct gl_renderbuffer *r;
+
+	if (!c)
+		return -1;
+	r = rb_lookup(c, name);
+	if (!r || !r->win)
+		return -1;
+	return (GLint)r->win_rot;
+}

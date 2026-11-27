@@ -575,6 +575,7 @@ struct xvert {
 
 GL_API void GL_APIENTRY glRenderbufferWindowBackedN72(GLuint name, GLboolean on);
 GL_API void GL_APIENTRY glRenderbufferWindowBackedRotatedN72(GLuint name, GLint rotation);
+GL_API GLint GL_APIENTRY glGetRenderbufferWindowBackedRotatedN72(GLuint name);
 extern _Thread_local struct gl_context *gl_cur;	/* current context (for device tests and static links); internal code reads gl_cur_int */
 
 /*

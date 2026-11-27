@@ -186,17 +186,22 @@ static uint32_t tex_lru_next(struct gl_context *c)
 	return ++c->sh->lru_seq;
 }
 
-static int tex_is_bound_any(const struct gl_context *c, const struct gl_texture *t, const struct gl_texture *skip)
+static int tex_is_busy_locked(const struct gl_context *c, const struct gl_texture *t,
+			      const struct gl_texture *skip, int allow_open_frame, uint32_t cur_frame)
 {
 	int m, u;
 
 	if (t == skip)
+		return 1;
+	if (!allow_open_frame && cur_frame && t->used_frame == cur_frame)
 		return 1;
 	if (!c->sh)
 		return 0;
 	for (m = 0; m < c->sh->nmembers; m++) {
 		const struct gl_context *o = c->sh->members[m];
 
+		if (o != c && o->frame_open && o->be && t->used_frame == o->be->frame_id)
+			return 1;
 		for (u = 0; u < GLES_MAX_TEX_UNITS; u++)
 			if (o->bound[u] == t)
 				return 1;
@@ -204,10 +209,35 @@ static int tex_is_bound_any(const struct gl_context *c, const struct gl_texture 
 	return 0;
 }
 
+#ifdef N72_GLES_DEBUG
+static unsigned long tex_lru_evictions, tex_lru_restores, tex_lru_forced_finishes;
+static uint64_t tex_lru_evicted_bytes;
+static int tex_lru_stats = -1;
+
+static void tex_lru_stats_print(void)
+{
+	if (!tex_lru_evictions && !tex_lru_restores && !tex_lru_forced_finishes)
+		return;
+	fprintf(stderr, "n72-gles tex LRU: %lu evictions (%llu KiB), %lu restores, %lu forced finishes\n",
+		tex_lru_evictions, (unsigned long long)(tex_lru_evicted_bytes >> 10),
+		tex_lru_restores, tex_lru_forced_finishes);
+}
+
+static void tex_lru_stats_init(void)
+{
+	if (tex_lru_stats < 0) {
+		tex_lru_stats = getenv("N72_GLES_VGP_STATS") != NULL;
+		if (tex_lru_stats)
+			atexit(tex_lru_stats_print);
+	}
+}
+#endif
+
 /*
  * Evict the least-recently-used resident non-RT texture into host RAM
  * (cpu_backup) so its GPU MMU pages are freed cleanly. Never evicts a bound
- * texture or one used in the still-open frame unless allow_open_frame is set.
+ * texture, one used in another context's open frame, or one used in this
+ * context's still-open frame unless allow_open_frame is set.
  */
 static int tex_evict_one(struct gl_context *c, const struct gl_texture *skip, int allow_open_frame,
 			 uint32_t *freed_out)
@@ -215,10 +245,11 @@ static int tex_evict_one(struct gl_context *c, const struct gl_texture *skip, in
 	struct gl_texture *best = NULL;
 	void *bak;
 	int i, shared;
-	uint32_t cur_frame = (c->frame_open && c->be) ? c->be->frame_id : 0;
+	uint32_t cur_frame;
 
 	if (!c || !c->sh || !c->be)
 		return -1;
+	cur_frame = (c->frame_open && c->be) ? c->be->frame_id : 0;
 	shared = __atomic_load_n(&c->sh->shared, __ATOMIC_ACQUIRE) != 0;
 	if (shared)
 		pthread_mutex_lock(&c->sh->lock);
@@ -228,21 +259,23 @@ static int tex_evict_one(struct gl_context *c, const struct gl_texture *skip, in
 		for (t = c->sh->tex_hash[i]; t; t = t->next) {
 			if (!t->store || t->evicted || t->rt || !t->store_size)
 				continue;
-			if (!allow_open_frame && cur_frame && t->used_frame == cur_frame)
-				continue;
-			if (tex_is_bound_any(c, t, skip))
+			if (tex_is_busy_locked(c, t, skip, allow_open_frame, cur_frame))
 				continue;
 			if (!best || t->lru_seq < best->lru_seq)
 				best = t;
 		}
 	}
-	if (shared)
-		pthread_mutex_unlock(&c->sh->lock);
-	if (!best)
+	if (!best) {
+		if (shared)
+			pthread_mutex_unlock(&c->sh->lock);
 		return -1;
+	}
 	bak = malloc(best->store_size);
-	if (!bak)
+	if (!bak) {
+		if (shared)
+			pthread_mutex_unlock(&c->sh->lock);
 		return -1;
+	}
 	tex_sync(c, best);
 	memcpy(bak, best->store, best->store_size);
 	c->be->ops->tex_free(c->be, best);
@@ -253,14 +286,21 @@ static int tex_evict_one(struct gl_context *c, const struct gl_texture *skip, in
 	best->evicted = 1;
 	best->dirty = 1;
 	best->gen++;
+#ifdef N72_GLES_DEBUG
+	tex_lru_stats_init();
+	tex_lru_evictions++;
+	tex_lru_evicted_bytes += best->store_size;
+#endif
 	if (freed_out)
 		*freed_out = best->store_size;
+	if (shared)
+		pthread_mutex_unlock(&c->sh->lock);
 	return 0;
 }
 
 static int tex_alloc_evict(struct gl_context *c, struct gl_texture *t)
 {
-	int pass, flushed = 0;
+	int pass, flushed = 0, hp;
 
 	if (!c || !c->be)
 		return -1;
@@ -273,13 +313,27 @@ static int tex_alloc_evict(struct gl_context *c, struct gl_texture *t)
 			if (!flushed && c->frame_open) {
 				gl_draw_flush_out(c);
 				c->be->ops->finish(c->be);
+#ifdef N72_GLES_DEBUG
+				tex_lru_stats_init();
+				tex_lru_forced_finishes++;
+#endif
 				flushed = 1;
 				continue;
 			}
 			return -1;
 		}
 		if (c->be->ops->tex_alloc(c->be, t) == 0) {
+			uint64_t headroom = 0;
+
 			t->lru_seq = tex_lru_next(c);
+			/* Opportunistically free a small hysteresis buffer to avoid thrashing. */
+			for (hp = 0; hp < 4 && headroom < 256u * 1024u; hp++) {
+				uint32_t freed = 0;
+
+				if (tex_evict_one(c, t, 0, &freed))
+					break;
+				headroom += freed;
+			}
 			return 0;
 		}
 	}
@@ -305,7 +359,12 @@ static int tex_ensure_resident(struct gl_context *c, struct gl_texture *t)
 	t->evicted = 0;
 	t->dirty = 1;
 	t->gen++;
+	tex_check_complete(t);
 	c->state_dirty |= 2;
+#ifdef N72_GLES_DEBUG
+	tex_lru_stats_init();
+	tex_lru_restores++;
+#endif
 	return 0;
 }
 
@@ -1555,18 +1614,43 @@ static int read_target(struct gl_context *c, int x, int y, int w, int h, uint32_
 			int ly = y + j;
 
 			for (i = 0; i < w; i++) {
-				int lx = x + i, px, py;
-				uint32_t v;
+				int lx = x + i, kx, ky;
 
 				if (lx < 0 || lx >= lw || ly < 0 || ly >= lh) {
 					out[(size_t)j * w + i] = 0;
 					continue;
 				}
-				if (t->rot == 1) { px = ly; py = lx; }
-				else if (t->rot == 2) { px = tw - 1 - lx; py = ly; }
-				else { px = tw - 1 - ly; py = th - 1 - lx; }
-				v = ((const uint32_t *)((const uint8_t *)t->cpu + (size_t)py * t->stride))[px];
-				out[(size_t)j * w + i] = (v & 0xff00ff00u) | (v & 0xff) << 16 | (v >> 16 & 0xff);
+				if (sx == 1 && sy == 1) {
+					int px, py;
+					uint32_t v;
+
+					if (t->rot == 1) { px = ly; py = lx; }
+					else if (t->rot == 2) { px = tw - 1 - lx; py = ly; }
+					else { px = tw - 1 - ly; py = th - 1 - lx; }
+					v = ((const uint32_t *)((const uint8_t *)t->cpu + (size_t)py * t->stride))[px];
+					out[(size_t)j * w + i] = (v & 0xff00ff00u) | (v & 0xff) << 16 | (v >> 16 & 0xff);
+				} else {
+					uint32_t sr = 0, sg = 0, sb = 0, sa = 0, n = 0;
+
+					for (ky = 0; ky < sy; ky++) {
+						int lys = ly * sy + ky;
+
+						for (kx = 0; kx < sx; kx++) {
+							int lxs = lx * sx + kx, px, py;
+							uint32_t v;
+
+							if (t->rot == 1) { px = lys; py = lxs; }
+							else if (t->rot == 2) { px = tw - 1 - lxs; py = lys; }
+							else { px = tw - 1 - lys; py = th - 1 - lxs; }
+							v = ((const uint32_t *)((const uint8_t *)t->cpu + (size_t)py * t->stride))[px];
+							sb += v & 0xffu; sg += (v >> 8) & 0xffu;
+							sr += (v >> 16) & 0xffu; sa += (v >> 24) & 0xffu;
+							n++;
+						}
+					}
+					out[(size_t)j * w + i] = ((sa / n) << 24) | ((sb / n) << 16) |
+								 ((sg / n) << 8) | (sr / n);
+				}
 			}
 		}
 		return 0;

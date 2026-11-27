@@ -4563,8 +4563,12 @@ static void test_rotated_window_backed(void)
 
 	glRenderbufferWindowBackedRotatedN72(rb, 0);
 	CHECK(glGetError() == GL_INVALID_OPERATION, "rot 0 rejected when win size != rb size");
+	CHECK(glGetRenderbufferWindowBackedRotatedN72(rb) == -1 && glGetError() == GL_NO_ERROR,
+	      "get window-backed rotation returns -1 before enable without setting GL error");
 	glRenderbufferWindowBackedRotatedN72(rb, 1);	/* 90 CW: win 48x64 matches rb 64x48 */
 	CHECK(glGetError() == GL_NO_ERROR, "rotated 90 CW enabled");
+	CHECK(glGetRenderbufferWindowBackedRotatedN72(rb) == 1 && glGetError() == GL_NO_ERROR,
+	      "get window-backed rotation returns 1 when enabled");
 	CHECK(glCheckFramebufferStatusOES(GL_FRAMEBUFFER_OES) == GL_FRAMEBUFFER_COMPLETE_OES, "rotated FBO complete");
 
 	/* Logical viewport 64x48: draw logical top-left quadrant red via ortho */
@@ -4605,6 +4609,9 @@ static void test_rotated_window_backed(void)
 	CHECK(rw == lw && rh == lh, "renderbuffer reports logical dims (%d %d)", rw, rh);
 
 	glRenderbufferWindowBackedRotatedN72(rb, -1);
+	CHECK(glGetRenderbufferWindowBackedRotatedN72(rb) == -1 &&
+	      glGetRenderbufferWindowBackedRotatedN72(9999) == -1 && glGetError() == GL_NO_ERROR,
+	      "get window-backed rotation returns -1 after disable and for unknown rb");
 	glDeleteTextures(1, &tex);
 	glDeleteFramebuffersOES(1, &fb);
 	glDeleteRenderbuffersOES(1, &rb);
