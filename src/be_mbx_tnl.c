@@ -2,6 +2,7 @@
 /*
  * n72-gles: MBX Lite backend, hardware transform & lighting (draw_tl; see be_mbx.c).
  */
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1351,6 +1352,380 @@ static __attribute__((noinline)) uint32_t *tl_emit_quads_win(uint32_t *w, const 
 	return w;
 }
 
+/* Fast vertex emitters for aligned indexed/sequential draws & stitched GL_TRIANGLE_STRIPs. */
+struct tl_interleave {
+	const uint8_t *base;
+	uint32_t stride;
+	ptrdiff_t d1, d2, d3;
+};
+
+static inline __attribute__((always_inline)) uint32_t *tl_vtx_contig3(uint32_t *w, const struct tl_interleave *iv, uint32_t e)
+{
+	const tl_u32 *p = (const tl_u32 *)(iv->base + e * iv->stride);
+	w[0] = 0; w[1] = p[0]; w[2] = p[1]; w[3] = p[2];
+	return w + 4;
+}
+
+static inline __attribute__((always_inline)) uint32_t *tl_vtx_contig4(uint32_t *w, const struct tl_interleave *iv, uint32_t e)
+{
+	const tl_u32 *p = (const tl_u32 *)(iv->base + e * iv->stride);
+	w[0] = 0; w[1] = p[0]; w[2] = p[1]; w[3] = p[2]; w[4] = p[3];
+	return w + 5;
+}
+
+static inline __attribute__((always_inline)) uint32_t *tl_vtx_contig5(uint32_t *w, const struct tl_interleave *iv, uint32_t e)
+{
+	const tl_u32 *p = (const tl_u32 *)(iv->base + e * iv->stride);
+	w[0] = 0; w[1] = p[0]; w[2] = p[1]; w[3] = p[2]; w[4] = p[3]; w[5] = p[4];
+	return w + 6;
+}
+
+static inline __attribute__((always_inline)) uint32_t *tl_vtx_contig6(uint32_t *w, const struct tl_interleave *iv, uint32_t e)
+{
+	const tl_u32 *p = (const tl_u32 *)(iv->base + e * iv->stride);
+	w[0] = 0; w[1] = p[0]; w[2] = p[1]; w[3] = p[2]; w[4] = p[3]; w[5] = p[4]; w[6] = p[5];
+	return w + 7;
+}
+
+static inline __attribute__((always_inline)) uint32_t *tl_vtx_contig7(uint32_t *w, const struct tl_interleave *iv, uint32_t e)
+{
+	const tl_u32 *p = (const tl_u32 *)(iv->base + e * iv->stride);
+	w[0] = 0; w[1] = p[0]; w[2] = p[1]; w[3] = p[2]; w[4] = p[3]; w[5] = p[4]; w[6] = p[5]; w[7] = p[6];
+	return w + 8;
+}
+
+static inline __attribute__((always_inline)) uint32_t *tl_vtx_contig8(uint32_t *w, const struct tl_interleave *iv, uint32_t e)
+{
+	const tl_u32 *p = (const tl_u32 *)(iv->base + e * iv->stride);
+	w[0] = 0; w[1] = p[0]; w[2] = p[1]; w[3] = p[2]; w[4] = p[3];
+	w[5] = p[4]; w[6] = p[5]; w[7] = p[6]; w[8] = p[7];
+	return w + 9;
+}
+
+static inline __attribute__((always_inline)) uint32_t *tl_vtx_contig9(uint32_t *w, const struct tl_interleave *iv, uint32_t e)
+{
+	const tl_u32 *p = (const tl_u32 *)(iv->base + e * iv->stride);
+	w[0] = 0; w[1] = p[0]; w[2] = p[1]; w[3] = p[2]; w[4] = p[3];
+	w[5] = p[4]; w[6] = p[5]; w[7] = p[6]; w[8] = p[7]; w[9] = p[8];
+	return w + 10;
+}
+
+static inline __attribute__((always_inline)) uint32_t *tl_vtx_contig10(uint32_t *w, const struct tl_interleave *iv, uint32_t e)
+{
+	const tl_u32 *p = (const tl_u32 *)(iv->base + e * iv->stride);
+	w[0] = 0; w[1] = p[0]; w[2] = p[1]; w[3] = p[2]; w[4] = p[3];
+	w[5] = p[4]; w[6] = p[5]; w[7] = p[6]; w[8] = p[7]; w[9] = p[8]; w[10] = p[9];
+	return w + 11;
+}
+
+static inline __attribute__((always_inline)) uint32_t *tl_vtx_iv3312(uint32_t *w, const struct tl_interleave *iv, uint32_t e)
+{
+	const uint8_t *v = iv->base + e * iv->stride;
+	const tl_u32 *a = (const tl_u32 *)v;
+	const tl_u32 *b = (const tl_u32 *)(v + iv->d1);
+	const tl_u32 *c = (const tl_u32 *)(v + iv->d2);
+	const tl_u32 *d = (const tl_u32 *)(v + iv->d3);
+	w[0] = 0;
+	w[1] = a[0]; w[2] = a[1]; w[3] = a[2];
+	w[4] = b[0]; w[5] = b[1]; w[6] = b[2];
+	w[7] = c[0];
+	w[8] = d[0]; w[9] = d[1];
+	return w + 10;
+}
+
+static inline __attribute__((always_inline)) uint32_t *tl_vtx_iv312(uint32_t *w, const struct tl_interleave *iv, uint32_t e)
+{
+	const uint8_t *v = iv->base + e * iv->stride;
+	const tl_u32 *a = (const tl_u32 *)v;
+	const tl_u32 *b = (const tl_u32 *)(v + iv->d1);
+	const tl_u32 *c = (const tl_u32 *)(v + iv->d2);
+	w[0] = 0;
+	w[1] = a[0]; w[2] = a[1]; w[3] = a[2];
+	w[4] = b[0];
+	w[5] = c[0]; w[6] = c[1];
+	return w + 7;
+}
+
+static inline __attribute__((always_inline)) uint32_t *tl_vtx_iv332(uint32_t *w, const struct tl_interleave *iv, uint32_t e)
+{
+	const uint8_t *v = iv->base + e * iv->stride;
+	const tl_u32 *a = (const tl_u32 *)v;
+	const tl_u32 *b = (const tl_u32 *)(v + iv->d1);
+	const tl_u32 *c = (const tl_u32 *)(v + iv->d2);
+	w[0] = 0;
+	w[1] = a[0]; w[2] = a[1]; w[3] = a[2];
+	w[4] = b[0]; w[5] = b[1]; w[6] = b[2];
+	w[7] = c[0]; w[8] = c[1];
+	return w + 9;
+}
+
+static inline __attribute__((always_inline)) uint32_t *tl_vtx_iv32(uint32_t *w, const struct tl_interleave *iv, uint32_t e)
+{
+	const uint8_t *v = iv->base + e * iv->stride;
+	const tl_u32 *a = (const tl_u32 *)v;
+	const tl_u32 *b = (const tl_u32 *)(v + iv->d1);
+	w[0] = 0;
+	w[1] = a[0]; w[2] = a[1]; w[3] = a[2];
+	w[4] = b[0]; w[5] = b[1];
+	return w + 6;
+}
+
+static inline __attribute__((always_inline)) uint32_t *tl_vtx_iv31(uint32_t *w, const struct tl_interleave *iv, uint32_t e)
+{
+	const uint8_t *v = iv->base + e * iv->stride;
+	const tl_u32 *a = (const tl_u32 *)v;
+	const tl_u32 *b = (const tl_u32 *)(v + iv->d1);
+	w[0] = 0;
+	w[1] = a[0]; w[2] = a[1]; w[3] = a[2];
+	w[4] = b[0];
+	return w + 5;
+}
+
+static inline __attribute__((always_inline)) uint32_t *tl_vtx_iv22(uint32_t *w, const struct tl_interleave *iv, uint32_t e)
+{
+	const uint8_t *v = iv->base + e * iv->stride;
+	const tl_u32 *a = (const tl_u32 *)v;
+	const tl_u32 *b = (const tl_u32 *)(v + iv->d1);
+	w[0] = 0;
+	w[1] = a[0]; w[2] = a[1];
+	w[3] = b[0]; w[4] = b[1];
+	return w + 5;
+}
+
+static inline __attribute__((always_inline)) uint32_t *tl_vtx_a3312(uint32_t *w, const struct tl_src *s, int ns, uint32_t e)
+{
+	const tl_u32 *a = (const tl_u32 *)(s[0].ptr + e * s[0].stride);
+	const tl_u32 *b = (const tl_u32 *)(s[1].ptr + e * s[1].stride);
+	const tl_u32 *c = (const tl_u32 *)(s[2].ptr + e * s[2].stride);
+	const tl_u32 *d = (const tl_u32 *)(s[3].ptr + e * s[3].stride);
+
+	(void)ns;
+	w[0] = 0;
+	w[1] = a[0]; w[2] = a[1]; w[3] = a[2];
+	w[4] = b[0]; w[5] = b[1]; w[6] = b[2];
+	w[7] = c[0];
+	w[8] = d[0]; w[9] = d[1];
+	return w + 10;
+}
+
+static inline __attribute__((always_inline)) uint32_t *tl_vtx_a312(uint32_t *w, const struct tl_src *s, int ns, uint32_t e)
+{
+	const tl_u32 *a = (const tl_u32 *)(s[0].ptr + e * s[0].stride);
+	const tl_u32 *b = (const tl_u32 *)(s[1].ptr + e * s[1].stride);
+	const tl_u32 *c = (const tl_u32 *)(s[2].ptr + e * s[2].stride);
+
+	(void)ns;
+	w[0] = 0;
+	w[1] = a[0]; w[2] = a[1]; w[3] = a[2];
+	w[4] = b[0];
+	w[5] = c[0]; w[6] = c[1];
+	return w + 7;
+}
+
+static inline __attribute__((always_inline)) uint32_t *tl_vtx_a22(uint32_t *w, const struct tl_src *s, int ns, uint32_t e)
+{
+	const tl_u32 *a = (const tl_u32 *)(s[0].ptr + e * s[0].stride);
+	const tl_u32 *b = (const tl_u32 *)(s[1].ptr + e * s[1].stride);
+
+	(void)ns;
+	w[0] = 0;
+	w[1] = a[0]; w[2] = a[1];
+	w[3] = b[0]; w[4] = b[1];
+	return w + 5;
+}
+
+static inline int tl_strip_degen(const uint16_t *idx, int k)
+{
+	uint32_t a = idx[k], b = idx[k + 1], c = idx[k + 2];
+
+	return a == b || b == c || a == c;
+}
+
+#define TL_EMIT_IDX16_FN(NAME, CTX_TYPE, EMIT_VTX) \
+static __attribute__((noinline)) uint32_t *NAME(uint32_t *w, const CTX_TYPE *ctx, int ns, \
+						const uint16_t *idx, int n, int strip_split) \
+{ \
+	int i, k, end_v; \
+	(void)ns; \
+	if (!strip_split || n < 6) { \
+		for (i = 0; i < n; i++) \
+			w = EMIT_VTX(w, ctx, ns, idx[i]); \
+		return w; \
+	} \
+	k = 0; \
+	while (k + 2 < n && tl_strip_degen(idx, k)) \
+		k++; \
+	if (k + 2 >= n) \
+		return w; \
+	if (k & 1) \
+		w = EMIT_VTX(w, ctx, ns, idx[k]); \
+	w = EMIT_VTX(w, ctx, ns, idx[k]); \
+	w = EMIT_VTX(w, ctx, ns, idx[k + 1]); \
+	w = EMIT_VTX(w, ctx, ns, idx[k + 2]); \
+	end_v = k + 2; \
+	k++; \
+	while (k + 2 < n) { \
+		if (tl_strip_degen(idx, k)) { \
+			k++; \
+			continue; \
+		} \
+		if (end_v == k + 1) { \
+			w = EMIT_VTX(w, ctx, ns, idx[k + 2]); \
+			end_v = k + 2; \
+		} else if (k - end_v >= 2 + (k & 1)) { \
+			*w++ = 2; \
+			if (k & 1) \
+				w = EMIT_VTX(w, ctx, ns, idx[k]); \
+			w = EMIT_VTX(w, ctx, ns, idx[k]); \
+			w = EMIT_VTX(w, ctx, ns, idx[k + 1]); \
+			w = EMIT_VTX(w, ctx, ns, idx[k + 2]); \
+			end_v = k + 2; \
+		} else { \
+			int j; \
+			for (j = end_v + 1; j <= k + 2; j++) \
+				w = EMIT_VTX(w, ctx, ns, idx[j]); \
+			end_v = k + 2; \
+		} \
+		k++; \
+	} \
+	return w; \
+}
+
+#define TL_IV_WRAP(NAME, FN) \
+static inline __attribute__((always_inline)) uint32_t *NAME(uint32_t *w, const struct tl_interleave *iv, int ns, uint32_t e) \
+{ (void)ns; return FN(w, iv, e); }
+
+TL_IV_WRAP(tl_w_c3, tl_vtx_contig3)
+TL_IV_WRAP(tl_w_c4, tl_vtx_contig4)
+TL_IV_WRAP(tl_w_c5, tl_vtx_contig5)
+TL_IV_WRAP(tl_w_c6, tl_vtx_contig6)
+TL_IV_WRAP(tl_w_c7, tl_vtx_contig7)
+TL_IV_WRAP(tl_w_c8, tl_vtx_contig8)
+TL_IV_WRAP(tl_w_c9, tl_vtx_contig9)
+TL_IV_WRAP(tl_w_c10, tl_vtx_contig10)
+TL_IV_WRAP(tl_w_iv3312, tl_vtx_iv3312)
+TL_IV_WRAP(tl_w_iv312, tl_vtx_iv312)
+TL_IV_WRAP(tl_w_iv332, tl_vtx_iv332)
+TL_IV_WRAP(tl_w_iv32, tl_vtx_iv32)
+TL_IV_WRAP(tl_w_iv31, tl_vtx_iv31)
+TL_IV_WRAP(tl_w_iv22, tl_vtx_iv22)
+
+TL_EMIT_IDX16_FN(tl_idx16_c3, struct tl_interleave, tl_w_c3)
+TL_EMIT_IDX16_FN(tl_idx16_c4, struct tl_interleave, tl_w_c4)
+TL_EMIT_IDX16_FN(tl_idx16_c5, struct tl_interleave, tl_w_c5)
+TL_EMIT_IDX16_FN(tl_idx16_c6, struct tl_interleave, tl_w_c6)
+TL_EMIT_IDX16_FN(tl_idx16_c7, struct tl_interleave, tl_w_c7)
+TL_EMIT_IDX16_FN(tl_idx16_c8, struct tl_interleave, tl_w_c8)
+TL_EMIT_IDX16_FN(tl_idx16_c9, struct tl_interleave, tl_w_c9)
+TL_EMIT_IDX16_FN(tl_idx16_c10, struct tl_interleave, tl_w_c10)
+TL_EMIT_IDX16_FN(tl_idx16_iv3312, struct tl_interleave, tl_w_iv3312)
+TL_EMIT_IDX16_FN(tl_idx16_iv312, struct tl_interleave, tl_w_iv312)
+TL_EMIT_IDX16_FN(tl_idx16_iv332, struct tl_interleave, tl_w_iv332)
+TL_EMIT_IDX16_FN(tl_idx16_iv32, struct tl_interleave, tl_w_iv32)
+TL_EMIT_IDX16_FN(tl_idx16_iv31, struct tl_interleave, tl_w_iv31)
+TL_EMIT_IDX16_FN(tl_idx16_iv22, struct tl_interleave, tl_w_iv22)
+
+TL_EMIT_IDX16_FN(tl_idx16_a3312, struct tl_src, tl_vtx_a3312)
+TL_EMIT_IDX16_FN(tl_idx16_a312, struct tl_src, tl_vtx_a312)
+TL_EMIT_IDX16_FN(tl_idx16_a332, struct tl_src, tl_vtx_a332)
+TL_EMIT_IDX16_FN(tl_idx16_a32, struct tl_src, tl_vtx_a32)
+TL_EMIT_IDX16_FN(tl_idx16_a31, struct tl_src, tl_vtx_a31)
+TL_EMIT_IDX16_FN(tl_idx16_a22, struct tl_src, tl_vtx_a22)
+TL_EMIT_IDX16_FN(tl_idx16_agen, struct tl_src, tl_vertex_a_call)
+
+static uint32_t *tl_emit_idx16_a(uint32_t *w, const struct tl_src *s, int ns, int vwords,
+				 const uint16_t *idx, int n, int strip_split)
+{
+	int j, same_stride = ns >= 2, contig;
+
+	for (j = 1; j < ns; j++) {
+		if (s[j].stride != s[0].stride) {
+			same_stride = 0;
+			break;
+		}
+	}
+	contig = same_stride;
+	for (j = 1; j < ns && contig; j++) {
+		if (s[j].ptr != s[j - 1].ptr + s[j - 1].words * 4u)
+			contig = 0;
+	}
+	if (contig && vwords >= 3 && vwords <= 10) {
+		struct tl_interleave iv = { s[0].ptr, s[0].stride, 0, 0, 0 };
+
+		switch (vwords) {
+		case 3: return tl_idx16_c3(w, &iv, ns, idx, n, strip_split);
+		case 4: return tl_idx16_c4(w, &iv, ns, idx, n, strip_split);
+		case 5: return tl_idx16_c5(w, &iv, ns, idx, n, strip_split);
+		case 6: return tl_idx16_c6(w, &iv, ns, idx, n, strip_split);
+		case 7: return tl_idx16_c7(w, &iv, ns, idx, n, strip_split);
+		case 8: return tl_idx16_c8(w, &iv, ns, idx, n, strip_split);
+		case 9: return tl_idx16_c9(w, &iv, ns, idx, n, strip_split);
+		case 10: return tl_idx16_c10(w, &iv, ns, idx, n, strip_split);
+		}
+	}
+	if (same_stride) {
+		struct tl_interleave iv = {
+			s[0].ptr, s[0].stride,
+			ns > 1 ? s[1].ptr - s[0].ptr : 0,
+			ns > 2 ? s[2].ptr - s[0].ptr : 0,
+			ns > 3 ? s[3].ptr - s[0].ptr : 0,
+		};
+
+		if (ns == 4 && s[0].words == 3 && s[1].words == 3 && s[2].words == 1 && s[3].words == 2)
+			return tl_idx16_iv3312(w, &iv, ns, idx, n, strip_split);
+		if (ns == 3 && s[0].words == 3 && s[1].words == 1 && s[2].words == 2)
+			return tl_idx16_iv312(w, &iv, ns, idx, n, strip_split);
+		if (ns == 3 && s[0].words == 3 && s[1].words == 3 && s[2].words == 2)
+			return tl_idx16_iv332(w, &iv, ns, idx, n, strip_split);
+		if (ns == 2 && s[0].words == 3) {
+			if (s[1].words == 2) return tl_idx16_iv32(w, &iv, ns, idx, n, strip_split);
+			if (s[1].words == 1) return tl_idx16_iv31(w, &iv, ns, idx, n, strip_split);
+		}
+		if (ns == 2 && s[0].words == 2 && s[1].words == 2)
+			return tl_idx16_iv22(w, &iv, ns, idx, n, strip_split);
+	}
+	if (ns == 4 && s[0].words == 3 && s[1].words == 3 && s[2].words == 1 && s[3].words == 2)
+		return tl_idx16_a3312(w, s, ns, idx, n, strip_split);
+	if (ns == 3 && s[0].words == 3 && s[1].words == 1 && s[2].words == 2)
+		return tl_idx16_a312(w, s, ns, idx, n, strip_split);
+	if (ns == 3 && s[0].words == 3 && s[1].words == 3 && s[2].words == 2)
+		return tl_idx16_a332(w, s, ns, idx, n, strip_split);
+	if (ns == 2 && s[0].words == 3) {
+		if (s[1].words == 2) return tl_idx16_a32(w, s, ns, idx, n, strip_split);
+		if (s[1].words == 1) return tl_idx16_a31(w, s, ns, idx, n, strip_split);
+	}
+	if (ns == 2 && s[0].words == 2 && s[1].words == 2)
+		return tl_idx16_a22(w, s, ns, idx, n, strip_split);
+	return tl_idx16_agen(w, s, ns, idx, n, strip_split);
+}
+
+static uint32_t *tl_emit_seq_a(uint32_t *w, const struct tl_src *s, int ns, int vwords, int first, int n)
+{
+	int i, j, contig = ns >= 2;
+
+	for (j = 1; j < ns && contig; j++) {
+		if (s[j].stride != s[0].stride || s[j].ptr != s[j - 1].ptr + s[j - 1].words * 4u)
+			contig = 0;
+	}
+	if (contig && vwords >= 3 && vwords <= 10) {
+		const uint8_t *p = s[0].ptr + (size_t)first * s[0].stride;
+		uint32_t st = s[0].stride;
+
+		for (i = 0; i < n; i++, p += st) {
+			const tl_u32 *q = (const tl_u32 *)p;
+
+			w[0] = 0;
+			for (j = 0; j < vwords; j++)
+				w[1 + j] = q[j];
+			w += 1 + vwords;
+		}
+		return w;
+	}
+	for (i = 0; i < n; i++)
+		w = tl_vertex_a(w, s, ns, (uint32_t)(first + i));
+	return w;
+}
+
 /* Single indexed 6-index quad (2 triangles): fast path for 2D sprite draws, matching TL_STRIPS bit-for-bit. */
 static uint32_t *tl_strip_quad16(uint32_t *w, const struct tl_src *src, int nattr, int aligned, const uint16_t *idx)
 {
@@ -1573,13 +1948,19 @@ int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 				w = aligned ? tl_vertex_a(w, src, nattr, e1) : tl_vertex_u_call(w, src, nattr, e1);
 			}
 		} else if (aligned && tl->idx16) {
-			for (i = 0; i < n; i++)
-				w = tl_vertex_a(w, src, nattr, tl->idx16[start + i]);
+			uint32_t *w0 = w;
+
+			w = tl_emit_idx16_a(w, src, nattr, vw - 1, tl->idx16 + start, n,
+					    tl->mode == GL_TRIANGLE_STRIP);
+			if (w == w0) {
+				/* all triangles degenerate: omit empty primitive block */
+				m->nwords -= 2;
+				continue;
+			}
 			if (tl->mode == GL_LINE_LOOP)
 				w = tl_vertex_a(w, src, nattr, tl->idx16[0]);
 		} else if (aligned && !tl->idx8) {
-			for (i = 0; i < n; i++)
-				w = tl_vertex_a(w, src, nattr, (uint32_t)(tl->first + start + i));
+			w = tl_emit_seq_a(w, src, nattr, vw - 1, tl->first + start, n);
 			if (tl->mode == GL_LINE_LOOP)
 				w = tl_vertex_a(w, src, nattr, (uint32_t)tl->first);
 		} else {

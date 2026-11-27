@@ -4619,6 +4619,106 @@ static void test_rotated_window_backed(void)
 	teardown();
 }
 
+static void test_stitched_strips(void)
+{
+	struct ta_scene s;
+	/* Interleaved structs for contiguous (pos+tex) and non-contiguous (pos+nrm+tex+col) */
+	struct { GLfloat p[3], t[2]; } v_pt[8] = {
+		{ { -0.8f, -0.4f, 0 }, { 0, 0 } }, { { -0.4f, -0.4f, 0 }, { 1, 0 } },
+		{ { -0.8f,  0.4f, 0 }, { 0, 1 } }, { { -0.4f,  0.4f, 0 }, { 1, 1 } },
+		{ {  0.4f, -0.4f, 0 }, { 0, 0 } }, { {  0.8f, -0.4f, 0 }, { 1, 0 } },
+		{ {  0.4f,  0.4f, 0 }, { 0, 1 } }, { {  0.8f,  0.4f, 0 }, { 1, 1 } },
+	};
+	struct { GLfloat p[3], n[3], t[2]; GLubyte c[4]; } v_pntc[6] = {
+		{ { -0.5f, -0.5f, 0 }, { 0, 0, 1 }, { 0, 0 }, { 255, 0, 0, 255 } },
+		{ {  0.0f, -0.5f, 0 }, { 0, 0, 1 }, { 1, 0 }, { 0, 255, 0, 255 } },
+		{ { -0.5f,  0.5f, 0 }, { 0, 0, 1 }, { 0, 1 }, { 0, 0, 255, 255 } },
+		{ {  0.5f, -0.5f, 0 }, { 0, 0, 1 }, { 0, 0 }, { 255, 255, 0, 255 } },
+		{ {  0.5f,  0.5f, 0 }, { 0, 0, 1 }, { 1, 1 }, { 0, 255, 255, 255 } },
+		{ {  0.0f,  0.5f, 0 }, { 0, 0, 1 }, { 1, 0 }, { 255, 0, 255, 255 } },
+	};
+	/* 1: even-length sub-strip + stitch (10 -> 8 verts) */
+	static const GLushort idx_even[] = { 0, 1, 2, 3,  3, 4,  4, 5, 6, 7 };
+	/* 2: odd-length sub-strip + stitch, next starts at k=5 (8 -> 7 verts) */
+	static const GLushort idx_odd[] = { 0, 1, 2,  2, 3,  3, 4, 5 };
+	/* 3: leading odd + trailing degenerates (8 -> 5 verts, preserves odd winding) */
+	static const GLushort idx_pad[] = { 0, 0, 1, 2, 3, 3, 4, 4 };
+	/* 4: all degenerate (6 -> 0 prims) */
+	static const GLushort idx_degen[] = { 0, 0, 1, 1, 2, 2 };
+	GLfloat light_col[4] = { 1, 1, 1, 1 };
+
+	printf("stitched GL_TRIANGLE_STRIP and interleaved vertex paths\n");
+	setenv("N72_HOST_MBX", "1", 1);
+	setenv("N72_GLES_VGP", "1", 1);
+	setup(1);
+	vgp_camera();
+	glEnable(GL_TEXTURE_2D);
+	glEnableClientState(GL_VERTEX_ARRAY);
+	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+	glVertexPointer(3, GL_FLOAT, sizeof(v_pt[0]), v_pt[0].p);
+	glTexCoordPointer(2, GL_FLOAT, sizeof(v_pt[0]), v_pt[0].t);
+
+	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+	host_ta_log_count = 0;
+	glDrawElements(GL_TRIANGLE_STRIP, 10, GL_UNSIGNED_SHORT, idx_even);
+	glFinish();
+	ta_walk(&s);
+	CHECK(!s.parse_error && s.vgp_prims == 1 && s.vgp_verts == 8 && s.bad == 0,
+	      "even stitch strip split (err %d prims %d verts %d)", s.parse_error, s.vgp_prims, s.vgp_verts);
+
+	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+	host_ta_log_count = 0;
+	glDrawElements(GL_TRIANGLE_STRIP, 8, GL_UNSIGNED_SHORT, idx_odd);
+	glFinish();
+	ta_walk(&s);
+	CHECK(!s.parse_error && s.vgp_prims == 1 && s.vgp_verts == 7 && s.bad == 0,
+	      "odd stitch strip split preserves winding (err %d prims %d verts %d)", s.parse_error, s.vgp_prims, s.vgp_verts);
+
+	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+	host_ta_log_count = 0;
+	glDrawElements(GL_TRIANGLE_STRIP, 8, GL_UNSIGNED_SHORT, idx_pad);
+	glFinish();
+	ta_walk(&s);
+	CHECK(!s.parse_error && s.vgp_prims == 1 && s.vgp_verts == 5 && s.bad == 0,
+	      "leading/trailing degenerate trimmed (err %d prims %d verts %d)", s.parse_error, s.vgp_prims, s.vgp_verts);
+
+	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+	host_ta_log_count = 0;
+	glDrawElements(GL_TRIANGLE_STRIP, 6, GL_UNSIGNED_SHORT, idx_degen);
+	glFinish();
+	ta_walk(&s);
+	CHECK(!s.parse_error && s.vgp_prims == 0 && s.bad == 0,
+	      "all-degenerate strip omitted cleanly (err %d prims %d)", s.parse_error, s.vgp_prims);
+
+	/* non-contiguous interleaved V3F+N3F+T2F+C4UB */
+	glEnable(GL_LIGHTING);
+	glEnable(GL_LIGHT0);
+	glLightfv(GL_LIGHT0, GL_DIFFUSE, light_col);
+	glEnable(GL_COLOR_MATERIAL);
+	glEnableClientState(GL_NORMAL_ARRAY);
+	glEnableClientState(GL_COLOR_ARRAY);
+	glVertexPointer(3, GL_FLOAT, sizeof(v_pntc[0]), v_pntc[0].p);
+	glNormalPointer(GL_FLOAT, sizeof(v_pntc[0]), v_pntc[0].n);
+	glTexCoordPointer(2, GL_FLOAT, sizeof(v_pntc[0]), v_pntc[0].t);
+	glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(v_pntc[0]), v_pntc[0].c);
+	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+	host_ta_log_count = 0;
+	glDrawElements(GL_TRIANGLE_STRIP, 6, GL_UNSIGNED_SHORT, idx_even);
+	glFinish();
+	ta_walk(&s);
+	CHECK(!s.parse_error && s.vgp_prims == 1 && s.vgp_verts == 4 && s.bad == 0,
+	      "non-contiguous V3F+N3F+T2F+C4UB strip valid (err %d prims %d verts %d)",
+	      s.parse_error, s.vgp_prims, s.vgp_verts);
+
+	glDisableClientState(GL_COLOR_ARRAY);
+	glDisableClientState(GL_NORMAL_ARRAY);
+	glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+	glDisableClientState(GL_VERTEX_ARRAY);
+	teardown();
+	unsetenv("N72_GLES_VGP");
+	unsetenv("N72_HOST_MBX");
+}
+
 int main(void)
 {
 	test_pixmap();
@@ -4688,6 +4788,7 @@ int main(void)
 		      "VGP native points header 0xe8020000 emitted (%#x)", vps.last_hdr);
 	}
 
+	test_stitched_strips();
 	test_stencil();
 	test_dst_alpha();
 	test_paletted();
