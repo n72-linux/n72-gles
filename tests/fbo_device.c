@@ -708,6 +708,121 @@ int main(void)
 				unsigned dp = pixel(8, 8);
 				check(abs((int)(dp & 0xff) - 128) <= 6, "HW GL_DST_ALPHA blend against 0.5 alpha", dp);
 			}
+
+			/* Hardware partial glColorMask (untextured, masked clear, alpha-tested, textured) */
+			{
+				GLuint cmt;
+				static unsigned char cpx[8 * 8 * 4];
+				unsigned p;
+				int k;
+
+				for (k = 0; k < 64; k++) {
+					cpx[k * 4 + 0] = 200; cpx[k * 4 + 1] = 210;
+					cpx[k * 4 + 2] = 220; cpx[k * 4 + 3] = 230;
+				}
+				glGenTextures(1, &cmt);
+				glBindTexture(GL_TEXTURE_2D, cmt);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+				glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, cpx);
+
+				glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+				glClearColor(10.f / 255.f, 20.f / 255.f, 30.f / 255.f, 40.f / 255.f);
+				glClear(GL_COLOR_BUFFER_BIT);
+				glColorMask(GL_TRUE, GL_FALSE, GL_TRUE, GL_FALSE);
+				glColor4f(200.f / 255.f, 210.f / 255.f, 220.f / 255.f, 230.f / 255.f);
+				quad(0, 0, 16, 16, 0);
+				p = pixel(8, 8);
+				check(abs((int)(p & 0xff) - 200) <= 2 && abs((int)(p >> 8 & 0xff) - 20) <= 2 &&
+				      abs((int)(p >> 16 & 0xff) - 220) <= 2 && abs((int)(p >> 24 & 0xff) - 40) <= 2,
+				      "HW partial glColorMask untextured preserves G/A", p);
+
+				glColorMask(GL_FALSE, GL_TRUE, GL_FALSE, GL_TRUE);
+				tex_quad(0, 0, 16, 16);
+				p = pixel(8, 8);
+				check(abs((int)(p & 0xff) - 200) <= 2 && abs((int)(p >> 8 & 0xff) - 210) <= 2 &&
+				      abs((int)(p >> 16 & 0xff) - 220) <= 2 && abs((int)(p >> 24 & 0xff) - 230) <= 2,
+				      "HW partial glColorMask textured preserves R/B", p);
+
+				glEnable(GL_ALPHA_TEST);
+				glAlphaFunc(GL_GREATER, 0.5f);
+				glColorMask(GL_TRUE, GL_FALSE, GL_FALSE, GL_FALSE);
+				glColor4f(50.f / 255.f, 60.f / 255.f, 70.f / 255.f, 240.f / 255.f);
+				quad(0, 0, 16, 16, 0);
+				p = pixel(8, 8);
+				check(abs((int)(p & 0xff) - 50) <= 2 && abs((int)(p >> 8 & 0xff) - 210) <= 2 &&
+				      abs((int)(p >> 16 & 0xff) - 220) <= 2 && abs((int)(p >> 24 & 0xff) - 230) <= 2,
+				      "HW partial glColorMask + alpha test preserves G/B/A", p);
+				glDisable(GL_ALPHA_TEST);
+
+				glColorMask(GL_FALSE, GL_FALSE, GL_TRUE, GL_FALSE);
+				glClearColor(1.f, 1.f, 99.f / 255.f, 1.f);
+				glClear(GL_COLOR_BUFFER_BIT);
+				p = pixel(8, 8);
+				check(abs((int)(p & 0xff) - 50) <= 2 && abs((int)(p >> 8 & 0xff) - 210) <= 2 &&
+				      abs((int)(p >> 16 & 0xff) - 99) <= 2 && abs((int)(p >> 24 & 0xff) - 230) <= 2,
+				      "HW masked glClear updates B only", p);
+
+				glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+				glColor4f(1, 1, 1, 1);
+				glDeleteTextures(1, &cmt);
+			}
+
+			/* Hardware glLogicOp: test all 16 opcodes + overriding GL_BLEND */
+			{
+				static const struct { GLenum op; const char *name; } ops[16] = {
+					{ GL_CLEAR, "CLEAR" }, { GL_AND, "AND" }, { GL_AND_REVERSE, "AND_REVERSE" }, { GL_COPY, "COPY" },
+					{ GL_AND_INVERTED, "AND_INVERTED" }, { GL_NOOP, "NOOP" }, { GL_XOR, "XOR" }, { GL_OR, "OR" },
+					{ GL_NOR, "NOR" }, { GL_EQUIV, "EQUIV" }, { GL_INVERT, "INVERT" }, { GL_OR_REVERSE, "OR_REVERSE" },
+					{ GL_COPY_INVERTED, "COPY_INVERTED" }, { GL_OR_INVERTED, "OR_INVERTED" }, { GL_NAND, "NAND" }, { GL_SET, "SET" },
+				};
+				unsigned dst = 0x55f055aau, src = 0xaa0f33ccu; /* ABGR: R=aa/cc G=55/33 B=f0/0f A=55/aa */
+				int oi, bad = 0;
+
+				glEnable(GL_COLOR_LOGIC_OP);
+				glEnable(GL_BLEND);
+				glBlendFunc(GL_ZERO, GL_ZERO);
+				for (oi = 0; oi < 16; oi++) {
+					unsigned exp = 0, got;
+
+					switch (oi) {
+					case 0:  exp = 0u; break;
+					case 1:  exp = src & dst; break;
+					case 2:  exp = src & ~dst; break;
+					case 3:  exp = src; break;
+					case 4:  exp = ~src & dst; break;
+					case 5:  exp = dst; break;
+					case 6:  exp = src ^ dst; break;
+					case 7:  exp = src | dst; break;
+					case 8:  exp = ~(src | dst); break;
+					case 9:  exp = ~(src ^ dst); break;
+					case 10: exp = ~dst; break;
+					case 11: exp = src | ~dst; break;
+					case 12: exp = ~src; break;
+					case 13: exp = ~src | dst; break;
+					case 14: exp = ~(src & dst); break;
+					case 15: exp = 0xffffffffu; break;
+					}
+					glClearColor((dst & 0xff) / 255.f, (dst >> 8 & 0xff) / 255.f,
+						     (dst >> 16 & 0xff) / 255.f, (dst >> 24 & 0xff) / 255.f);
+					glClear(GL_COLOR_BUFFER_BIT);
+					glLogicOp(ops[oi].op);
+					glColor4f((src & 0xff) / 255.f, (src >> 8 & 0xff) / 255.f,
+						  (src >> 16 & 0xff) / 255.f, (src >> 24 & 0xff) / 255.f);
+					quad(0, 0, 16, 16, 0);
+					got = pixel(8, 8);
+					/* Check RGB channels (24-bit); also log full word if mismatch */
+					if ((got & 0xffffffu) != (exp & 0xffffffu)) {
+						printf("  logicop %s: got=%08x exp=%08x\n", ops[oi].name, got, exp);
+						bad++;
+					}
+				}
+				glLogicOp(GL_COPY);
+				glDisable(GL_COLOR_LOGIC_OP);
+				glDisable(GL_BLEND);
+				glColor4f(1, 1, 1, 1);
+				check(bad == 0, "HW glLogicOp all 16 ops match bitwise RGB (bad count)", (unsigned)bad);
+			}
 			eglMakeCurrent(d, s, s, ctx);
 			eglDestroySurface(d, as);
 			eglDestroyContext(d, ac);
@@ -792,6 +907,19 @@ int main(void)
 		pthread_join(th[0], NULL);
 		pthread_join(th[1], NULL);
 		check(ma[0].ok && ma[1].ok, "multi-threaded contexts + eglReleaseThread", ((unsigned)ma[0].ok << 1) | (unsigned)ma[1].ok);
+	}
+
+	/* STENCIL_INDEX8_OES renderbuffer reports 0 stencil bits on MBX (unbacked) */
+	{
+		GLuint srb = 0;
+		GLint sbits = -1;
+
+		glGenRenderbuffersOES(1, &srb);
+		glBindRenderbufferOES(GL_RENDERBUFFER_OES, srb);
+		glRenderbufferStorageOES(GL_RENDERBUFFER_OES, GL_STENCIL_INDEX8_OES, 16, 16);
+		glGetRenderbufferParameterivOES(GL_RENDERBUFFER_OES, GL_RENDERBUFFER_STENCIL_SIZE_OES, &sbits);
+		glDeleteRenderbuffersOES(1, &srb);
+		check(sbits == 0, "MBX STENCIL_INDEX8_OES reports 0 stencil bits", (unsigned)sbits);
 	}
 
 	glDeleteFramebuffersOES(1, &fb);

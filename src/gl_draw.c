@@ -838,7 +838,7 @@ static void fog_pass_flush(struct draw_env *e)
 	if (!e->fog_n)
 		return;
 	gl_draw_flush_out(c);
-	s.flags &= ~(BE_TEXTURE | BE_TEXTURE1 | BE_ALPHA_TEST | BE_DEPTH_WRITE);
+	s.flags &= ~(BE_TEXTURE | BE_TEXTURE1 | BE_ALPHA_TEST | BE_DEPTH_WRITE | BE_LOGIC_OP);
 	s.flags |= BE_BLEND | BE_SMOOTH;
 	s.blend_src = 2 + (GL_SRC_ALPHA - 0x300);
 	s.blend_dst = 2 + (GL_ONE_MINUS_SRC_ALPHA - 0x300);

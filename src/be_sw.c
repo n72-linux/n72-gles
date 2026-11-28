@@ -312,6 +312,34 @@ static uint32_t blend(const struct be_state *s, uint32_t src, uint32_t dst)
 	return out;
 }
 
+static uint32_t sw_logic_op(uint8_t op, uint32_t src, uint32_t dst)
+{
+	switch (op & 15u) {
+	case 0:  return 0u;
+	case 1:  return src & dst;
+	case 2:  return src & ~dst;
+	case 3:  return src;
+	case 4:  return ~src & dst;
+	case 5:  return dst;
+	case 6:  return src ^ dst;
+	case 7:  return src | dst;
+	case 8:  return ~(src | dst);
+	case 9:  return ~(src ^ dst);
+	case 10: return ~dst;
+	case 11: return src | ~dst;
+	case 12: return ~src;
+	case 13: return ~src | dst;
+	case 14: return ~(src & dst);
+	default: return 0xffffffffu;
+	}
+}
+
+static uint32_t sw_argb_mask(uint8_t dis)
+{
+	return ~(((dis & 8u) ? 0xff000000u : 0u) | ((dis & 1u) ? 0x00ff0000u : 0u) |
+		 ((dis & 2u) ? 0x0000ff00u : 0u) | ((dis & 4u) ? 0x000000ffu : 0u));
+}
+
 static int depth_pass(int func, float z, float d)
 {
 	switch (func) {
@@ -412,13 +440,17 @@ static void shade_pixel(struct sw_backend *s, int x, int y, const struct frag_at
 		*dp = f->z;
 	if (!(st->flags & BE_COLOR_WRITE))
 		return;
-	if (st->flags & BE_BLEND) {
+	if (st->flags & (BE_LOGIC_OP | BE_BLEND)) {
 		uint32_t d = *px, dabgr = (d & 0xff00ff00u) | (d & 0xff) << 16 | (d >> 16 & 0xff);
 
-		col = blend(st, col, dabgr);
+		col = (st->flags & BE_LOGIC_OP) ? sw_logic_op(st->logic_op, col, dabgr) : blend(st, col, dabgr);
 	}
 	argb = (col & 0xff00ff00u) | (col & 0xff) << 16 | (col >> 16 & 0xff);
-	*px = argb;
+	{
+		uint32_t wmask = sw_argb_mask(st->color_disable);
+
+		*px = wmask == 0xffffffffu ? argb : ((*px & ~wmask) | (argb & wmask));
+	}
 }
 
 static inline float edge(float ax, float ay, float bx, float by, float px, float py)
@@ -519,9 +551,16 @@ static void sw_clear(struct backend *b, uint32_t mask, uint32_t abgr, float dept
 	for (j = 0; j < h; j++) {
 		if (mask & GL_COLOR_BUFFER_BIT) {
 			uint32_t *row = s->color + (size_t)(y + j) * s->stride + x;
+			uint32_t wmask = (mask & BE_CLEAR_MASKED) ? sw_argb_mask((uint8_t)(~b->clear_color_mask & 0xfu))
+								 : 0xffffffffu;
 
-			for (i = 0; i < w; i++)
-				row[i] = argb;
+			if (wmask == 0xffffffffu) {
+				for (i = 0; i < w; i++)
+					row[i] = argb;
+			} else if (wmask) {
+				for (i = 0; i < w; i++)
+					row[i] = (row[i] & ~wmask) | (argb & wmask);
+			}
 		}
 		if ((mask & GL_DEPTH_BUFFER_BIT) && s->depth) {
 			float *row = s->depth + (size_t)(y + j) * s->w + x;

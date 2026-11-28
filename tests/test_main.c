@@ -4807,6 +4807,182 @@ static void test_stitched_strips(void)
 	unsetenv("N72_HOST_MBX");
 }
 
+static void test_color_mask_and_logic_op(void)
+{
+	uint32_t p;
+
+	printf("partial glColorMask & glLogicOp (SW + MBX stream)\n");
+	setup(1);
+	glViewport(0, 0, W, H);
+	ortho_pixels();
+
+	/* Software partial glColorMask: untextured draw + masked clear + textured draw */
+	glClearColor(10.f / 255.f, 20.f / 255.f, 30.f / 255.f, 40.f / 255.f);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glColorMask(GL_TRUE, GL_FALSE, GL_TRUE, GL_FALSE);
+	glColor4f(200.f / 255.f, 210.f / 255.f, 220.f / 255.f, 230.f / 255.f);
+	draw_quad(0, 0, W, H, 0);
+	p = pixel(8, 8);
+	CHECK((p & 0xffu) == 200 && (p >> 8 & 0xffu) == 20 && (p >> 16 & 0xffu) == 220 && (p >> 24 & 0xffu) == 40,
+	      "SW partial glColorMask untextured preserves G/A (%08x)", p);
+
+	glColorMask(GL_FALSE, GL_TRUE, GL_FALSE, GL_TRUE);
+	glClearColor(110.f / 255.f, 120.f / 255.f, 130.f / 255.f, 140.f / 255.f);
+	glClear(GL_COLOR_BUFFER_BIT);
+	p = pixel(8, 8);
+	CHECK((p & 0xffu) == 200 && (p >> 8 & 0xffu) == 120 && (p >> 16 & 0xffu) == 220 && (p >> 24 & 0xffu) == 140,
+	      "SW masked glClear preserves R/B (%08x)", p);
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+
+	/* Software glLogicOp overrides GL_BLEND */
+	glClearColor(0xaa / 255.f, 0x55 / 255.f, 0xf0 / 255.f, 1.f);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glEnable(GL_BLEND);
+	glBlendFunc(GL_ZERO, GL_ZERO);
+	glEnable(GL_COLOR_LOGIC_OP);
+	glLogicOp(GL_XOR);
+	glColor4f(0xcc / 255.f, 0x33 / 255.f, 0x0f / 255.f, 0.f);
+	draw_quad(0, 0, W, H, 0);
+	p = pixel(8, 8);
+	CHECK((p & 0xffu) == (0xaa ^ 0xcc) && (p >> 8 & 0xffu) == (0x55 ^ 0x33) && (p >> 16 & 0xffu) == (0xf0 ^ 0x0f),
+	      "SW GL_XOR overrides GL_BLEND (%08x)", p);
+	glLogicOp(GL_INVERT);
+	draw_quad(0, 0, W, H, 0);
+	p = pixel(8, 8);
+	CHECK((p & 0xffu) == ((~(0xaa ^ 0xcc)) & 0xff) && (p >> 8 & 0xffu) == ((~(0x55 ^ 0x33)) & 0xff) &&
+	      (p >> 16 & 0xffu) == ((~(0xf0 ^ 0x0f)) & 0xff),
+	      "SW GL_INVERT (%08x)", p);
+	glDisable(GL_COLOR_LOGIC_OP);
+	glDisable(GL_BLEND);
+	glLogicOp(GL_COPY);
+	teardown();
+
+	/* MBX TA stream encodings */
+	{
+		GLuint t0, t1;
+		unsigned char px[8 * 8 * 4];
+		uint32_t i, isp_clr = 0, w0_clr = 0, w2_clr = 0;
+		uint32_t isp_u = 0, w0_u = 0, w2_u = 0;
+		uint32_t isp_at = 0, w0_at = 0;
+		uint32_t w0_t0 = 0, w0_t1 = 0, isp_xor = 0, isp_noop = 0, isp_copy = 0;
+
+		memset(px, 0xff, sizeof(px));
+		setenv("N72_HOST_MBX", "1", 1);
+		setup(1);
+		glViewport(0, 0, W, H);
+		ortho_pixels();
+
+		/* masked glClear */
+		host_ta_log_count = 0;
+		glColorMask(GL_TRUE, GL_FALSE, GL_FALSE, GL_FALSE);
+		glClearColor(0.2f, 0.4f, 0.6f, 0.8f);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glFinish();
+		for (i = 0; i + 6 < host_ta_log_count; i++) {
+			if (host_ta_log[i] == 0x10000067u) {
+				isp_clr = host_ta_log[i + 1];
+				w0_clr = host_ta_log[i + 3];
+				w2_clr = host_ta_log[i + 5];
+				break;
+			}
+		}
+		CHECK(isp_clr == 0x22224e80u && w0_clr == (0xa0015600u | 0x160u) && w2_clr == 0x86086610u,
+		      "MBX masked glClear punch-through dummy tex (isp=%08x w0=%08x w2=%08x)", isp_clr, w0_clr, w2_clr);
+
+		/* untextured partial glColorMask (R+B on, G+A off -> mask bits 0x140) */
+		glColorMask(GL_TRUE, GL_FALSE, GL_TRUE, GL_FALSE);
+		host_ta_log_count = 0;
+		glColor4f(1, 0, 1, 1);
+		draw_quad(0, 0, W, H, 0);
+		glFinish();
+		for (i = 0; i + 6 < host_ta_log_count; i++) {
+			if (host_ta_log[i] == 0x10000067u) {
+				isp_u = host_ta_log[i + 1];
+				w0_u = host_ta_log[i + 3];
+				w2_u = host_ta_log[i + 5];
+				break;
+			}
+		}
+		CHECK((isp_u & 0x6000u) == 0x2000u && w0_u == (0xa0015600u | 0x140u) && w2_u == 0x86086610u,
+		      "MBX untextured partial glColorMask translucent dummy tex (isp=%08x w0=%08x)", isp_u, w0_u);
+
+		/* untextured partial glColorMask + alpha test stays punch-through 0x4000 */
+		glEnable(GL_ALPHA_TEST);
+		glAlphaFunc(GL_GREATER, 0.5f);
+		host_ta_log_count = 0;
+		draw_quad(0, 0, W, H, 0);
+		glFinish();
+		for (i = 0; i + 6 < host_ta_log_count; i++) {
+			if (host_ta_log[i] == 0x10000067u) {
+				isp_at = host_ta_log[i + 1];
+				w0_at = host_ta_log[i + 3];
+				break;
+			}
+		}
+		CHECK((isp_at & 0x6000u) == 0x4000u && w0_at == (0xa0015600u | 0x140u),
+		      "MBX alpha-tested partial glColorMask stays punch-through (isp=%08x w0=%08x)", isp_at, w0_at);
+		glDisable(GL_ALPHA_TEST);
+
+		/* 2-unit textured partial glColorMask puts bits [8:5] on both units */
+		glGenTextures(1, &t0);
+		glGenTextures(1, &t1);
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, t0);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+		glEnable(GL_TEXTURE_2D);
+		glActiveTexture(GL_TEXTURE1);
+		glBindTexture(GL_TEXTURE_2D, t1);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+		glEnable(GL_TEXTURE_2D);
+		host_ta_log_count = 0;
+		draw_quad(0, 0, W, H, 0);
+		glFinish();
+		for (i = 0; i + 9 < host_ta_log_count; i++) {
+			if ((host_ta_log[i] & ~0x180u) == 0x1000006fu) {
+				w0_t0 = host_ta_log[i + 3];
+				w0_t1 = host_ta_log[i + 6];
+				break;
+			}
+		}
+		CHECK((w0_t0 & 0x1e0u) == 0x140u && (w0_t1 & 0x1e0u) == 0x140u,
+		      "MBX 2-unit textured partial glColorMask sets [8:5] on both units (%08x %08x)", w0_t0, w0_t1);
+		glDisable(GL_TEXTURE_2D);
+		glActiveTexture(GL_TEXTURE0);
+		glDisable(GL_TEXTURE_2D);
+		glDeleteTextures(1, &t0);
+		glDeleteTextures(1, &t1);
+		glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+
+		/* glLogicOp encodings: XOR, NOOP, COPY */
+		glEnable(GL_COLOR_LOGIC_OP);
+		glLogicOp(GL_XOR);
+		host_ta_log_count = 0;
+		draw_quad(0, 0, W, H, 0);
+		glFinish();
+		for (i = 0; i + 4 < host_ta_log_count; i++)
+			if ((host_ta_log[i] & ~0x180u) == 0x10000063u) { isp_xor = host_ta_log[i + 1]; break; }
+		glLogicOp(GL_NOOP);
+		host_ta_log_count = 0;
+		draw_quad(0, 0, W, H, 0);
+		glFinish();
+		for (i = 0; i + 4 < host_ta_log_count; i++)
+			if ((host_ta_log[i] & ~0x180u) == 0x10000063u) { isp_noop = host_ta_log[i + 1]; break; }
+		glLogicOp(GL_COPY);
+		host_ta_log_count = 0;
+		draw_quad(0, 0, W, H, 0);
+		glFinish();
+		for (i = 0; i + 4 < host_ta_log_count; i++)
+			if ((host_ta_log[i] & ~0x180u) == 0x10000063u) { isp_copy = host_ta_log[i + 1]; break; }
+		CHECK((isp_xor & 0xfe006000u) == (0x40000000u | (6u << 26) | 0x2000u) &&
+		      (isp_noop & 0xfe006100u) == (0x40000000u | (5u << 26) | 0x100u) &&
+		      (isp_copy & 0xfe006000u) == (0x40000000u | (3u << 26)),
+		      "MBX glLogicOp ISP words valid (xor=%08x noop=%08x copy=%08x)", isp_xor, isp_noop, isp_copy);
+		glDisable(GL_COLOR_LOGIC_OP);
+		teardown();
+		unsetenv("N72_HOST_MBX");
+	}
+}
+
 int main(void)
 {
 	test_pixmap();
@@ -4887,6 +5063,7 @@ int main(void)
 	test_egl_preserved();
 	test_rotated_window_backed();
 	test_multithread();
+	test_color_mask_and_logic_op();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures != 0;
 }

@@ -317,11 +317,12 @@ GLES 1.1 Common profile entry points, float and fixed-point variants:
   it is folded into vertex colour for untextured geometry or drawn in a
   second blended pass for textured geometry.
 - Raster state: depth test/func/mask, clears (colour/depth, honouring the
-  scissor and the masks; by full-screen or rectangle primitives), blending
-  (all `glBlendFunc` factor pairs), alpha test, cull/front face, scissor,
-  colour mask (all-or-nothing: partial channel masks are not available
-  without a dummy texture pass), polygon offset units, `glLineWidth`,
-  `glPointSize`, point parameters.
+  scissor and per-channel colour masks; by full-screen or rectangle
+  primitives), blending (all `glBlendFunc` factor pairs), colour logic ops
+  (`glLogicOp` / `GL_COLOR_LOGIC_OP`, all 16 ops), alpha test, cull/front
+  face, scissor, per-channel colour mask (`Texture Word 1` `[8:5]`, using an
+  8x8 white dummy texture pass when untextured), polygon offset units,
+  `glLineWidth`, `glPointSize`, point parameters.
 - Textures: two units (`GL_TEXTURE0`/`GL_TEXTURE1`), RGBA8888, RGB888
   (stored as ARGB8888), RGB565, RGBA4444, RGBA5551 (stored as ARGB4444 /
   ARGB1555), LUMINANCE, ALPHA, LUMINANCE_ALPHA, paletted formats
@@ -363,10 +364,8 @@ GLES 1.1 Common profile entry points, float and fixed-point variants:
 - **Hardware stencil**: MBX Lite silicon omits the tile stencil buffer
   (confirmed by iOS 4.2.1 `MBXGLEngine` RE). All GLES 1.1 stencil state,
   queries, `GL_STENCIL_INDEX8_OES`, `GL_OES_stencil_wrap`, and rasterization
-  work on the host software backend (`be_sw`); `be_mbx` leaves stencil no-op.
-- **Logic ops**: accepted in GL state queries and ignored at rasterization.
-- **Partial colour masks**: only all-channels-off vs colour-write-on is
-  honoured natively (ISP bit 8); mixed channel masks are treated as colour-on.
+  work on the host software backend (`be_sw`); `be_mbx` leaves stencil no-op
+  and `GL_RENDERBUFFER_STENCIL_SIZE_OES` reports `0` when unbacked.
 - `CLAMP_TO_EDGE` on images smaller than 8 px clamps at the replicated
   storage's edge (coordinates beyond [0,1] show the replica).
 
@@ -393,7 +392,8 @@ Hardware TA stream words emitted by `be_mbx.c`:
   preamble `0x10000010 0` + the PRN739 dummy triangle; scene end `0xf0000000`.
 - ISP: `[31:29]` src factor, `[28:26]` dst factor (0 ZERO, 1 ONE, 2
   DST_COLOR/SRC_COLOR, 3 one-minus, 4 SRC_ALPHA, 5 1-SRC_ALPHA, 6 DST_ALPHA,
-  7 1-DST_ALPHA), bit 25 blend unit (`0x22000000` = ONE/ZERO + on),
+  7 1-DST_ALPHA), bit 25 blend unit (`0x22000000` = ONE/ZERO + on; clear with
+  bit 30 `0x40000000` + `[29:26]` opcode for hardware `GL_COLOR_LOGIC_OP`),
   `[24:23]` hardware fog enable (`0x01800000`), bit 22
   Gouraud, 21 always, `[19:17]` texture passes, `[14:13]` object type (01
   translucent, 10 punch-through), `[11:9]` depth func (GL order), 8 no colour
@@ -402,7 +402,8 @@ Hardware TA stream words emitted by `be_mbx.c`:
   (A6 R5 G5 B5); `0xe0000000` = ALWAYS.
 - Texture word 1: wrap `[31:30]` S / `[29:28]` T (10 clamp, 00 repeat),
   `[27:24]` log2 w - 3, `[23:20]` log2 h - 3, `[17:14]` format, `[12:9]`
-  max mip level (`levels - 1`), bit 0 odd 8-pixel stride unit; word 2: bit
+  max mip level (`levels - 1`), `[8:5]` per-channel write disable (`0x100` A,
+  `0x80` R, `0x40` G, `0x20` B), bit 0 odd 8-pixel stride unit; word 2: bit
   31 bilinear, 30 trilinear (2 passes), 29 mipmap, `[28:25]` `D_ADJUST` LOD
   bias (9 twiddled, 7 linear or trilinear), `[24:18]` linear stride / 16 px
   (0 = twiddled), `[17:0]` address >> 7; word 3: `mbx_combine_word()` for

@@ -1763,6 +1763,7 @@ int mbx_draw_tl(struct backend *b, const struct be_tl *tl)
 	if (!b->frame_open || !tl->pos.ptr)
 		return -1;
 	if (textured != ((m->cur_state.flags & BE_TEXTURE) != 0) ||
+	    (!textured && m->cur_ntex > 0) ||
 	    textured1 != ((m->cur_state.flags & BE_TEXTURE1) != 0) ||
 	    (lit && !tl->nrm.ptr) || (textured && !tl->tex.ptr) ||
 	    (textured1 && (!tl->tex1.ptr || !textured)))

@@ -65,6 +65,7 @@ enum be_prim {
 #define BE_TEXTURE1	(1u << 7)	/* second texture stage active (FMT_XYZCUV2) */
 #define BE_STENCIL	(1u << 8)	/* software backend only (MBX Lite has no HW stencil) */
 #define BE_POLY_OFFSET	(1u << 9)
+#define BE_LOGIC_OP	(1u << 10)	/* GL_COLOR_LOGIC_OP active (overrides BE_BLEND) */
 
 struct gl_texture;
 
@@ -89,6 +90,8 @@ struct be_state {
 	uint8_t alpha_ref;	/* 0..255 */
 	uint8_t tex_env;	/* 0 MODULATE 1 DECAL 2 BLEND 3 REPLACE 4 ADD 5 COMBINE */
 	uint8_t tex1_env;
+	uint8_t color_disable;	/* 4-bit write-disable mask: bit 0=R, 1=G, 2=B, 3=A (0 = all enabled) */
+	uint8_t logic_op;	/* 0..15 (GL_CLEAR..GL_SET - GL_CLEAR) when BE_LOGIC_OP */
 	int16_t poly_offset;	/* units, clamped */
 	uint32_t env_color;	/* stage 0 env colour, ABGR */
 	uint32_t env_color1;	/* stage 1 env colour, ABGR */
@@ -281,6 +284,7 @@ struct backend {
 	 * sends its state again only when this or its own state changed.
 	 */
 	uint32_t state_epoch;
+	uint8_t clear_color_mask;		/* 4-bit write mask for be_ops.clear with BE_CLEAR_MASKED */
 	uint8_t clear_stencil, clear_stencil_mask;	/* for be_ops.clear with GL_STENCIL_BUFFER_BIT */
 	/* statistics for demos */
 	uint32_t stat_tris, stat_words;

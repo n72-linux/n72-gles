@@ -385,7 +385,12 @@ void gl_update_bstate(struct gl_context *c)
 		ns.stencil_zfail = stencil_op_code(c->stencil_zfail);
 		ns.stencil_zpass = stencil_op_code(c->stencil_zpass);
 	}
-	if (c->en_blend && !(c->blend_src == GL_ONE && c->blend_dst == GL_ZERO)) {
+	if (c->en_logic_op) {
+		ns.flags |= BE_LOGIC_OP;
+		ns.logic_op = (uint8_t)(c->logic_op - GL_CLEAR);
+		ns.blend_src = 1;
+		ns.blend_dst = 0;
+	} else if (c->en_blend && !(c->blend_src == GL_ONE && c->blend_dst == GL_ZERO)) {
 		ns.flags |= BE_BLEND;
 		ns.blend_src = c->blend_src >= 0x300 ? c->blend_src - 0x300 + 2 : c->blend_src;
 		ns.blend_dst = c->blend_dst >= 0x300 ? c->blend_dst - 0x300 + 2 : c->blend_dst;
@@ -398,7 +403,9 @@ void gl_update_bstate(struct gl_context *c)
 		ns.alpha_func = c->alpha_func - GL_NEVER;
 		ns.alpha_ref = (uint8_t)clampf(c->alpha_ref * 255.f + 0.5f, 0.f, 255.f);
 	}
-	if (c->color_mask[0] || c->color_mask[1] || c->color_mask[2] || c->color_mask[3])
+	ns.color_disable = (uint8_t)((c->color_mask[0] ? 0u : 1u) | (c->color_mask[1] ? 0u : 2u) |
+				     (c->color_mask[2] ? 0u : 4u) | (c->color_mask[3] ? 0u : 8u));
+	if (ns.color_disable != 0xfu)
 		ns.flags |= BE_COLOR_WRITE;
 	if (c->shade_model == GL_SMOOTH)
 		ns.flags |= BE_SMOOTH;
@@ -661,7 +668,7 @@ static void set_enable(GLenum cap, GLboolean v)
 	if (*p != v) {
 		*p = v;
 		if (cap == GL_DEPTH_TEST || cap == GL_ALPHA_TEST || cap == GL_SCISSOR_TEST ||
-		    cap == GL_POLYGON_OFFSET_FILL || cap == GL_STENCIL_TEST)
+		    cap == GL_POLYGON_OFFSET_FILL || cap == GL_STENCIL_TEST || cap == GL_COLOR_LOGIC_OP)
 			c->state_dirty |= 2;
 	}
 }
@@ -767,6 +774,8 @@ GL_API void GL_APIENTRY glClear(GLbitfield mask)
 	if ((m & GL_COLOR_BUFFER_BIT) &&
 	    !(c->color_mask[0] && c->color_mask[1] && c->color_mask[2] && c->color_mask[3]))
 		m |= BE_CLEAR_MASKED;
+	c->be->clear_color_mask = (uint8_t)((c->color_mask[0] ? 1u : 0u) | (c->color_mask[1] ? 2u : 0u) |
+					    (c->color_mask[2] ? 4u : 0u) | (c->color_mask[3] ? 8u : 0u));
 	c->be->ops->clear(c->be, m, pack_abgr(c->clear_color[0], c->clear_color[1],
 					       c->clear_color[2], c->clear_color[3]),
 			  c->clear_depth, x, y, w, h);
@@ -885,7 +894,8 @@ GL_API void GL_APIENTRY glLogicOp(GLenum op)
 {
 	if (op < GL_CLEAR || op > GL_SET)
 		GL_ERR(GL_INVALID_ENUM);
-	gl_cur->logic_op = op;	/* accepted; not applied (no logic ops in this backend) */
+	gl_cur->logic_op = op;
+	gl_cur->state_dirty |= 2;
 }
 
 GL_API void GL_APIENTRY glHint(GLenum target, GLenum mode)

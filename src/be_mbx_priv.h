@@ -147,6 +147,7 @@ struct mbx_backend {
 	uint16_t tl_win0[TL_WIN];	/* scratch for a single-window non-indexed quad list */
 	int opt_tl_strips;
 	int opt_tl_quads, opt_tl_mesh;
+	struct mbx_buf dummy_tex;	/* 8x8 white L8 dummy texture for untextured partial glColorMask */
 	struct tl_mesh tl_meshes[TL_MESH_SLOTS];
 	uint32_t tl_mesh_clock, tl_mesh_draws, tl_mesh_builds, tl_mesh_off;
 	int sc_x, sc_y, sc_w, sc_h, sc_sent;

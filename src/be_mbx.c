@@ -732,16 +732,42 @@ static void tex_words(struct mbx_backend *m, const struct gl_texture *t, int uni
 static const uint8_t src_code[11] = { 0, 1, 0, 0, 4, 5, 6, 7, 2, 3, 0 };	/* be_state codes -> hardware */
 static const uint8_t dst_code[11] = { 0, 1, 2, 3, 4, 5, 6, 7, 0, 0, 0 };
 
+static uint32_t mbx_color_mask_bits(uint8_t dis)
+{
+	return ((dis & 8u) ? 0x100u : 0u) | ((dis & 1u) ? 0x80u : 0u) |
+	       ((dis & 2u) ? 0x40u : 0u) | ((dis & 4u) ? 0x20u : 0u);
+}
+
+static int mbx_ensure_dummy_tex(struct mbx_backend *m)
+{
+	if (m->dummy_tex.cpu)
+		return 0;
+	if (mbx_alloc(m->fd, 4096, 0, &m->dummy_tex))
+		return -1;
+	memset(m->dummy_tex.cpu, 0xff, 4096);
+	return 0;
+}
+
 static void build_words(struct mbx_backend *m, const struct be_state *s, uint32_t *isp, uint32_t *tsp,
 			uint32_t *tex /* [6] */, int *ntex, uint32_t *fmt, uint32_t *hdr)
 {
 	uint32_t w = 0x200000;
+	uint32_t cm_bits = mbx_color_mask_bits(s->color_disable);
+	int partial_cm = cm_bits != 0 && cm_bits != 0x1e0u;
 	int passes = 0, blend = (s->flags & BE_BLEND) != 0, use_env0 = 0, use_env1 = 0;
 
 	*ntex = 0;
 	if (s->flags & BE_SMOOTH)
 		w |= 0x400000;
-	if (blend) {
+	if (s->flags & BE_LOGIC_OP) {
+		uint32_t op = (uint32_t)(s->logic_op & 15u);
+
+		w |= 0x40000000u | (op << 26);
+		if (op == (uint32_t)(GL_NOOP - GL_CLEAR))
+			w |= 0x100u;
+		else if (op != (uint32_t)(GL_COPY - GL_CLEAR))
+			w |= 0x2000u;
+	} else if (blend) {
 		uint32_t sc = src_code[s->blend_src], dc = dst_code[s->blend_dst];
 
 		w |= 0x02000000 | sc << 29 | dc << 26;
@@ -762,11 +788,13 @@ static void build_words(struct mbx_backend *m, const struct be_state *s, uint32_
 		int p0 = 1, p1 = 0;
 
 		tex_words(m, s->tex, 0, s->tex_env, &s->combine[0], tex, &p0, &use_env0);
+		tex[0] |= cm_bits;
 		*ntex = 1;
 		passes = p0;
 		*fmt = FMT_XYZCUV;
 		if ((s->flags & BE_TEXTURE1) && s->tex1) {
 			tex_words(m, s->tex1, 1, s->tex1_env, &s->combine[1], tex + 3, &p1, &use_env1);
+			tex[3] |= cm_bits;
 			*ntex = 2;
 			passes += p1;
 			w |= 0x10000u;	/* dual-texture bit */
@@ -779,6 +807,13 @@ static void build_words(struct mbx_backend *m, const struct be_state *s, uint32_
 			*tsp |= (e >> 26) << 15 | ((e & 0xff) >> 3) << 10 | ((e >> 8 & 0xff) >> 3) << 5 |
 				((e >> 16 & 0xff) >> 3);
 		}
+	} else if (partial_cm && mbx_ensure_dummy_tex(m) == 0) {
+		tex[0] = 0xa0015600u | cm_bits;
+		tex[1] = 0xae000000u | (m->dummy_tex.gpu >> 7);
+		tex[2] = 0x86086610u;
+		*ntex = 1;
+		w |= 1u << 17;
+		*fmt = FMT_XYZCUV;
 	} else {
 		*fmt = FMT_XYZC;
 	}
@@ -787,6 +822,8 @@ static void build_words(struct mbx_backend *m, const struct be_state *s, uint32_
 		w |= 0x80;
 	if (!(s->flags & BE_COLOR_WRITE))
 		w |= 0x100;
+	if (partial_cm && !(w & 0x6000u) && (w & 0x180u) != 0x180u)
+		w |= 0x2000u;
 	*isp = w;
 
 	*hdr = HDR_LIST;
@@ -1016,8 +1053,8 @@ static void mbx_draw_quad(struct backend *b, const struct be_vertex q[4], int ex
 	}
 	if (!m->have_state || m->cur_isp != m->last_isp || m->cur_tsp != m->last_tsp || fmt != m->last_fmt ||
 	    m->cur_ntex != m->last_ntex ||
-	    (textured && (m->cur_tex[0] != m->last_tex[0] || tex1 != m->last_tex[1] ||
-			  m->cur_tex[2] != m->last_tex[2])) ||
+	    (m->cur_ntex >= 1 && (m->cur_tex[0] != m->last_tex[0] || tex1 != m->last_tex[1] ||
+				  m->cur_tex[2] != m->last_tex[2])) ||
 	    (m->cur_ntex >= 2 && (m->cur_tex[3] != m->last_tex[3] || m->cur_tex[4] != m->last_tex[4] ||
 				  m->cur_tex[5] != m->last_tex[5]))) {
 		uint32_t tex[6] = { m->cur_tex[0], tex1, m->cur_tex[2], m->cur_tex[3], m->cur_tex[4], m->cur_tex[5] };
@@ -1067,6 +1104,9 @@ static void mbx_clear(struct backend *b, uint32_t mask, uint32_t abgr, float dep
 	int full = x <= 0 && y <= 0 && x + w >= (int)t->width && y + h >= (int)t->height;
 	float z = (mask & GL_DEPTH_BUFFER_BIT) ? depth : 0.5f;
 
+	int partial_cm = (mask & GL_COLOR_BUFFER_BIT) && (mask & BE_CLEAR_MASKED) &&
+			 b->clear_color_mask != 0 && b->clear_color_mask != 0xfu;
+
 	if (!b->frame_open)
 		return;
 	/*
@@ -1114,25 +1154,48 @@ static void mbx_clear(struct backend *b, uint32_t mask, uint32_t abgr, float dep
 	}
 	m->drew = 1;
 	mbx_end_block(m);
-	mbx_reserve(m, 48);
+	mbx_reserve(m, 64);
 	/* the clear must ignore a hardware scissor mask; the front end clips the rect itself */
 	if (m->sc_sent) {
 		mask_rect(m, 1, 0, 0, (float)t->width, (float)t->height, 1);
 		m->sc_sent = 0;
 	}
-	put(m, 0x10000063); put(m, isp); put(m, TSP_PLAIN); put(m, FMT_XYZC); put(m, 0);
-	put(m, HDR_STRIP); put(m, VGP_ENABLES);
-	if (full) {
-		put(m, 0); put(m, fbits(0)); put(m, fbits(0)); put(m, fbits(z)); put(m, abgr);
-		put(m, 0); put(m, fbits(2.f * t->width)); put(m, fbits(0)); put(m, fbits(z)); put(m, abgr);
-		put(m, 0); put(m, fbits(0)); put(m, fbits(2.f * t->height)); put(m, fbits(z)); put(m, abgr);
-	} else {
-		float x0 = (float)x, y0 = (float)y, x1 = (float)(x + w), y1 = (float)(y + h);
+	if (partial_cm && mbx_ensure_dummy_tex(m) == 0) {
+		/* punch-through textured quad with dummy white texture carrying [8:5] write disable bits */
+		isp = (isp & ~0xe000u) | 0x24000u;
+		put(m, 0x10000067u); put(m, isp); put(m, TSP_PLAIN);
+		put(m, 0xa0015600u | mbx_color_mask_bits((uint8_t)(~b->clear_color_mask & 0xfu)));
+		put(m, 0xae000000u | (m->dummy_tex.gpu >> 7));
+		put(m, 0x86086610u);
+		put(m, FMT_XYZCUV); put(m, 0);
+		put(m, HDR_STRIP); put(m, VGP_ENABLES);
+		if (full) {
+			put(m, 0); put(m, fbits(0)); put(m, fbits(0)); put(m, fbits(z)); put(m, abgr); put(m, 0); put(m, 0);
+			put(m, 0); put(m, fbits(2.f * t->width)); put(m, fbits(0)); put(m, fbits(z)); put(m, abgr); put(m, 0); put(m, 0);
+			put(m, 0); put(m, fbits(0)); put(m, fbits(2.f * t->height)); put(m, fbits(z)); put(m, abgr); put(m, 0); put(m, 0);
+		} else {
+			float x0 = (float)x, y0 = (float)y, x1 = (float)(x + w), y1 = (float)(y + h);
 
-		put(m, 0); put(m, fbits(x0)); put(m, fbits(y0)); put(m, fbits(z)); put(m, abgr);
-		put(m, 0); put(m, fbits(x0)); put(m, fbits(y1)); put(m, fbits(z)); put(m, abgr);
-		put(m, 0); put(m, fbits(x1)); put(m, fbits(y0)); put(m, fbits(z)); put(m, abgr);
-		put(m, 0); put(m, fbits(x1)); put(m, fbits(y1)); put(m, fbits(z)); put(m, abgr);
+			put(m, 0); put(m, fbits(x0)); put(m, fbits(y0)); put(m, fbits(z)); put(m, abgr); put(m, 0); put(m, 0);
+			put(m, 0); put(m, fbits(x0)); put(m, fbits(y1)); put(m, fbits(z)); put(m, abgr); put(m, 0); put(m, 0);
+			put(m, 0); put(m, fbits(x1)); put(m, fbits(y0)); put(m, fbits(z)); put(m, abgr); put(m, 0); put(m, 0);
+			put(m, 0); put(m, fbits(x1)); put(m, fbits(y1)); put(m, fbits(z)); put(m, abgr); put(m, 0); put(m, 0);
+		}
+	} else {
+		put(m, 0x10000063); put(m, isp); put(m, TSP_PLAIN); put(m, FMT_XYZC); put(m, 0);
+		put(m, HDR_STRIP); put(m, VGP_ENABLES);
+		if (full) {
+			put(m, 0); put(m, fbits(0)); put(m, fbits(0)); put(m, fbits(z)); put(m, abgr);
+			put(m, 0); put(m, fbits(2.f * t->width)); put(m, fbits(0)); put(m, fbits(z)); put(m, abgr);
+			put(m, 0); put(m, fbits(0)); put(m, fbits(2.f * t->height)); put(m, fbits(z)); put(m, abgr);
+		} else {
+			float x0 = (float)x, y0 = (float)y, x1 = (float)(x + w), y1 = (float)(y + h);
+
+			put(m, 0); put(m, fbits(x0)); put(m, fbits(y0)); put(m, fbits(z)); put(m, abgr);
+			put(m, 0); put(m, fbits(x0)); put(m, fbits(y1)); put(m, fbits(z)); put(m, abgr);
+			put(m, 0); put(m, fbits(x1)); put(m, fbits(y0)); put(m, fbits(z)); put(m, abgr);
+			put(m, 0); put(m, fbits(x1)); put(m, fbits(y1)); put(m, fbits(z)); put(m, abgr);
+		}
 	}
 	put(m, 3);
 	m->have_state = 0;
@@ -1489,6 +1552,8 @@ static void mbx_destroy(struct backend *b)
 		mbx_gpu_sync_locked();
 	pthread_mutex_unlock(&mbx_submit_lock);
 	mbx_tl_meshes_free(m);
+	if (m->dummy_tex.cpu)
+		mbx_free(m->fd, &m->dummy_tex);
 	for (i = 0; i < TA_RING_BUFS; i++)
 		mbx_free(m->fd, &m->ta_ring[i]);
 	free(m);

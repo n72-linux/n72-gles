@@ -556,7 +556,7 @@ GL_API void GL_APIENTRY glGetRenderbufferParameterivOES(GLenum target, GLenum pn
 	case GL_RGB5_A1_OES: rr = g = b = 5; a = 1; col = 1; break;
 	case GL_DEPTH_COMPONENT16_OES: d = 16; break;
 	case GL_DEPTH_COMPONENT24_OES: d = 24; break;
-	case GL_STENCIL_INDEX8_OES: s = 8; break;
+	case GL_STENCIL_INDEX8_OES: s = r->store.stencil_cpu ? 8 : 0; break;
 	}
 	(void)col;
 	switch (pname) {
