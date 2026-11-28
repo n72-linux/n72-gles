@@ -1182,10 +1182,14 @@ GL_API void GL_APIENTRY glTexSubImage2D(GLenum target, GLint level, GLint x, GLi
 
 		if (t->levels == 1 && tex_grow_mips(c, t))
 			GL_ERR(GL_OUT_OF_MEMORY);
+		t->mip_mask |= 1u;
 		for (i = 0; i + 1 < t->levels; i++) {
 			gen_mip_level(c, t, i);
 			t->mip_mask |= (uint16_t)(1u << (i + 1));
 		}
+		t->gen++;
+		tex_check_complete(t);
+		c->state_dirty |= 2;
 	}
 	t->dirty = 1;
 	t->ext.valid = 0;
@@ -1771,6 +1775,7 @@ GL_API void GL_APIENTRY glCopyTexImage2D(GLenum target, GLint level, GLenum ifmt
 	 * ARGB8888 texture on the GPU, no CPU copy (touchHLE copies every app
 	 * frame like this for composition) */
 	if (c->target && c->target->y_up && c->be && c->be->ops->copy_to_tex && level == 0 &&
+	    !unit_tex(c, c->active_texture - GL_TEXTURE0)->generate_mipmap &&
 	    (ifmt == GL_RGBA || ifmt == GL_RGB) && w > 0 && h > 0 && x >= 0 && y >= 0 &&
 	    x + w <= (int)c->target->width && y + h <= (int)c->target->height) {
 		struct gl_texture *t = unit_tex(c, c->active_texture - GL_TEXTURE0);

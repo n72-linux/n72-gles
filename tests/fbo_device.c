@@ -321,15 +321,77 @@ int main(void)
 		tex_quad(0, 0, 16, 16);
 		check(near(pixel(8, 8), 255, 0, 0), "HW mipmap disabled with GL_LINEAR -> L0 red", pixel(8, 8));
 
-		/* non-square 64x16 GL_GENERATE_MIPMAP + GL_LINEAR_MIPMAP_NEAREST */
-		for (i = 0; i < 64 * 16; i++)
-			memcpy(lv + i * 4, cols[1], 4);
-		glTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, GL_TRUE);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_NEAREST);
-		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 64, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, lv);
+		/* non-square 64x16 distinct solid colors per level (verify HW non-square offsets + max_level) */
+		glTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, GL_FALSE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		for (l = 0; l < 7; l++) {
+			int w = (64 >> l) ? (64 >> l) : 1;
+			int h = (16 >> l) ? (16 >> l) : 1;
+			int k;
+
+			for (k = 0; k < w * h; k++)
+				memcpy(lv + k * 4, cols[l], 4);
+			glTexImage2D(GL_TEXTURE_2D, l, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, lv);
+		}
+		glClear(GL_COLOR_BUFFER_BIT);
+		tex_quad(0, 0, 64, 16);
+		check(near(pixel(32, 8), 255, 0, 0), "non-square 64x16 -> L0 red", pixel(32, 8));
 		glClear(GL_COLOR_BUFFER_BIT);
 		tex_quad(0, 0, 16, 4);
-		check(near(pixel(8, 2), 0, 255, 0), "non-square 64x16 GL_GENERATE_MIPMAP -> green", pixel(8, 2));
+		check(near(pixel(8, 2), 0, 0, 255), "non-square 16x4 -> L2 blue", pixel(8, 2));
+
+		/* glTexSubImage2D + GL_GENERATE_MIPMAP activates mipmaps after initial NULL upload */
+		glTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, GL_TRUE);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		glClear(GL_COLOR_BUFFER_BIT);
+		tex_quad(0, 0, 16, 16);
+		for (i = 0; i < 64 * 64; i++)
+			memcpy(lv + i * 4, cols[1], 4);
+		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, lv);
+		glClear(GL_COLOR_BUFFER_BIT);
+		tex_quad(0, 0, 16, 16);
+		check(glGetError() == GL_NO_ERROR && near(pixel(8, 8), 0, 255, 0),
+		      "glTexSubImage2D GL_GENERATE_MIPMAP 16x16 -> green", pixel(8, 8));
+
+		/* PVRTC4 32x32 6-level solid color mipmap chain */
+		{
+			static const unsigned pv_cols[6] = {
+				0xfc00fc00u, /* L0 32x32: red */
+				0x83e083e0u, /* L1 16x16: green */
+				0x801f801eu, /* L2  8x8:  blue */
+				0xffe0ffe0u, /* L3  4x4:  yellow */
+				0xffe0ffe0u, /* L4  2x2:  yellow */
+				0xffe0ffe0u, /* L5  1x1:  yellow */
+			};
+			static unsigned pv_buf[64 * 2];
+			GLuint pt;
+
+			glGenTextures(1, &pt);
+			glBindTexture(GL_TEXTURE_2D, pt);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+			for (l = 0; l < 6; l++) {
+				int sz = 32 >> l;
+				int bw = (sz >> 2) < 2 ? 2 : (sz >> 2);
+				int nb = bw * bw, k;
+
+				for (k = 0; k < nb; k++) {
+					pv_buf[k * 2 + 0] = 0x00000000u;
+					pv_buf[k * 2 + 1] = pv_cols[l];
+				}
+				glCompressedTexImage2D(GL_TEXTURE_2D, l, GL_COMPRESSED_RGBA_PVRTC_4BPPV1_IMG,
+						       sz, sz, 0, nb * 8, pv_buf);
+			}
+			glClear(GL_COLOR_BUFFER_BIT);
+			tex_quad(0, 0, 32, 32);
+			check(near(pixel(16, 16), 255, 0, 0), "HW PVRTC4 mipmap 32x32 -> L0 red", pixel(16, 16));
+			glClear(GL_COLOR_BUFFER_BIT);
+			tex_quad(0, 0, 8, 8);
+			check(near(pixel(4, 4), 0, 0, 255), "HW PVRTC4 mipmap 8x8 -> L2 blue", pixel(4, 4));
+			glDeleteTextures(1, &pt);
+			glBindTexture(GL_TEXTURE_2D, mt);
+		}
 		glDeleteTextures(1, &mt);
 	}
 

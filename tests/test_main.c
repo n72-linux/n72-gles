@@ -3494,6 +3494,73 @@ static void test_pvrtc(void)
 		t = gl_tex_lookup(gl_cur, ut);
 		CHECK(glGetError() == GL_NO_ERROR && t && t->levels == 5 && t->mip_mask == 0x1fu,
 		      "glGenerateMipmapOES lazily grows chain (levels=%d mask=%#x)", t ? t->levels : 0, t ? t->mip_mask : 0);
+
+		/* glTexSubImage2D with GL_GENERATE_MIPMAP after NULL level-0 draw updates state dirty bits */
+		{
+			GLuint ut2 = 0;
+
+			glGenTextures(1, &ut2);
+			glBindTexture(GL_TEXTURE_2D, ut2);
+			glTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, GL_TRUE);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_NEAREST);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+			w1 = w2 = 0;
+			host_ta_log_count = 0;
+			glDrawArrays(GL_TRIANGLES, 0, 3);
+			glFinish();
+			for (i = 0; i + 6 < host_ta_log_count; i++)
+				if ((host_ta_log[i] & ~0x180u) == 0x10000067u) {
+					w1 = host_ta_log[i + 3];
+					w2 = host_ta_log[i + 4];
+					break;
+				}
+			CHECK((w1 & 0x1e00u) == 0 && (w2 & 0x60000000u) == 0,
+			      "NULL level-0 GL_GENERATE_MIPMAP draw keeps HW mip off (w1=%08x w2=%08x)", w1, w2);
+
+			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 16, 16, GL_RGBA, GL_UNSIGNED_BYTE, px64);
+			t = gl_tex_lookup(gl_cur, ut2);
+			w1 = w2 = 0;
+			host_ta_log_count = 0;
+			glDrawArrays(GL_TRIANGLES, 0, 3);
+			glFinish();
+			for (i = 0; i + 6 < host_ta_log_count; i++)
+				if ((host_ta_log[i] & ~0x180u) == 0x10000067u) {
+					w1 = host_ta_log[i + 3];
+					w2 = host_ta_log[i + 4];
+					break;
+				}
+			CHECK(t && t->mip_mask == 0x1fu && (w1 & 0x1e00u) == (4u << 9) &&
+			      (w2 & 0xfe000000u) == (0xa0000000u | 9u << 25),
+			      "glTexSubImage2D GL_GENERATE_MIPMAP invalidates state (mask=%#x w1=%08x w2=%08x)",
+			      t ? t->mip_mask : 0, w1, w2);
+			glDeleteTextures(1, &ut2);
+			glBindTexture(GL_TEXTURE_2D, ut);
+		}
+
+		/* glCopyTexImage2D from an FBO with GL_GENERATE_MIPMAP avoids linear RT fast path */
+		{
+			GLuint cfb = 0, crb = 0, ct = 0;
+
+			glGenFramebuffersOES(1, &cfb);
+			glGenRenderbuffersOES(1, &crb);
+			glBindRenderbufferOES(GL_RENDERBUFFER_OES, crb);
+			glRenderbufferStorageOES(GL_RENDERBUFFER_OES, GL_RGBA8_OES, 16, 16);
+			glBindFramebufferOES(GL_FRAMEBUFFER_OES, cfb);
+			glFramebufferRenderbufferOES(GL_FRAMEBUFFER_OES, GL_COLOR_ATTACHMENT0_OES, GL_RENDERBUFFER_OES, crb);
+			glGenTextures(1, &ct);
+			glBindTexture(GL_TEXTURE_2D, ct);
+			glTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, GL_TRUE);
+			glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 0, 0, 16, 16, 0);
+			t = gl_tex_lookup(gl_cur, ct);
+			CHECK(glGetError() == GL_NO_ERROR && t && !t->rt && t->levels == 5 && t->mip_mask == 0x1fu,
+			      "glCopyTexImage2D GL_GENERATE_MIPMAP generates mips (rt=%d levels=%d mask=%#x)",
+			      t ? t->rt : -1, t ? t->levels : 0, t ? t->mip_mask : 0);
+			glBindFramebufferOES(GL_FRAMEBUFFER_OES, 0);
+			glDeleteTextures(1, &ct);
+			glDeleteRenderbuffersOES(1, &crb);
+			glDeleteFramebuffersOES(1, &cfb);
+			glBindTexture(GL_TEXTURE_2D, ut);
+		}
 		glDeleteTextures(1, &ut);
 	}
 
