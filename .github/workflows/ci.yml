@@ -66,7 +66,7 @@ jobs:
             -v "$KEYTMP:/key:ro" \
             -e N72_PKG_VER="${PKG_VER}" \
             alpine:3.24 sh -e -c '
-              apk add --no-cache bash make curl tar zstd python3 openssl findutils pkgconf coreutils
+              apk add --no-cache bash build-base bison flex rsync make curl tar zstd python3 openssl findutils pkgconf coreutils
               cd /work
               sh n72-alpine/toolchain/ci-sysroot.sh
               sh n72-alpine/toolchain/ci-fetch-gcc.sh
