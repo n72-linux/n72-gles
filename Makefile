@@ -37,7 +37,8 @@ endif
 # (n72-alpine/toolchain/env.sh) was not sourced (macOS's make 3.81 does not
 # look commands up in a PATH set here)
 ifeq ($(shell command -v $(CROSS)gcc 2>/dev/null),)
-TCBIN     := $(lastword $(sort $(wildcard $(WORK)/toolchain/gcc-*/bin)))/
+TCDIR     := $(lastword $(sort $(wildcard $(WORK)/toolchain/gcc-*/bin)))
+TCBIN     := $(if $(TCDIR),$(TCDIR)/,)
 CLANGBIN  := $(WORK)/n72-alpine/toolchain/bin/
 endif
 CC_ARM     = $(if $(filter clang,$(N72_CC)),$(CLANGBIN),$(TCBIN))$(CROSS)$(N72_CC)

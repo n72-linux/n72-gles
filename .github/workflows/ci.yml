@@ -22,9 +22,74 @@ jobs:
       - name: Build host software backend & run 614+ unit tests
         run: make -C n72-gles WORK="$PWD" test
 
+  build-apk:
+    needs: host-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: n72-gles
+      - uses: actions/checkout@v4
+        with:
+          repository: n72-linux/linux
+          ref: n72
+          path: linux
+      - uses: actions/checkout@v4
+        with:
+          repository: n72-linux/n72-alpine
+          ref: main
+          path: n72-alpine
+
+      - name: Determine package version
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "PKG_VER=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          else
+            echo "PKG_VER=0.0.0" >> "$GITHUB_ENV"
+          fi
+
+      - name: Cross-build libn72gles (GCC 16 -O2) & pack n72-gles APK
+        env:
+          N72_APK_KEY_PEM: ${{ secrets.APK_SIGN_KEY }}
+        run: |
+          KEYTMP=$(mktemp -d)
+          chmod 755 "$KEYTMP"
+          if [ -n "$N72_APK_KEY_PEM" ]; then
+            printf '%s\n' "$N72_APK_KEY_PEM" > "$KEYTMP/n72-apk-key.rsa"
+          else
+            openssl genrsa -out "$KEYTMP/n72-apk-key.rsa" 2048 2>/dev/null
+          fi
+          chmod 644 "$KEYTMP/n72-apk-key.rsa"
+
+          docker run --rm \
+            -v "$PWD:/work" \
+            -v "$KEYTMP:/key:ro" \
+            -e N72_PKG_VER="${PKG_VER}" \
+            alpine:3.24 sh -e -c '
+              apk add --no-cache bash make curl tar zstd python3 openssl findutils pkgconf coreutils
+              cd /work
+              sh n72-alpine/toolchain/ci-sysroot.sh
+              sh n72-alpine/toolchain/ci-fetch-gcc.sh
+              export PATH="/work/toolchain/gcc-16.2.0/bin:$PATH"
+              export N72_SYSROOT=/work/build/alpine/sysroot-armhf
+              mkdir -p build/linux build/alpine/gles-stage/usr
+              make -C linux O=/work/build/linux ARCH=arm mrproper >/dev/null 2>&1 || true
+              make -C linux O=/work/build/linux ARCH=arm apple_n72_defconfig
+              make -C linux O=/work/build/linux ARCH=arm INSTALL_HDR_PATH=/work/build/linux/usr -j1 headers_install
+              make -C n72-gles WORK=/work KHDR=/work/build/linux/usr/include -j"$(nproc)"
+              make -C n72-gles WORK=/work KHDR=/work/build/linux/usr/include install DESTDIR=/work/build/alpine/gles-stage PREFIX=/usr
+              N72_APK_KEY=/key/n72-apk-key.rsa KHDR=/work/build/linux/usr/include bash n72-alpine/build.sh package n72-gles "${N72_PKG_VER}"
+            '
+          rm -rf "$KEYTMP"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: n72-gles-apk
+          path: build/alpine/repo/armhf/n72-gles-*.apk
+
   package-apk:
     if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_APK_PUBLISH == 'true'
-    needs: host-test
+    needs: build-apk
     uses: n72-linux/.github/.github/workflows/publish-apk.yml@main
     with:
       package_name: n72-gles
